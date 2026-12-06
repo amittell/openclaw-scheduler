@@ -1204,16 +1204,20 @@ function markLabelDone(label, summary) {
  * successfully: gateway-restart-kill, timeout with no result, spawn failure.
  * This ensures the scheduler run status reflects the true failure outcome.
  */
-function markLabelError(label, errorSummary) {
+function markLabelError(label, errorSummary, shouldMark = () => true) {
   try {
+    let marked = false;
     updateExistingLabel(label, (entry) => {
-      if (entry.status === 'done') return false;
+      if (entry.status === 'done' || !shouldMark(entry)) return false;
       entry.status = 'error';
       entry.error = errorSummary || 'failed without result';
       entry.summary = errorSummary || 'failed without result';
+      marked = true;
     });
+    return marked;
   } catch (e) {
     process.stderr.write(`[watcher] markLabelError failed: ${e.message}\n`);
+    return false;
   }
 }
 
@@ -1559,11 +1563,26 @@ async function emitInterruptedOutcome(label, summary, result = null) {
   const modelProbe = entry?.model
     ? await probeModelAvailability(entry.model)
     : { status: 'unknown' };
+  // The catalog call yields. Do not apply its result or retry decision to
+  // a label another process has completed, re-used, or advanced meanwhile.
+  const isSameAttempt = (current) => current
+    && current.status === entry.status
+    && current.sessionKey === entry.sessionKey
+    && current.runId === entry.runId
+    && current.spawnedAt === entry.spawnedAt
+    && current.model === entry.model
+    && current.interruptRetryCount === entry.interruptRetryCount
+    && current.watcherRetryAfter === entry.watcherRetryAfter;
+  if (entry?.model && !isSameAttempt(getLabelEntry(label))) {
+    markWatcherPending(label, 'dispatch changed during model catalog probe');
+  }
   if (modelProbe.status === 'not_served') {
+    if (!markLabelError(label, modelProbe.reason, isSameAttempt)) {
+      markWatcherPending(label, 'catalog result could not be applied to the original dispatch');
+    }
     process.stderr.write(
-      `[watcher] [${label}] ${modelProbe.reason} -- not re-dispatching onto the dead model; marking terminal\n`
+      `[watcher] [${label}] ${modelProbe.reason} -- not re-dispatching onto the dead model; marked terminal\n`
     );
-    markLabelError(label, modelProbe.reason);
     process.stdout.write(
       `⚠️ dispatch [${label}] interrupted -- ${modelProbe.reason}\n` +
       `Summary: ${modelProbe.reason}\n`

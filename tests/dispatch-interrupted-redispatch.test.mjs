@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -237,8 +238,14 @@ test('catalog absence ends interrupted work without advancing the retry', async 
   const fix = makeFixture('catalog');
   const requests = [];
   let catalog = [];
+  let replacement = null;
   const server = createServer((request, response) => {
     requests.push({ method: request.method, url: request.url, auth: request.headers.authorization });
+    if (replacement) {
+      const pendingFile = fix.labelsPath + '.replacement';
+      writeFileSync(pendingFile, JSON.stringify({ 'int-x': replacement }));
+      renameSync(pendingFile, fix.labelsPath);
+    }
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ data: catalog }));
   });
@@ -293,6 +300,18 @@ test('catalog absence ends interrupted work without advancing the retry', async 
     assert.notEqual(readLabels(fix)['int-x'].status, 'error');
     const expectedRequest = { method: 'GET', url: '/v1/models', auth: 'Bearer watcher-fixture-key' };
     assert.deepEqual(requests, [expectedRequest, expectedRequest]);
+
+    // The catalog answer describes the old run, not a replacement created
+    // while the watcher was waiting for the provider.
+    rmSync(enqueueLog);
+    catalog = [];
+    replacement = { ...entry, status: 'running', runId: 'replacement-run' };
+    const stale = await watchOnce();
+    assert.equal(stale.status, 0, stale.stderr);
+    assert.equal(stale.stdout, '');
+    assert.match(stale.stderr, /WATCHER_PENDING/);
+    assert.deepEqual(readLabels(fix)['int-x'], replacement);
+    assert.equal(existsSync(enqueueLog), false);
   } finally {
     try {
       if (server.listening) {
