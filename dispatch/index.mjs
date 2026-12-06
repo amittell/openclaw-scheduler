@@ -64,7 +64,7 @@ import {
   labelCompletionIdentity,
 } from './hooks.mjs';
 import { resolveMessageInput } from './message-input.mjs';
-import { resolveDefaultDispatchModel } from './default-model.mjs';
+import { resolveDefaultDispatchModel, probeModelAvailability, selectProbeModel } from './default-model.mjs';
 import {
   assertRouteMatchesSource,
   normalizeRoute,
@@ -2577,7 +2577,7 @@ async function cmdEnqueue(flags) {
 
   // Dynamic branding: resolve per-agent brand name
   const agentBrand = resolveAgentBrand(agent);
-  const model       = flags.model            || DEFAULT_DISPATCH_MODEL;
+  const requestedModel = flags.model || null;
 
   // -- Session key resolution ----------------------------------
   let sessionKey = Object.hasOwn(flags, 'session-key') ? flags['session-key'] : null;
@@ -2589,8 +2589,8 @@ async function cmdEnqueue(flags) {
     }
   }
 
+  const existing = getLabel(label);
   if (!sessionKey && mode === 'reuse') {
-    const existing = getLabel(label);
     if (existing?.sessionKey) {
       sessionKey = existing.sessionKey;
       process.stderr.write(`[${agentBrand}] mode=reuse -> continuing session ${sessionKey}\n`);
@@ -2609,6 +2609,22 @@ async function cmdEnqueue(flags) {
       sessionKey = assertSessionKeyForAgent(sessionKey, agent, '--session-key');
     } catch (error) {
       die(error.message, 2);
+    }
+  }
+
+  // Use the effective model for both the precheck and the new ledger entry.
+  // Only tool-route reuse applies an explicit model override. A label's
+  // previous model is relevant only when it names the session being reused.
+  const model = selectProbeModel({
+    isFresh,
+    defaultModel: requestedModel || DEFAULT_DISPATCH_MODEL,
+    explicitModel: spawnVia === 'tool' ? requestedModel : null,
+    labelModel: existing?.sessionKey === sessionKey ? existing?.model : null,
+  });
+  if (model) {
+    const modelProbe = await probeModelAvailability(model);
+    if (modelProbe.status === 'not_served') {
+      die(modelProbe.reason, 1);
     }
   }
 
@@ -2640,7 +2656,7 @@ async function cmdEnqueue(flags) {
       gatewayTimeoutS,
       idleThresholdSeconds: parseInt(flags['idle-threshold'] || '300', 10),
       monitor,
-      requestedModel: flags.model || null,
+      requestedModel,
       forceRetry,
     });
     return;

@@ -1,8 +1,9 @@
 import './isolate-environment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -13,6 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +25,7 @@ import { buildCompletionDeliveryScope } from '../dispatch/hooks.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(__dirname, '..');
 const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
+const CATALOG_POLICY_FIXTURE = new URL('./fixtures/model-catalog-policy-preload.mjs', import.meta.url).href;
 
 const AGENT_SHELL = Object.freeze({ OPENCLAW_SHELL: 'exec' });
 const SUBAGENT_SHELL = Object.freeze({ OPENCLAW_SUBAGENT_EXEC: '1' });
@@ -139,11 +142,11 @@ function seedSession(fixture, sessionKey) {
   writeFileSync(sessionsPath, JSON.stringify(sessions));
 }
 
-function runDispatch(fixture, args, env = {}) {
+function dispatchOptions(fixture, env) {
   const base = { ...process.env };
   delete base.OPENCLAW_SHELL;
   delete base.OPENCLAW_SUBAGENT_EXEC;
-  return spawnSync(process.execPath, [INDEX_PATH, ...args], {
+  return {
     encoding: 'utf8',
     timeout: 45_000,
     env: {
@@ -159,7 +162,11 @@ function runDispatch(fixture, args, env = {}) {
       OPENCLAW_GATEWAY_URL: 'http://127.0.0.1:9',
       ...env,
     },
-  });
+  };
+}
+
+function runDispatch(fixture, args, env = {}) {
+  return spawnSync(process.execPath, [INDEX_PATH, ...args], dispatchOptions(fixture, env));
 }
 
 function readLabels(fixture) {
@@ -304,6 +311,82 @@ function assertSessionsSendContract(params, mode) {
   assert.equal(params.timeoutSeconds, 0, 'fire-and-forget: dispatch delivers the completion');
   assert.notEqual(params.watch, true);
 }
+
+test('enqueue checks the configured model catalog before preparing a spawn', async () => {
+  const fixture = buildFixture();
+  const requests = [];
+  let modelIds = [];
+  const server = createServer((request, response) => {
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ data: modelIds.map(id => ({ id })) }));
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const endpoint = server.address();
+    const policy = { provider: 'test', baseUrl: `http://127.0.0.1:${endpoint.port}/v1` };
+    const settingsDir = join(fixture.root, '.openclaw', 'scheduler');
+    mkdirSync(settingsDir, { recursive: true });
+    writeFileSync(join(settingsDir, 'model-catalog-probe.json'), JSON.stringify({
+      ...policy,
+      apiKey: 'dispatch-fixture-key',
+    }), { mode: 0o600 });
+    const enqueue = (args, env = AGENT_SHELL) => new Promise(resolve => {
+      const options = dispatchOptions(fixture, {
+        ...env,
+        SCHEDULER_TEST_MODEL_CATALOG_POLICY: JSON.stringify(policy),
+      });
+      execFile(process.execPath, ['--import', CATALOG_POLICY_FIXTURE, INDEX_PATH, ...args],
+        options, (error, stdout, stderr) => {
+          resolve({ status: error ? error.code : 0, stdout, stderr });
+        });
+    });
+    const absent = await enqueue(enqueueArgs('model-catalog-absent', ['--model', 'test/model-a']));
+    assert.equal(absent.status, 1, absent.stderr || absent.stdout);
+    assert.match(absent.stderr, /model_not_found: test\/model-a not served by test/);
+    assert.deepEqual(readLabels(fixture), {});
+
+    modelIds = ['model-a'];
+    const present = await enqueue(enqueueArgs('model-catalog-present', ['--model', 'test/model-a']));
+    assert.equal(present.status, 0, present.stderr || present.stdout);
+    assert.equal(parseJson(present).status, 'awaiting-spawn');
+    assert.deepEqual(readCalls(fixture), []);
+    const expected = { method: 'GET', url: '/v1/models', authorization: 'Bearer dispatch-fixture-key' };
+    assert.deepEqual(requests, [expected, expected]);
+
+    const healthy = { sessionKey: CHILD_KEY, agent: 'main', status: 'done', model: 'test/model-a' };
+    const retired = { ...healthy, sessionKey: CHILD_KEY_2, model: 'test/retired' };
+    writeFileSync(fixture.labelsPath, JSON.stringify({ 'healthy-session': healthy, 'retired-session': retired }));
+    seedSession(fixture, CHILD_KEY);
+    const continueViaGateway = (label, requestedModel) => enqueue([
+      'enqueue', '--label', label, '--message', 'Continue.',
+      '--mode', 'reuse', '--spawn-via', 'gateway', '--deliver-to', CHAT, '--model', requestedModel,
+    ], {});
+
+    const continued = await continueViaGateway('healthy-session', 'test/retired');
+    assert.equal(continued.status, 0, continued.stderr || continued.stdout);
+    assert.equal(readLabels(fixture)['healthy-session'].model, healthy.model);
+    const callsAfterContinuation = readCalls(fixture);
+    assert.equal(callsAfterContinuation.filter(call => call.method === 'agent').length, 1);
+    assert.equal(callsAfterContinuation.some(call => call.method === 'sessions.patch'), false);
+
+    const refused = await continueViaGateway('retired-session', 'test/model-a');
+    assert.equal(refused.status, 1, refused.stderr || refused.stdout);
+    assert.match(refused.stderr, /model_not_found: test\/retired not served by test/);
+    assert.deepEqual(readLabels(fixture)['retired-session'], retired);
+    assert.deepEqual(readCalls(fixture), callsAfterContinuation);
+    assert.deepEqual(requests, [expected, expected, expected, expected]);
+  } finally {
+    try {
+      if (server.listening) {
+        await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
 
 test('enqueue from an agent exec shell prepares sessions_spawn and makes no Gateway calls', () => {
   const fixture = buildFixture();
@@ -605,6 +688,7 @@ test('enqueue --mode reuse from an agent shell prepares sessions_send and adopt 
         sessionKey: CHILD_KEY,
         agent: 'main',
         status: 'done',
+        model: 'test/continued-model',
         completion: { summary: 'previous run' },
         completionDeliveredAt: new Date().toISOString(),
       },
@@ -627,6 +711,7 @@ test('enqueue --mode reuse from an agent shell prepares sessions_send and adopt 
     assert.equal(row.status, 'awaiting-spawn');
     assert.equal(row.spawnVia, 'sessions_send');
     assert.equal(row.sessionKey, CHILD_KEY);
+    assert.equal(row.model, 'test/continued-model');
     assert.equal(row.completion, null, 'previous completion cleared');
     assert.equal(row.completionDeliveredAt, null, 'previous delivery receipt cleared');
 
