@@ -332,26 +332,51 @@ test('enqueue checks the configured model catalog before preparing a spawn', asy
       ...policy,
       apiKey: 'dispatch-fixture-key',
     }), { mode: 0o600 });
-    const options = dispatchOptions(fixture, AGENT_SHELL);
-    options.env.SCHEDULER_TEST_MODEL_CATALOG_POLICY = JSON.stringify(policy);
-    const enqueue = (label) => new Promise(resolve => {
-      execFile(process.execPath, ['--import', CATALOG_POLICY_FIXTURE, INDEX_PATH, ...enqueueArgs(label, ['--model', 'test/model-a'])],
+    const enqueue = (args, env = AGENT_SHELL) => new Promise(resolve => {
+      const options = dispatchOptions(fixture, {
+        ...env,
+        SCHEDULER_TEST_MODEL_CATALOG_POLICY: JSON.stringify(policy),
+      });
+      execFile(process.execPath, ['--import', CATALOG_POLICY_FIXTURE, INDEX_PATH, ...args],
         options, (error, stdout, stderr) => {
           resolve({ status: error ? error.code : 0, stdout, stderr });
         });
     });
-    const absent = await enqueue('model-catalog-absent');
+    const absent = await enqueue(enqueueArgs('model-catalog-absent', ['--model', 'test/model-a']));
     assert.equal(absent.status, 1, absent.stderr || absent.stdout);
     assert.match(absent.stderr, /model_not_found: test\/model-a not served by test/);
     assert.deepEqual(readLabels(fixture), {});
 
     modelIds = ['model-a'];
-    const present = await enqueue('model-catalog-present');
+    const present = await enqueue(enqueueArgs('model-catalog-present', ['--model', 'test/model-a']));
     assert.equal(present.status, 0, present.stderr || present.stdout);
     assert.equal(parseJson(present).status, 'awaiting-spawn');
     assert.deepEqual(readCalls(fixture), []);
     const expected = { method: 'GET', url: '/v1/models', authorization: 'Bearer dispatch-fixture-key' };
     assert.deepEqual(requests, [expected, expected]);
+
+    const healthy = { sessionKey: CHILD_KEY, agent: 'main', status: 'done', model: 'test/model-a' };
+    const retired = { ...healthy, sessionKey: CHILD_KEY_2, model: 'test/retired' };
+    writeFileSync(fixture.labelsPath, JSON.stringify({ 'healthy-session': healthy, 'retired-session': retired }));
+    seedSession(fixture, CHILD_KEY);
+    const continueViaGateway = (label, requestedModel) => enqueue([
+      'enqueue', '--label', label, '--message', 'Continue.',
+      '--mode', 'reuse', '--spawn-via', 'gateway', '--deliver-to', CHAT, '--model', requestedModel,
+    ], {});
+
+    const continued = await continueViaGateway('healthy-session', 'test/retired');
+    assert.equal(continued.status, 0, continued.stderr || continued.stdout);
+    assert.equal(readLabels(fixture)['healthy-session'].model, healthy.model);
+    const callsAfterContinuation = readCalls(fixture);
+    assert.equal(callsAfterContinuation.filter(call => call.method === 'agent').length, 1);
+    assert.equal(callsAfterContinuation.some(call => call.method === 'sessions.patch'), false);
+
+    const refused = await continueViaGateway('retired-session', 'test/model-a');
+    assert.equal(refused.status, 1, refused.stderr || refused.stdout);
+    assert.match(refused.stderr, /model_not_found: test\/retired not served by test/);
+    assert.deepEqual(readLabels(fixture)['retired-session'], retired);
+    assert.deepEqual(readCalls(fixture), callsAfterContinuation);
+    assert.deepEqual(requests, [expected, expected, expected, expected]);
   } finally {
     try {
       if (server.listening) {
@@ -663,6 +688,7 @@ test('enqueue --mode reuse from an agent shell prepares sessions_send and adopt 
         sessionKey: CHILD_KEY,
         agent: 'main',
         status: 'done',
+        model: 'test/continued-model',
         completion: { summary: 'previous run' },
         completionDeliveredAt: new Date().toISOString(),
       },
@@ -685,6 +711,7 @@ test('enqueue --mode reuse from an agent shell prepares sessions_send and adopt 
     assert.equal(row.status, 'awaiting-spawn');
     assert.equal(row.spawnVia, 'sessions_send');
     assert.equal(row.sessionKey, CHILD_KEY);
+    assert.equal(row.model, 'test/continued-model');
     assert.equal(row.completion, null, 'previous completion cleared');
     assert.equal(row.completionDeliveredAt, null, 'previous delivery receipt cleared');
 
