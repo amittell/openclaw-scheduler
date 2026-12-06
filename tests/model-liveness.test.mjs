@@ -301,6 +301,17 @@ test('probe: accepts equivalent endpoint spelling and sends to the approved cata
   assert.deepEqual(urls, ['https://catalog.example.test/gateway/v1/models']);
 });
 
+test('probe: even administrator approval cannot send credentials over non-loopback HTTP', async () => {
+  const settings = { baseUrl: 'http://catalog.example.test/gateway/v1' };
+  let calls = 0;
+  const result = await probeModelAvailability(MODEL, probeOpts(async () => {
+    calls++;
+    return jsonResponse([]);
+  }, settings, { ...PROBE_POLICY, ...settings }));
+  assert.equal(result.status, 'unknown');
+  assert.equal(calls, 0);
+});
+
 for (const base of [
   'not-a-url',
   'ftp://catalog.example.test',

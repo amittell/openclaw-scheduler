@@ -215,9 +215,10 @@ group or other write access on the file or its parent directories. On macOS,
 the scheduler reads the canonical `/private/etc` path. Keep the approval
 file and its parent directories protected from writes via ACLs as well.
 
-Set the same `provider` and HTTP or HTTPS `baseUrl` in
+Set the same `provider` and HTTPS `baseUrl` in
 `~/.openclaw/scheduler/model-catalog-probe.json`, with an `apiKey` scoped
-to that catalog. Use mode `0600` for the scheduler user's file. The enqueue
+to that catalog. Plain HTTP is accepted only on the literal loopback addresses
+`127.0.0.1` and `[::1]`. Use mode `0600` for the scheduler user's file. The enqueue
 CLI and scheduled watcher require both files and an exact match of the
 normalized catalog endpoint, including scheme, host, port, and path.
 Keep the key out of job commands, environment variables, and labels.

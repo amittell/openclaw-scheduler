@@ -261,12 +261,12 @@ test('catalog absence ends interrupted work without advancing the retry', async 
     const policy = { provider: 'test', baseUrl: `http://127.0.0.1:${port}/v1` };
     const settingsDir = join(fix.root, '.openclaw', 'scheduler');
     mkdirSync(settingsDir, { recursive: true });
-    writeFileSync(join(fix.root, 'model-catalog-policy-fixture.json'), JSON.stringify(policy), { mode: 0o600 });
     writeFileSync(join(settingsDir, 'model-catalog-probe.json'), JSON.stringify({
       ...policy,
       apiKey: 'watcher-fixture-key',
     }), { mode: 0o600 });
     const env = watcherEnv(fix, { HOME: fix.root, stubPath, DISPATCH_INTERRUPT_RETRIES: '2' });
+    env.SCHEDULER_TEST_MODEL_CATALOG_POLICY = JSON.stringify(policy);
     const watchOnce = () => {
       writeFileSync(fix.labelsPath, JSON.stringify({ 'int-x': entry }));
       return new Promise(resolve => {

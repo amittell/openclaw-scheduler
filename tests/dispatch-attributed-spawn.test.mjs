@@ -328,14 +328,15 @@ test('enqueue checks the configured model catalog before preparing a spawn', asy
     const policy = { provider: 'test', baseUrl: `http://127.0.0.1:${endpoint.port}/v1` };
     const settingsDir = join(fixture.root, '.openclaw', 'scheduler');
     mkdirSync(settingsDir, { recursive: true });
-    writeFileSync(join(fixture.root, 'model-catalog-policy-fixture.json'), JSON.stringify(policy), { mode: 0o600 });
     writeFileSync(join(settingsDir, 'model-catalog-probe.json'), JSON.stringify({
       ...policy,
       apiKey: 'dispatch-fixture-key',
     }), { mode: 0o600 });
+    const options = dispatchOptions(fixture, AGENT_SHELL);
+    options.env.SCHEDULER_TEST_MODEL_CATALOG_POLICY = JSON.stringify(policy);
     const enqueue = (label) => new Promise(resolve => {
       execFile(process.execPath, ['--import', CATALOG_POLICY_FIXTURE, INDEX_PATH, ...enqueueArgs(label, ['--model', 'test/model-a'])],
-        dispatchOptions(fixture, AGENT_SHELL), (error, stdout, stderr) => {
+        options, (error, stdout, stderr) => {
           resolve({ status: error ? error.code : 0, stdout, stderr });
         });
     });
