@@ -29,10 +29,14 @@
 
 import Database from 'better-sqlite3';
 import { execFileSync } from 'child_process';
-import { copyFileSync, existsSync, mkdirSync, statSync, unlinkSync } from 'fs';
+import {
+  chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, renameSync, statSync, unlinkSync,
+} from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
+import { closeDb, setDbPath } from './db.js';
 import { resolveBackupStagingDir, resolveSchedulerDbPath } from './paths.js';
+import { acquireDispatcherLease, getDispatcherLease, releaseDispatcherLease } from './runtime-lease.js';
 
 const DB_PATH = resolveSchedulerDbPath({ env: process.env });
 const STAGING_DIR = resolveBackupStagingDir(process.env);
@@ -64,26 +68,57 @@ function mcPath(subpath) {
   return `${MC_ALIAS}/${BUCKET}/${PREFIX}/${subpath}`;
 }
 
+// The dispatcher's singleton lease (dispatcher-runtime.js).
+export const DISPATCHER_LEASE_NAME = 'scheduler-dispatcher';
+
+// Exit codes the dispatcher reads from the backup child process.
+export const BACKUP_EXIT_FAILED = 1;
+export const BACKUP_EXIT_MC_MISSING = 3;
+
+export class BackupError extends Error {
+  constructor(message, code = 'BACKUP_FAILED', options = {}) {
+    super(message, options);
+    this.name = 'BackupError';
+    this.code = code;
+  }
+}
+
 /**
- * Create a consistent backup of the SQLite database. Checkpoints WAL first
- * via better-sqlite3 (no external sqlite3 binary needed), then copies the
- * main DB file. This is safe for WAL-mode databases.
- * Returns true on success, false on failure.
+ * Write a transactionally consistent copy of a live WAL-mode database with
+ * VACUUM INTO. It reads one snapshot inside a read transaction, so writers
+ * keep going and the copy can never be torn or miss committed WAL frames.
+ * The destination is created owner-only before SQLite fills it. Throws on
+ * failure; there is no raw-file fallback.
  */
-function backupDatabase(srcPath, destPath) {
+export function createConsistentSnapshot(srcPath, destPath) {
+  try { unlinkSync(destPath); } catch {}
+  const fd = openSync(destPath, 'wx', 0o600);
+  closeSync(fd);
   try {
-    const src = new Database(srcPath, { readonly: false, fileMustExist: true });
+    const src = new Database(srcPath, { fileMustExist: true });
     try {
-      src.pragma('wal_checkpoint(TRUNCATE)');
+      src.pragma('busy_timeout = 5000');
+      src.prepare('VACUUM INTO ?').run(destPath);
     } finally {
       src.close();
     }
-    copyFileSync(srcPath, destPath);
-    return true;
+    if (process.platform !== 'win32') chmodSync(destPath, 0o600);
   } catch (err) {
-    log('warn', `Database backup failed: ${err.message}`);
-    return false;
+    try { unlinkSync(destPath); } catch {}
+    throw new BackupError(`Database snapshot failed: ${err.message}`, 'BACKUP_SNAPSHOT_FAILED', { cause: err });
   }
+  return destPath;
+}
+
+/**
+ * Classify a failed backup child process for the dispatcher. Only the
+ * dedicated exit code means `mc` is missing; any other failure (including
+ * messages that merely contain "not found") is an error to report, not a
+ * reason to turn backups off.
+ */
+export function classifyBackupFailure(err) {
+  if (!err) return 'ok';
+  return err.code === BACKUP_EXIT_MC_MISSING ? 'mc-missing' : 'failed';
 }
 
 function hasSqlite3() {
@@ -99,6 +134,9 @@ function runFile(bin, args, opts = {}) {
   try {
     return execFileSync(bin, args, { encoding: 'utf8', timeout: 30000, stdio: 'pipe', ...opts }).trim();
   } catch (err) {
+    if (err.code === 'ENOENT' && bin === MC_BIN) {
+      throw new BackupError(`mc binary not found (${MC_BIN}); install the MinIO client to use backups`, 'MC_NOT_FOUND', { cause: err });
+    }
     if (!opts.ignoreError) {
       log('error', `Command failed: ${bin} ${args.join(' ')}\n${err.stderr || err.message}`);
     }
@@ -115,77 +153,53 @@ function runMc(args, opts = {}) {
 }
 
 // -- Snapshot (5-min) ----------------------------------------
+function ensureStagingDir() {
+  mkdirSync(STAGING_DIR, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(STAGING_DIR, 0o700); } catch {}
+  }
+}
+
+function requireDb() {
+  if (!existsSync(DB_PATH)) throw new BackupError(`DB not found: ${DB_PATH}`, 'DB_NOT_FOUND');
+}
+
+/** Snapshot the DB to staging and upload it. Throws BackupError on failure. */
+function shipSnapshot(stagingName, remotePath, label) {
+  requireDb();
+  ensureStagingDir();
+  const stagingFile = join(STAGING_DIR, stagingName);
+  try {
+    createConsistentSnapshot(DB_PATH, stagingFile);
+    const size = statSync(stagingFile).size;
+    const uploadResult = runMc(['cp', stagingFile, remotePath]);
+    if (uploadResult === null) {
+      throw new BackupError(`Failed to upload ${label} to ${remotePath}`, 'BACKUP_UPLOAD_FAILED');
+    }
+    log('info', `${label[0].toUpperCase()}${label.slice(1)} shipped: ${remotePath} (${(size / 1024).toFixed(1)}KB)`);
+    return { remotePath, size };
+  } finally {
+    try { unlinkSync(stagingFile); } catch {}
+  }
+}
+
 function snapshot() {
-  if (!existsSync(DB_PATH)) {
-    log('error', `DB not found: ${DB_PATH}`);
-    process.exit(1);
-  }
-
-  // Stage: checkpoint WAL then copy
-  mkdirSync(STAGING_DIR, { recursive: true });
-  const stagingFile = join(STAGING_DIR, 'scheduler-snapshot.db');
-
-  // Checkpoint WAL and copy the database file
-  if (!backupDatabase(DB_PATH, stagingFile)) {
-    log('warn', 'Structured backup failed, falling back to direct file copy');
-    copyFileSync(DB_PATH, stagingFile);
-  }
-
-  const size = statSync(stagingFile).size;
   const d = now();
   const dateStr = d.toISOString().slice(0, 10);
   const timeStr = `${String(d.getUTCHours()).padStart(2, '0')}-${String(d.getUTCMinutes()).padStart(2, '0')}`;
-  const remotePath = mcPath(`snapshots/${dateStr}/${timeStr}.db`);
-
-  const uploadResult = runMc(['cp', stagingFile, remotePath]);
-  if (uploadResult !== null) {
-    log('info', `Snapshot shipped: ${remotePath} (${(size / 1024).toFixed(1)}KB)`);
-  } else {
-    log('error', `Failed to upload snapshot to ${remotePath}`);
-  }
-
-  // Cleanup staging
-  try { unlinkSync(stagingFile); } catch {}
-
-  return { remotePath, size };
+  return shipSnapshot('scheduler-snapshot.db', mcPath(`snapshots/${dateStr}/${timeStr}.db`), 'snapshot');
 }
 
 // -- Rollup (hourly) -----------------------------------------
 function rollup() {
-  // First, take a snapshot and save it as a rollup
-  if (!existsSync(DB_PATH)) {
-    log('error', `DB not found: ${DB_PATH}`);
-    process.exit(1);
-  }
-
-  mkdirSync(STAGING_DIR, { recursive: true });
-  const stagingFile = join(STAGING_DIR, 'scheduler-rollup.db');
-
-  if (!backupDatabase(DB_PATH, stagingFile)) {
-    log('warn', 'Structured backup failed in rollup, falling back to direct file copy');
-    copyFileSync(DB_PATH, stagingFile);
-  }
-
-  const size = statSync(stagingFile).size;
   const d = now();
   const dateStr = d.toISOString().slice(0, 10);
   const hourStr = String(d.getUTCHours()).padStart(2, '0');
-  const remotePath = mcPath(`rollups/${dateStr}/${hourStr}.db`);
-
-  const rollupResult = runMc(['cp', stagingFile, remotePath]);
-  if (rollupResult !== null) {
-    log('info', `Rollup shipped: ${remotePath} (${(size / 1024).toFixed(1)}KB)`);
-  } else {
-    log('error', `Failed to upload rollup to ${remotePath}`);
-  }
-
-  try { unlinkSync(stagingFile); } catch {}
-
-  // Only prune if the rollup uploaded successfully -- avoid deleting the only copies
-  if (rollupResult !== null) {
-    pruneSnapshots();
-    pruneRollups();
-  }
+  // Throws before pruning when the upload fails, so the only copies are kept.
+  const result = shipSnapshot('scheduler-rollup.db', mcPath(`rollups/${dateStr}/${hourStr}.db`), 'rollup');
+  pruneSnapshots();
+  pruneRollups();
+  return result;
 }
 
 // -- Prune ---------------------------------------------------
@@ -235,7 +249,63 @@ function pruneRollups() {
 }
 
 // -- Restore -------------------------------------------------
+/**
+ * Take the dispatcher's singleton lease so a running dispatcher is detected
+ * and a starting one waits while the DB file is replaced. Throws when a live
+ * dispatcher holds the lease. Returns a release function, or null when the DB
+ * predates the lease table.
+ */
+export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000 } = {}) {
+  setDbPath(dbPath);
+  const ownerId = `backup-restore:${process.pid}:${Date.now()}`;
+  let lease;
+  try {
+    lease = acquireDispatcherLease(DISPATCHER_LEASE_NAME, ownerId, ttlMs);
+  } catch (err) {
+    closeDb();
+    if (/no such table/i.test(err.message)) return null;
+    throw err;
+  }
+  if (!lease) {
+    const holder = getDispatcherLease(DISPATCHER_LEASE_NAME);
+    closeDb();
+    throw new BackupError(
+      `Refusing to restore: the dispatcher lease is held by ${holder?.owner_id || 'another process'} `
+      + `until ${holder?.expires_at || 'unknown'}. Stop the scheduler service first.`,
+      'DISPATCHER_RUNNING',
+    );
+  }
+  return {
+    // Close the connection but keep the lease, so no dispatcher can start
+    // before the file is swapped (the restored file replaces the lease row).
+    close() { closeDb(); },
+    // Give the lease back after a restore that did not replace the DB.
+    release() {
+      try {
+        setDbPath(dbPath);
+        releaseDispatcherLease(DISPATCHER_LEASE_NAME, ownerId, lease.fencing_token);
+      } catch {}
+      closeDb();
+    },
+  };
+}
+
 function restore() {
+  // Refuse before touching anything while a dispatcher is running against
+  // this DB; replacing the file under it corrupts or loses data.
+  const lease = existsSync(DB_PATH) ? holdDispatcherLeaseForRestore(DB_PATH) : null;
+  let replaced = false;
+  try {
+    return restoreLatest({
+      beforeReplace: () => lease?.close(),
+      afterReplace: () => { replaced = true; },
+    });
+  } finally {
+    if (!replaced) lease?.release();
+  }
+}
+
+function restoreLatest({ beforeReplace, afterReplace } = {}) {
   // Find latest rollup first, then latest snapshot
   let latest = null;
 
@@ -284,45 +354,47 @@ function restore() {
   }
 
   if (!latest) {
-    log('error', 'No backups found to restore from');
-    process.exit(1);
+    throw new BackupError('No backups found to restore from', 'NO_BACKUPS');
   }
 
   log('info', `Restoring from ${latest.type}: ${latest.path}`);
 
-  // Backup current DB
-  if (existsSync(DB_PATH)) {
-    const backupPath = `${DB_PATH}.pre-restore.${Date.now()}`;
-    copyFileSync(DB_PATH, backupPath);
-    log('info', `Current DB backed up to ${backupPath}`);
-  }
-
-  // Download and replace
-  mkdirSync(STAGING_DIR, { recursive: true });
+  // Download and verify before touching the current DB
+  ensureStagingDir();
   const downloadPath = join(STAGING_DIR, 'restore.db');
+  try { unlinkSync(downloadPath); } catch {}
   const dlResult = runMc(['cp', latest.path, downloadPath]);
   if (dlResult === null) {
-    log('error', 'Download failed');
-    process.exit(1);
+    throw new BackupError('Download failed', 'RESTORE_DOWNLOAD_FAILED');
   }
 
   // Verify the downloaded DB
   if (!hasSqlite3()) {
-    log('error', 'sqlite3 not found in PATH; cannot verify downloaded DB integrity');
-    process.exit(1);
+    throw new BackupError('sqlite3 not found in PATH; cannot verify downloaded DB integrity', 'RESTORE_VERIFY_UNAVAILABLE');
   }
   const verify = runSqlite3(downloadPath, 'SELECT count(*) FROM jobs');
   if (verify === null) {
-    log('error', 'Downloaded DB failed verification (corrupt or missing expected tables)');
-    process.exit(1);
+    throw new BackupError('Downloaded DB failed verification (corrupt or missing expected tables)', 'RESTORE_VERIFY_FAILED');
   }
 
-  // Remove WAL/SHM files from current DB
+  // Keep a consistent copy of the current DB (dispatcher is stopped: we hold its lease)
+  if (existsSync(DB_PATH)) {
+    const backupPath = `${DB_PATH}.pre-restore.${Date.now()}`;
+    createConsistentSnapshot(DB_PATH, backupPath);
+    log('info', `Current DB backed up to ${backupPath}`);
+  }
+
+  beforeReplace?.();
+
+  // Replace atomically, then drop the old WAL/SHM so they are not replayed
+  // onto the restored file.
+  const replacement = `${DB_PATH}.restore-tmp`;
+  copyFileSync(downloadPath, replacement);
+  if (process.platform !== 'win32') chmodSync(replacement, 0o600);
   try { unlinkSync(`${DB_PATH}-wal`); } catch {}
   try { unlinkSync(`${DB_PATH}-shm`); } catch {}
-
-  // Replace
-  copyFileSync(downloadPath, DB_PATH);
+  renameSync(replacement, DB_PATH);
+  afterReplace?.();
   try { unlinkSync(downloadPath); } catch {}
 
   log('info', `Restored: ${verify} jobs from ${latest.type}`);
@@ -376,15 +448,20 @@ import { fileURLToPath } from 'url';
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const command = process.argv[2] || 'status';
 
-  switch (command) {
-    case 'snapshot': snapshot(); break;
-    case 'rollup': rollup(); break;
-    case 'restore': restore(); break;
-    case 'status': status(); break;
-    case 'prune': pruneSnapshots(); pruneRollups(); break;
-    default:
-      console.error(`Unknown command: ${command}`);
-      console.error('Usage: node backup.js [snapshot|rollup|restore|status|prune]');
-      process.exit(1);
+  try {
+    switch (command) {
+      case 'snapshot': snapshot(); break;
+      case 'rollup': rollup(); break;
+      case 'restore': restore(); break;
+      case 'status': status(); break;
+      case 'prune': pruneSnapshots(); pruneRollups(); break;
+      default:
+        console.error(`Unknown command: ${command}`);
+        console.error('Usage: node backup.js [snapshot|rollup|restore|status|prune]');
+        process.exit(BACKUP_EXIT_FAILED);
+    }
+  } catch (err) {
+    log('error', err.message);
+    process.exit(err.code === 'MC_NOT_FOUND' ? BACKUP_EXIT_MC_MISSING : BACKUP_EXIT_FAILED);
   }
 }

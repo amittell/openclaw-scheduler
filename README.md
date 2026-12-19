@@ -1433,12 +1433,21 @@ node backup.js rollup
 # Check backup status
 node backup.js status
 
-# Restore from snapshot
+# Restore from snapshot (stop the scheduler service first)
 node backup.js restore
 
 # Prune old backups
 node backup.js prune
 ```
+
+Snapshots are taken with SQLite's `VACUUM INTO`, which copies one consistent
+point in time from the live database while the dispatcher keeps writing; the
+staged copy is owner-only (`0600`). A snapshot, rollup or restore that fails
+(including an `mc cp` upload failure) exits non-zero, and the dispatcher logs
+it at `error` level. Backups are switched off automatically only when `mc`
+itself is missing (exit code 3). `restore` refuses to run while a dispatcher
+holds its lease on the database; stop the service, restore, then start it.
+The current database is kept as `scheduler.db.pre-restore.<timestamp>`.
 
 **Configuration via environment:**
 
