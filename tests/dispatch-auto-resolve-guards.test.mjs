@@ -15,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 
+import { applyBundledSchema, closeDb, setDbPath } from '../db.js';
 import {
   hasActiveDeliveryWatcherRun,
   isDeliveryWatcherJobForLabel,
@@ -23,7 +24,6 @@ import {
 
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
-const SCHEMA_PATH = join(REPO_DIR, 'schema.sql');
 const SESSION_KEY = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
 const NEW_SESSION_KEY = 'agent:main:subagent:66666666-7777-4888-9999-aaaaaaaaaaaa';
 
@@ -175,9 +175,10 @@ test('watcher jobs match a label exactly, never by substring or wildcard', () =>
 
 function createSchedulerDb(dbPath, watcherJobName) {
   mkdirSync(dirname(dbPath), { recursive: true });
+  setDbPath(dbPath);
+  try { applyBundledSchema(); } finally { closeDb(); }
   const db = new Database(dbPath);
   try {
-    db.exec(readFileSync(SCHEMA_PATH, 'utf8'));
     if (watcherJobName) {
       const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
       db.prepare(`
