@@ -14,8 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
-
+import { applyBundledSchema, closeDb, setDbPath } from '../db.js';
 import {
   callGatewayRpc,
   GatewayRpcError,
@@ -37,7 +36,6 @@ const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
 const WATCHER_PATH = join(REPO_DIR, 'dispatch', 'watcher.mjs');
 const RECOVERY_PATH = join(REPO_DIR, 'dispatch', '529-recovery.mjs');
-const SCHEMA_PATH = join(REPO_DIR, 'schema.sql');
 const SESSION_KEY = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
 
 function makeRoot(t, name) {
@@ -251,9 +249,8 @@ function watcherFixture(t) {
   const root = makeRoot(t, 'watcher');
   const labelsPath = join(root, 'labels.json');
   const dbPath = join(root, 'scheduler.db');
-  const db = new Database(dbPath);
-  db.exec(readFileSync(SCHEMA_PATH, 'utf8'));
-  db.close();
+  setDbPath(dbPath);
+  try { applyBundledSchema(); } finally { closeDb(); }
   writeFileSync(labelsPath, JSON.stringify({
     busy: {
       sessionKey: SESSION_KEY,
