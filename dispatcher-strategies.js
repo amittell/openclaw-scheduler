@@ -3,7 +3,7 @@
 // and finalizeDispatch processes it uniformly.
 
 import { fileURLToPath } from 'url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   assertValidAgentId,
   assertValidSessionKey,
@@ -303,6 +303,7 @@ function buildFireAndForgetDeliveryInstruction(job) {
 
   const schedulerCliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
   const fromLabel = `scheduler-fire-and-forget:${job.id || job.name || 'job'}`;
+  const heredocDelimiter = `SCHEDULER_BODY_${randomBytes(8).toString('hex')}`;
   const baseCmd = [
     'node',
     shellSingleQuote(schedulerCliPath),
@@ -319,14 +320,15 @@ function buildFireAndForgetDeliveryInstruction(job) {
     'When you have completed this task, queue the result through the scheduler post office.',
     // The body goes through stdin in a quoted heredoc: inside a double-quoted
     // argument, $(...) or backticks in the result text would be expanded by
-    // the agent's shell (review L6).
+    // the agent's shell (review L6). The delimiter is random per prompt so a
+    // result line cannot end the heredoc early.
     'Pass the text on stdin with a quoted heredoc exactly as shown, so the shell does not expand anything in it:',
-    `Final result: ${baseCmd} --kind result --body-file - <<'SCHEDULER_BODY'`,
+    `Final result: ${baseCmd} --kind result --body-file - <<'${heredocDelimiter}'`,
     '<final result>',
-    'SCHEDULER_BODY',
-    `Progress update: ${baseCmd} --kind status --body-file - <<'SCHEDULER_BODY'`,
+    heredocDelimiter,
+    `Progress update: ${baseCmd} --kind status --body-file - <<'${heredocDelimiter}'`,
     '<brief progress update>',
-    'SCHEDULER_BODY',
+    heredocDelimiter,
     'Do NOT use the message tool, sessions_send, or any direct chat delivery.',
     'The inbox consumer will deliver queued messages durably to the configured target.',
     'Keep queued updates concise and actionable.',

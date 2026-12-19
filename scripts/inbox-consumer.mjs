@@ -89,16 +89,21 @@ const DELIVERY_SENTINELS = ['HEARTBEAT_OK', 'NO_FLUSH', 'IDEMPOTENT_SKIP'];
  */
 const SHELL_BLOCK_LABEL_RE = /^(?:stdout|stderr):\s*/i;
 const SHELL_LOG_NOISE_RE = /^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(?:INFO|DEBUG)\s/;
+// A failed announce-always shell job's body starts with the scheduler's own
+// failure header above the labelled output; keep the header, clean the rest.
+const SHELL_FAILURE_HEADER_RE = /^\u26a0\ufe0f Shell job failed: [^\n]*\n\n/;
 
 function cleanShellOutput(text) {
-  if (!SHELL_BLOCK_LABEL_RE.test(text)) return text;
-  const cleaned = text.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
-  return cleaned
+  const header = text.match(SHELL_FAILURE_HEADER_RE)?.[0] || '';
+  const output = text.slice(header.length);
+  if (!SHELL_BLOCK_LABEL_RE.test(output)) return text;
+  const cleaned = output.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
+  const body = cleaned
     .split('\n')
     .filter(line => !SHELL_LOG_NOISE_RE.test(line.trim()))
     .join('\n')
-    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n')
-    .trim();
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n');
+  return `${header}${body}`.trim();
 }
 
 /**

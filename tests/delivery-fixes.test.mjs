@@ -177,8 +177,10 @@ test('main fire-and-forget delivery instructions use the scheduler post office, 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /scheduler post office/i);
   assert.match(prompts[0], /messages send/);
-  assert.match(prompts[0], /--kind result --body-file - <<'SCHEDULER_BODY'\n<final result>\nSCHEDULER_BODY/);
-  assert.match(prompts[0], /--kind status --body-file - <<'SCHEDULER_BODY'\n/);
+  const heredoc = prompts[0].match(/--kind result --body-file - <<'(SCHEDULER_BODY_[0-9a-f]{16})'\n<final result>\n(SCHEDULER_BODY_[0-9a-f]{16})\n/);
+  assert.ok(heredoc, prompts[0]);
+  assert.equal(heredoc[2], heredoc[1], 'the heredoc closes with its own random delimiter');
+  assert.match(prompts[0], new RegExp(`--kind status --body-file - <<'${heredoc[1]}'\\n`));
   // Review L6: the result must not go into a double-quoted shell argument,
   // where $(...) or backticks in it would be expanded by the agent's shell.
   assert.doesNotMatch(prompts[0], /--body "/);

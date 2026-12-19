@@ -23,6 +23,10 @@ test('report prose that mentions transient-error words is not a transient reply'
     "the retry after this morning's interrupted attempt",
     'Daily status\n\nRate limited once at 03:00, recovered by itself. Everything else is green.',
     `${'Detailed findings for the morning brief. '.repeat(8)}Rate limited`,
+    // The gateway envelope only counts when it opens the reply.
+    'Incident resolved.\n\nPrevious log: Chat completions stream error: upstream provider timeout\n\nAll checks green.',
+    'Previous log: Chat completions stream error: upstream provider timeout',
+    'Rate limits have been fine all week.',
   ];
   for (const report of reports) {
     assert.equal(detectTransientReply(report), false, `not transient: ${report.slice(0, 60)}`);
@@ -33,6 +37,9 @@ test('a reply that is itself a provider error notice is still a transient reply'
   const notices = [
     'The AI service is temporarily overloaded. Please try again later.',
     '⚠️ API rate limit reached. Please try again later.',
+    'Rate limit has been exceeded. Please try again.',
+    'Rate limit is exceeded. Please try again later.',
+    'API error has occurred. Please try again.',
     'Service unavailable',
     'Rate limited',
     'rate limit exceeded',
@@ -137,5 +144,24 @@ test('delivery formatting cleans shell output but keeps paragraphs and WARN line
     '',
     'Balance: 42',
     '[2026-12-19 07:00:02] WARN one market was skipped',
+  ].join('\n'));
+});
+
+test('delivery formatting keeps the failed-shell header and cleans the output under it', () => {
+  const body = [
+    '\u26a0\ufe0f Shell job failed: nightly settle',
+    '',
+    'stdout:',
+    '[2026-12-19 07:00:00] INFO === Auto-Settle starting ===',
+    'Settlement aborted',
+    '[2026-12-19 07:00:02] WARN exchange API returned 503',
+  ].join('\n');
+  const formatted = formatMessageForDelivery({ body, subject: 'settle', created_at: null });
+  const cleaned = formatted.slice(formatted.indexOf('\n\n') + 2);
+  assert.equal(cleaned, [
+    '\u26a0\ufe0f Shell job failed: nightly settle',
+    '',
+    'Settlement aborted',
+    '[2026-12-19 07:00:02] WARN exchange API returned 503',
   ].join('\n'));
 });

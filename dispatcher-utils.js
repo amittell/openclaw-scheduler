@@ -116,10 +116,19 @@ const REPLY_NOTICE_MAX_CHARS = 300;
 // A transient phrase preceded by a negation/quantifier ("no rate limits",
 // "zero API errors") reports on the absence of a failure.
 const REPORT_CONTEXT_BEFORE = /\b(?:no|zero|without|never|any|none|0)\s+(?:[\w-]+\s+){0,2}$/i;
-// A transient phrase followed by a metric or setting noun, or a verb, is the
-// subject of a report sentence ("API error rate is 0.1%", "the rate limit is
-// 100/min"), not a failure notice.
-const REPORT_CONTEXT_AFTER = /^\s*(?:rates?|counts?|ratios?|budgets?|metrics?|dashboards?|alerts?|spikes?|trends?|graphs?|headroom|usage|percent(?:ages?)?|levels?|thresholds?|settings?|configs?|configuration|polic(?:y|ies)|handling|retries|was|were|is|are|has|have|had|fell|dropped|rose|remained|stayed)\b/i;
+// A transient phrase followed by a metric or setting noun, or by a verb that
+// reports a value or a change ("API error rate is 0.1%", "the rate limit is
+// 100/min", "API timeout was raised to 30s"), is the subject of a report
+// sentence, not a failure notice. A bare auxiliary is not enough: "Rate limit
+// has been exceeded" and "API error has occurred" are notices.
+const REPORT_CONTEXT_AFTER = new RegExp([
+  '^\\s*(?:rates?|counts?|ratios?|budgets?|metrics?|dashboards?|alerts?|spikes?|trends?|graphs?',
+  '|headroom|usage|percent(?:ages?)?|levels?|thresholds?|settings?|configs?|configuration',
+  '|polic(?:y|ies)|handling|retries|fell|dropped|rose|remained|stayed)\\b',
+  '|^\\s*(?:is|are|was|were|has\\s+been|have\\s+been|had\\s+been)\\s+(?:\\d',
+  '|(?:set|raised|lowered|increased|decreased|configured|changed|updated|now|at|about|around',
+  '|under|below|above|within|fine|ok|normal|healthy|stable|unchanged|low|high|zero|none)\\b)',
+].join(''), 'i');
 
 function hasNoticeMatch(text, pattern) {
   const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
@@ -137,11 +146,15 @@ export function detectTransientReply(content) {
   if (content == null) return false;
   const trimmed = String(content).trim();
   if (!trimmed) return false;
-  if (GATEWAY_ERROR_ENVELOPE_PATTERN.test(trimmed.slice(0, 500))) return true;
+  // The gateway envelope counts when it opens the reply; quoted inside a
+  // report ("Previous log: Chat completions stream error: ...") it does not.
+  if (/^\W*chat\s+completions\b/i.test(trimmed)
+    && GATEWAY_ERROR_ENVELOPE_PATTERN.test(trimmed.slice(0, 500))) return true;
   // A provider error notice is one short paragraph. Anything longer, or with
   // paragraph breaks, is a report written by the agent.
   if (trimmed.length > REPLY_NOTICE_MAX_CHARS || /\n\s*\n/.test(trimmed)) return false;
-  return TRANSIENT_ERROR_PATTERNS.some(pattern => hasNoticeMatch(trimmed, pattern));
+  return TRANSIENT_ERROR_PATTERNS.some(pattern => pattern !== GATEWAY_ERROR_ENVELOPE_PATTERN
+    && hasNoticeMatch(trimmed, pattern));
 }
 
 export function getBackoffMs(n) {
