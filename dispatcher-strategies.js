@@ -2932,8 +2932,20 @@ export async function executeMain(job, ctx, deps) {
 
 // -- Strategy: Shell -----------------------------------------
 
+// Completion delivery watchers are created by scheduleDeliveryWatcherJob() in
+// dispatch/index.mjs as `<brand>-deliver:<label>[:handoff:<ts>]` shell jobs
+// that run dispatch/watcher.mjs. The brand is variable (the agent's configured
+// name, the agent id for any non-main agent, config.name, or "dispatch"), so a
+// brand allow-list misses most of them. Recognise the job structurally instead:
+// a `<brand>-deliver:` name segment AND a payload that runs the watcher script.
+// Every watcher row already in a scheduler DB carries both, so no migration is
+// needed. The legacy deliver-watcher.sh wrapper is accepted for old rows.
+const COMPLETION_WATCHER_NAME_RE = /^[^:]+-deliver:./;
+const COMPLETION_WATCHER_PAYLOAD_RE = /(?:^|[\s'"/\\=])(?:watcher\.mjs|deliver-watcher\.sh)(?=$|[\s'";])/;
+
 function isCompletionDeliveryWatcherJob(job) {
-  return /^(?:dispatch|chilisaus)-deliver:/.test(String(job?.name || ''));
+  return COMPLETION_WATCHER_NAME_RE.test(String(job?.name || ''))
+    && COMPLETION_WATCHER_PAYLOAD_RE.test(String(job?.payload_message || ''));
 }
 
 function isCompletionWatcherPendingTick(shellResult) {
