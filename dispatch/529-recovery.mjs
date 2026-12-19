@@ -14,9 +14,17 @@
  *
  * Run by scheduler every 10 minutes as a safety net.
  *
+ * Send outcome:
+ *   A continuation `send` that fails is only followed by a fresh session when
+ *   `send` proves nothing was delivered (exit 5, or an argument/attribution
+ *   refusal). A timeout or any other failure may have delivered the message,
+ *   so the label is set back to running for the watcher's next tick instead of
+ *   starting a second session on it.
+ *
  * Exit codes:
  *   0 -- all good (nothing to retry, or retries dispatched)
- *   1 -- error
+ *   1 -- error, including an unreadable labels.json (reported, never treated
+ *        as an empty ledger)
  */
 
 import { existsSync, readFileSync, writeFileSync, renameSync } from 'fs';
@@ -26,6 +34,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { resolveLabelsPath } from './paths.mjs';
 import { withLabelsLock } from './label-lock.mjs';
+import { classifySendFailure, isOverloadError } from './overload.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = process.env.HOME || homedir();
@@ -40,25 +49,31 @@ const MAX_ERROR_AGE_MS = 60 * 60 * 1000;
 // (give the watcher time to handle it first -- 5 minutes)
 const MIN_SINCE_LAST_UPDATE_MS = 5 * 60 * 1000;
 
-const OVERLOAD_PATTERNS = [
-  /529/i,
-  /failover\s*error/i,
-  /overload/i,
-  /temporarily\s+overloaded/i,
-  /service.*overloaded/i,
-];
+const is529Error = isOverloadError;
 
-function is529Error(errorMsg) {
-  if (!errorMsg || typeof errorMsg !== 'string') return false;
-  return OVERLOAD_PATTERNS.some(p => p.test(errorMsg));
-}
-
+/**
+ * A missing ledger is an empty one. A ledger that exists but cannot be parsed
+ * is an error: treating it as empty would turn this safety net off while
+ * reporting "no 529 errors found".
+ */
 function loadLabels() {
+  let raw;
   try {
-    return JSON.parse(readFileSync(LABELS_PATH, 'utf-8'));
-  } catch {
-    return {};
+    raw = readFileSync(LABELS_PATH, 'utf-8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {};
+    throw new Error(`cannot read labels ledger ${LABELS_PATH}: ${error.message}`, { cause: error });
   }
+  let labels;
+  try {
+    labels = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`invalid labels ledger ${LABELS_PATH}: ${error.message}`, { cause: error });
+  }
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+    throw new Error(`invalid labels ledger ${LABELS_PATH}: expected a JSON object`);
+  }
+  return labels;
 }
 
 function saveLabels(labels) {
@@ -163,7 +178,15 @@ function respawnSession(label, entry) {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     return 'send';
-  } catch {}
+  } catch (err) {
+    // The continuation may already be running in the original session (for
+    // example a send that timed out after the gateway accepted it). A fresh
+    // --force-retry spawn here would put a second session on the label.
+    if (classifySendFailure(err) !== 'not-delivered') {
+      process.stderr.write(`[529-recovery] send outcome unknown for [${label}]; not starting a fresh session: ${err.message}\n`);
+      return 'send-unconfirmed';
+    }
+  }
 
   // Fallback: fresh enqueue. This spawns a NEW session on a row the 529 path
   // already classified as failed, so it is the designed takeover and passes
@@ -201,7 +224,14 @@ function respawnSession(label, entry) {
 
 // -- Main ----------------------------------------------------
 
-const labels = loadLabels();
+let labels;
+try {
+  labels = loadLabels();
+} catch (error) {
+  process.stderr.write(`[529-recovery] ${error.message}\n`);
+  process.stdout.write(`🌶️ 529 Recovery: labels ledger unreadable, scan skipped (${error.message})\n`);
+  process.exit(1);
+}
 const results = [];
 for (const [name, entry] of Object.entries(labels)) {
   // Only look at error-state sessions

@@ -57,7 +57,9 @@ import {
 import { getDispatchLivenessPolicy } from './liveness.mjs';
 import { resolveContainedFilePath, resolveLabelsPath } from './paths.mjs';
 import { assertRouteMatchesSource, effectiveDeliveryTarget, parseOriginRoute, parseSourceContext } from './source-context.mjs';
-import { callGatewayRpc } from './gateway-rpc.mjs';
+import { callGatewayRpc, killSessionViaGateway, steerSessionViaGateway } from './gateway-rpc.mjs';
+import { resolveOpenClawGatewayToken } from './openclaw-env.mjs';
+import { classifySendFailure, isOverloadError, isRateLimitError } from './overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
   readOpenClawSessionStore,
@@ -158,18 +160,8 @@ function formatCompletionStdout(label, deliveryText, { fullDeliveryText = delive
   return `${header}${inlineBody}\n`;
 }
 
-function getGatewayToken() {
-  if (process.env.OPENCLAW_GATEWAY_TOKEN) return process.env.OPENCLAW_GATEWAY_TOKEN;
-  try {
-    const configPath = join(HOME_DIR, '.openclaw', 'openclaw.json');
-    const cfg = JSON.parse(readFileSync(configPath, 'utf-8'));
-    return cfg?.gateway?.auth?.token || null;
-  } catch {
-    return null;
-  }
-}
-
-const GW_TOKEN = getGatewayToken();
+// Honors OPENCLAW_STATE_DIR / OPENCLAW_CONFIG_PATH like the session store reader.
+const GW_TOKEN = resolveOpenClawGatewayToken({ env: process.env, homeDir: HOME_DIR });
 
 // -- Gateway RPC (sync, matches index.mjs pattern) -----------
 
@@ -281,23 +273,12 @@ function sleep(ms) {
 
 // -- 529/Overload Detection & Retry --------------------------
 
-/** Regex patterns that indicate a 529/overload error */
-const OVERLOAD_PATTERNS = [
-  /529/i,
-  /failover\s*error/i,
-  /overload/i,
-  /temporarily\s+overloaded/i,
-  /service.*overloaded/i,
-  /rate.limit/i,
-  /too.many.requests/i,
-];
-
 /**
- * Check if an error message matches a 529/overload pattern.
+ * Check if an error message matches a 529/overload pattern (shared classifier
+ * in overload.mjs). The watcher also retries provider rate limiting.
  */
 function is529Error(errorMsg) {
-  if (!errorMsg || typeof errorMsg !== 'string') return false;
-  return OVERLOAD_PATTERNS.some(p => p.test(errorMsg));
+  return isOverloadError(errorMsg) || isRateLimitError(errorMsg);
 }
 
 /**
@@ -640,7 +621,26 @@ function respawnSession(label) {
   } catch (err) {
     process.stderr.write(`[watcher] respawn via send failed: ${err.message}\n`);
 
-    // Fallback: try fresh enqueue if send fails (session may be dead)
+    // A timeout or any failure that does not prove the message was refused may
+    // have delivered the continuation: the original session can be running it
+    // now. Starting a fresh --force-retry session on top would double-dispatch
+    // the label. Treat the retry as dispatched (the retry budget was already
+    // charged) and let the next tick observe the session's real state.
+    if (classifySendFailure(err) !== 'not-delivered') {
+      process.stderr.write(`[watcher] send outcome for [${label}] unknown; not starting a fresh session\n`);
+      try {
+        updateExistingLabel(label, (entry) => {
+          entry.status = 'running';
+          entry.error = null;
+        });
+      } catch (markErr) {
+        process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
+      }
+      return true;
+    }
+
+    // Fallback: the send was refused (no session, or a typed gateway
+    // refusal), so nothing reached the old session: start a fresh one.
     try {
       const labels = loadLabels();
       const entry = labels[label];
@@ -754,18 +754,12 @@ function steerSession(sessionKey, message) {
     process.stderr.write(`[watcher] steer skipped: no gateway token\n`);
     return false;
   }
-  try {
-    gatewayCall('agent', {
-      message,
-      sessionKey,
-      deliver: false,
-      lane: 'nested',
-    }, { timeout: 15000 });
-    return true;
-  } catch (err) {
-    process.stderr.write(`[watcher] steer failed: ${err.message}\n`);
-    return false;
-  }
+  // Not gatewayCall(): that wrapper turns every failure into null, which made
+  // a refused or timed-out steer look delivered.
+  return steerSessionViaGateway(sessionKey, message, {
+    gatewayToken: GW_TOKEN,
+    log: (line) => process.stderr.write(`[watcher] ${line}\n`),
+  });
 }
 
 /**
@@ -782,13 +776,10 @@ function killSession(sessionKey) {
     process.stderr.write(`[watcher] kill skipped: no gateway token\n`);
     return false;
   }
-  try {
-    gatewayCall('subagents.kill', { target: sessionKey }, { timeout: 10000 });
-    return true;
-  } catch (err) {
-    process.stderr.write(`[watcher] kill failed: ${err.message}\n`);
-    return false;
-  }
+  return killSessionViaGateway(sessionKey, {
+    gatewayToken: GW_TOKEN,
+    log: (line) => process.stderr.write(`[watcher] ${line}\n`),
+  });
 }
 
 /**
@@ -2571,7 +2562,9 @@ const steerRounds = [
 for (const round of steerRounds) {
   if (round.msg && steerSessionKey) {
     process.stderr.write(`[watcher] steering ${label}: "${round.msg.slice(0, 60)}..."\n`);
-    await steerSession(steerSessionKey, round.msg);
+    if (!steerSession(steerSessionKey, round.msg)) {
+      process.stderr.write(`[watcher] steer for ${label} was not delivered\n`);
+    }
   }
   await sleep(round.waitMs);
 
@@ -2589,7 +2582,9 @@ for (const round of steerRounds) {
 
   if (!round.msg && steerSessionKey) {
     process.stderr.write(`[watcher] killing stuck session ${label}\n`);
-    await killSession(steerSessionKey);
+    if (!killSession(steerSessionKey)) {
+      process.stderr.write(`[watcher] kill for ${label} was not confirmed; the session may still be running\n`);
+    }
     // Wait up to 30s for confirmation
     for (let i = 0; i < 6; i++) {
       await sleep(5000);

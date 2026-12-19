@@ -1,0 +1,508 @@
+import './isolate-environment.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+
+import {
+  callGatewayRpc,
+  GatewayRpcError,
+  killSessionViaGateway,
+  steerSessionViaGateway,
+} from '../dispatch/gateway-rpc.mjs';
+import {
+  classifySendFailure,
+  isOverloadError,
+  isRateLimitError,
+  SEND_NOT_DELIVERED_EXIT_CODE,
+} from '../dispatch/overload.mjs';
+import {
+  resolveOpenClawGatewayErrLogPath,
+  resolveOpenClawGatewayToken,
+} from '../dispatch/openclaw-env.mjs';
+
+const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
+const WATCHER_PATH = join(REPO_DIR, 'dispatch', 'watcher.mjs');
+const RECOVERY_PATH = join(REPO_DIR, 'dispatch', '529-recovery.mjs');
+const SCHEMA_PATH = join(REPO_DIR, 'schema.sql');
+const SESSION_KEY = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
+
+function makeRoot(t, name) {
+  const root = mkdtempSync(join(tmpdir(), `dispatch-retry-${name}-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function failedExec({ status = 1, signal = null, code, stdout = '', stderr = '' } = {}) {
+  return () => {
+    const error = new Error('Command failed: openclaw gateway call');
+    error.status = status;
+    error.signal = signal;
+    if (code) error.code = code;
+    error.stdout = stdout;
+    error.stderr = stderr;
+    throw error;
+  };
+}
+
+// -- review D12: one classifier, status-code context only -------------------
+
+test('overload classifier matches 529 only in a status-code context', () => {
+  for (const message of [
+    'HTTP 529 Overloaded',
+    'status: 529',
+    '{"status":529,"message":"busy"}',
+    'statusCode=529',
+    'FailoverError (529): upstream busy',
+    'FailoverError: provider failed',
+    '{"type":"error","error":{"type":"overloaded_error"}}',
+    'Anthropic API is temporarily overloaded',
+    'synthetic 529 overload',
+  ]) {
+    assert.equal(isOverloadError(message), true, message);
+  }
+  for (const message of [
+    'request id req_529abc failed',
+    'listen EADDRINUSE 127.0.0.1:15290',
+    'tool output truncated after 1529 bytes',
+    'job 529 exited with code 2',
+    '',
+    null,
+  ]) {
+    assert.equal(isOverloadError(message), false, String(message));
+  }
+});
+
+test('rate limiting is classified separately from overload', () => {
+  assert.equal(isRateLimitError('429 Too Many Requests'), true);
+  assert.equal(isRateLimitError('rate limit exceeded'), true);
+  assert.equal(isOverloadError('rate limit exceeded'), false);
+});
+
+// -- review D3: only a definite refusal is "not delivered" -----------------
+
+test('send failures are not-delivered only for a definite refusal exit', () => {
+  assert.equal(classifySendFailure({ status: SEND_NOT_DELIVERED_EXIT_CODE, signal: null }), 'not-delivered');
+  assert.equal(classifySendFailure({ status: 2, signal: null }), 'not-delivered');
+  assert.equal(classifySendFailure({ status: 3, signal: null }), 'not-delivered');
+  assert.equal(classifySendFailure({ status: 1, signal: null }), 'unknown');
+  assert.equal(classifySendFailure({ status: null, signal: 'SIGTERM', code: 'ETIMEDOUT' }), 'unknown');
+  assert.equal(classifySendFailure({ status: SEND_NOT_DELIVERED_EXIT_CODE, signal: 'SIGTERM', code: 'ETIMEDOUT' }), 'unknown');
+  assert.equal(classifySendFailure(null), 'unknown');
+});
+
+function writeIndexStub(root, { sendExit }) {
+  const stubPath = join(root, 'index-stub.mjs');
+  const callsPath = join(root, 'calls.jsonl');
+  writeFileSync(stubPath, `
+import { appendFileSync } from 'node:fs';
+const sub = process.argv[2];
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (sub === 'status') {
+  process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'busy', status: 'error',
+    error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
+  process.exit(0);
+}
+if (sub === 'send') {
+  process.stderr.write('send failed\\n');
+  process.exit(${Number(sendExit)});
+}
+if (sub === 'enqueue') {
+  process.stdout.write(JSON.stringify({ ok: true, status: 'accepted' }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write('{}\\n');
+process.exit(0);
+`);
+  return {
+    stubPath,
+    calls: () => (existsSync(callsPath)
+      ? readFileSync(callsPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+      : []),
+  };
+}
+
+function runRecovery(root, stubPath, labelsPath) {
+  return spawnSync(process.execPath, [RECOVERY_PATH], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      HOME: join(root, 'home'),
+      OPENCLAW_SCHEDULER_HOME: join(root, 'scheduler'),
+      SCHEDULER_DB: ':memory:',
+      DISPATCH_STATE_DIR: root,
+      DISPATCH_LABELS_PATH: labelsPath,
+      DISPATCH_INDEX_PATH: stubPath,
+      OPENCLAW_SCHEDULER_CLI: stubPath,
+    },
+  });
+}
+
+function recoveryLabel(error = 'FailoverError (529): upstream overloaded') {
+  return {
+    status: 'error',
+    error,
+    updatedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+    retryCount: 0,
+  };
+}
+
+for (const [name, sendExit, expectFresh] of [
+  ['an unknown send outcome does not start a fresh session', 1, false],
+  ['a definite send refusal falls back to a fresh session', SEND_NOT_DELIVERED_EXIT_CODE, true],
+]) {
+  test(`529 recovery: ${name}`, { timeout: 60_000 }, (t) => {
+    const root = makeRoot(t, 'recovery');
+    const labelsPath = join(root, 'labels.json');
+    writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel() }));
+    const stub = writeIndexStub(root, { sendExit });
+
+    const result = runRecovery(root, stub.stubPath, labelsPath);
+    assert.equal(result.status, 0, result.stderr);
+    const verbs = stub.calls().map((args) => args[0]);
+    assert.equal(verbs[0], 'send');
+    const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+    if (expectFresh) {
+      assert.ok(enqueue, 'refused send falls back to a fresh enqueue');
+      assert.ok(enqueue.includes('--force-retry'));
+    } else {
+      assert.equal(enqueue, undefined, `no fresh session after an unconfirmed send: ${JSON.stringify(stub.calls())}`);
+      assert.match(result.stderr, /send outcome unknown/);
+    }
+    const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+    assert.equal(label.retryCount, 1, 'the attempt is charged either way');
+    assert.equal(label.status, 'running');
+  });
+}
+
+test('529 recovery ignores digits that only look like 529', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'digits');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel('tool output truncated after 1529 bytes') }));
+  const stub = writeIndexStub(root, { sendExit: 0 });
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(stub.calls(), []);
+  assert.equal(JSON.parse(readFileSync(labelsPath, 'utf8')).busy.retryCount, 0);
+});
+
+// -- review D10: a corrupt ledger is an error, not an empty ledger ----------
+
+test('529 recovery exits non-zero on a corrupt labels.json', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'corrupt');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, '{"busy": {"status": "error",');
+  const stub = writeIndexStub(root, { sendExit: 0 });
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /invalid labels ledger/);
+  assert.doesNotMatch(result.stderr, /no 529 errors found/);
+  assert.deepEqual(stub.calls(), []);
+  assert.equal(readFileSync(labelsPath, 'utf8'), '{"busy": {"status": "error",', 'ledger left untouched');
+});
+
+test('completion safety net exits non-zero on a corrupt labels.json', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'safety-corrupt');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, '[not json');
+  const result = spawnSync(process.execPath, [join(REPO_DIR, 'dispatch', 'completion-safety-net.mjs')], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      HOME: join(root, 'home'),
+      OPENCLAW_STATE_DIR: join(root, 'openclaw-state'),
+      DISPATCH_STATE_DIR: root,
+      DISPATCH_LABELS_PATH: labelsPath,
+      SCHEDULER_DB: join(root, 'scheduler.db'),
+    },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /invalid labels ledger/);
+  assert.doesNotMatch(result.stderr, /no undelivered done labels found/);
+  assert.equal(readFileSync(labelsPath, 'utf8'), '[not json');
+});
+
+test('529 recovery still treats a missing labels.json as empty', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'missing');
+  const stub = writeIndexStub(root, { sendExit: 0 });
+  const result = runRecovery(root, stub.stubPath, join(root, 'labels.json'));
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /no 529 errors found/);
+});
+
+// -- review D3: the watcher's once-mode 529 retry --------------------------
+
+function watcherFixture(t) {
+  const root = makeRoot(t, 'watcher');
+  const labelsPath = join(root, 'labels.json');
+  const dbPath = join(root, 'scheduler.db');
+  const db = new Database(dbPath);
+  db.exec(readFileSync(SCHEMA_PATH, 'utf8'));
+  db.close();
+  writeFileSync(labelsPath, JSON.stringify({
+    busy: {
+      sessionKey: SESSION_KEY,
+      status: 'error',
+      error: 'FailoverError (529): upstream overloaded',
+      agent: 'main',
+      mode: 'fresh',
+      spawnedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      timeoutSeconds: 3600,
+      retryCount: 1,
+      watcherRetryAfter: new Date(Date.now() - 1000).toISOString(),
+    },
+  }, null, 2));
+  return { root, labelsPath, dbPath };
+}
+
+function runWatcherOnce(fix, stubPath) {
+  return spawnSync(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '20', '--once',
+  ], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+}
+
+test('watcher 529 retry: an unknown send outcome keeps the session and starts no fresh one', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const stub = writeIndexStub(fix.root, { sendExit: 1 });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry dispatched/);
+  assert.match(result.stderr, /not starting a fresh session/);
+  assert.equal(stub.calls().some((args) => args[0] === 'enqueue'), false,
+    `no --force-retry fresh spawn after an unconfirmed send: ${JSON.stringify(stub.calls())}`);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'running');
+  assert.equal(label.sessionKey, SESSION_KEY);
+});
+
+test('watcher 529 retry: a refused send still falls back to a fresh session', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const stub = writeIndexStub(fix.root, { sendExit: SEND_NOT_DELIVERED_EXIT_CODE });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+  assert.ok(enqueue, `refused send falls back: ${JSON.stringify(stub.calls())}`);
+  assert.ok(enqueue.includes('--force-retry'));
+  assert.equal(enqueue[enqueue.indexOf('--mode') + 1], 'fresh');
+});
+
+// -- review D3: `send` reports a definite refusal with its own exit code ----
+
+test('dispatch send exits 5 when the label has no session to send to', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'send');
+  const stateDir = join(root, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const labelsPath = join(stateDir, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ empty: { status: 'error', error: 'HTTP 529' } }));
+  const result = spawnSync(process.execPath, [
+    INDEX_PATH, 'send', '--label', 'empty', '--message', 'continue', '--send-via', 'gateway',
+  ], {
+    encoding: 'utf8',
+    timeout: 45_000,
+    env: {
+      ...process.env,
+      HOME: root,
+      DISPATCH_CONFIG_DIR: root,
+      DISPATCH_STATE_DIR: stateDir,
+      DISPATCH_LABELS_PATH: labelsPath,
+      SCHEDULER_DB: join(root, 'scheduler.db'),
+    },
+  });
+  assert.equal(result.status, SEND_NOT_DELIVERED_EXIT_CODE, result.stderr);
+  assert.match(result.stderr, /No session found/);
+});
+
+// -- review D8: a failed CLI exit never becomes success from untyped output --
+
+test('gateway RPC does not accept untyped JSON from a failed CLI exit', () => {
+  assert.throws(
+    () => callGatewayRpc('subagents.kill', { target: SESSION_KEY }, {
+      execFileSync: failedExec({ stdout: '{"level":"info","msg":"plugin ready"}\n' }),
+    }),
+    (error) => !(error instanceof GatewayRpcError) && /gateway call subagents\.kill failed/.test(error.message),
+  );
+});
+
+test('gateway RPC never reads a result from stderr', () => {
+  assert.throws(
+    () => callGatewayRpc('agent', {}, {
+      execFileSync: failedExec({ status: null, signal: 'SIGTERM', code: 'ETIMEDOUT', stderr: '{"ok":true,"runId":"from-log"}' }),
+    }),
+    /gateway call agent failed/,
+  );
+});
+
+test('gateway RPC still honors typed envelopes on stdout after a failed exit', () => {
+  assert.throws(
+    () => callGatewayRpc('agent', {}, {
+      execFileSync: failedExec({
+        stdout: JSON.stringify({ ok: false, error: { type: 'gateway_request_error', code: 'FORBIDDEN', message: 'no' } }),
+      }),
+    }),
+    (error) => error instanceof GatewayRpcError && error.code === 'FORBIDDEN',
+  );
+  assert.deepEqual(
+    callGatewayRpc('agent', {}, {
+      execFileSync: failedExec({ stdout: '[plugin] noise\n{"ok":true,"runId":"run-3"}\n' }),
+    }),
+    { ok: true, runId: 'run-3' },
+  );
+});
+
+// -- review D4: steer/kill report the real outcome --------------------------
+
+test('steer and kill return false and log when the gateway call fails', () => {
+  const logs = [];
+  const log = (line) => logs.push(line);
+  assert.equal(steerSessionViaGateway(SESSION_KEY, 'wrap up', {
+    log,
+    execFileSync: failedExec({ status: null, signal: 'SIGTERM', code: 'ETIMEDOUT' }),
+  }), false);
+  assert.equal(killSessionViaGateway(SESSION_KEY, {
+    log,
+    execFileSync: () => JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'no such session' } }),
+  }), false);
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /steer failed/);
+  assert.match(logs[1], /kill failed.*no such session/);
+});
+
+test('steer and kill return true when the gateway accepts', () => {
+  const calls = [];
+  const execFileSync = (_cmd, args) => {
+    calls.push(args[2]);
+    return JSON.stringify({ ok: true });
+  };
+  assert.equal(steerSessionViaGateway(SESSION_KEY, 'wrap up', { execFileSync, log: () => {} }), true);
+  assert.equal(killSessionViaGateway(SESSION_KEY, { execFileSync, log: () => {} }), true);
+  assert.deepEqual(calls, ['agent', 'subagents.kill']);
+});
+
+// -- review D9: one resolver honors OPENCLAW_STATE_DIR / OPENCLAW_CONFIG_PATH --
+
+test('gateway token and error log follow a relocated OpenClaw state dir', (t) => {
+  const root = makeRoot(t, 'env');
+  const stateDir = join(root, 'relocated-state');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'openclaw.json'), JSON.stringify({ gateway: { auth: { token: 'state-token' } } }));
+  const configPath = join(root, 'custom.json');
+  writeFileSync(configPath, JSON.stringify({ gateway: { auth: { token: 'config-token' } } }));
+  const homeDir = join(root, 'home');
+
+  assert.equal(resolveOpenClawGatewayToken({ env: { OPENCLAW_STATE_DIR: stateDir }, homeDir }), 'state-token');
+  assert.equal(resolveOpenClawGatewayToken({
+    env: { OPENCLAW_STATE_DIR: stateDir, OPENCLAW_CONFIG_PATH: configPath }, homeDir,
+  }), 'config-token');
+  assert.equal(resolveOpenClawGatewayToken({
+    env: { OPENCLAW_STATE_DIR: stateDir, OPENCLAW_GATEWAY_TOKEN: 'env-token' }, homeDir,
+  }), 'env-token');
+  assert.equal(resolveOpenClawGatewayToken({ env: {}, homeDir }), null);
+  assert.equal(
+    resolveOpenClawGatewayErrLogPath({ env: { OPENCLAW_STATE_DIR: stateDir }, homeDir }),
+    join(stateDir, 'logs', 'gateway.err.log'),
+  );
+  assert.equal(
+    resolveOpenClawGatewayErrLogPath({ env: {}, homeDir }),
+    join(homeDir, '.openclaw', 'logs', 'gateway.err.log'),
+  );
+});
+
+function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false } = {}) {
+  const root = makeRoot(t, 'lane');
+  const stateDir = join(root, 'openclaw-state');
+  const dispatchState = join(root, 'dispatch-state');
+  const binDir = join(root, 'bin');
+  mkdirSync(join(stateDir, 'agents', 'main', 'sessions'), { recursive: true });
+  mkdirSync(join(stateDir, 'logs'), { recursive: true });
+  mkdirSync(dispatchState, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  // The session is not in the local store; the gateway does not list it either.
+  writeFileSync(join(stateDir, 'agents', 'main', 'sessions', 'sessions.json'), '{}');
+  writeFileSync(join(binDir, 'openclaw'), [
+    '#!/usr/bin/env node',
+    "process.stdout.write(JSON.stringify({ ok: true, sessions: [] }));",
+    '',
+  ].join('\n'));
+  chmodSync(join(binDir, 'openclaw'), 0o755);
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ name: 'retry-test' }));
+  const spawnedAtMs = Date.now() - 20 * 60_000;
+  writeFileSync(join(dispatchState, 'labels.json'), JSON.stringify({
+    reused: {
+      sessionKey: SESSION_KEY,
+      status: 'running',
+      agent: 'main',
+      mode: 'reuse',
+      spawnedAt: new Date(spawnedAtMs).toISOString(),
+      timeoutSeconds: 600,
+    },
+  }));
+  const logLine = `${new Date(logLineAtMs(spawnedAtMs)).toISOString()} [diagnostic] lane task error ` +
+    `sessionKey=${SESSION_KEY} error="FailoverError: HTTP 529 overloaded"\n`;
+  writeFileSync(join(stateDir, 'logs', 'gateway.err.log'), logLine);
+  if (alsoInDefaultHome) {
+    // The pre-resolver path, so the time bound is what decides this case.
+    mkdirSync(join(root, 'home', '.openclaw', 'logs'), { recursive: true });
+    writeFileSync(join(root, 'home', '.openclaw', 'logs', 'gateway.err.log'), logLine);
+  }
+  return { root, stateDir, dispatchState, binDir };
+}
+
+function runStatus(fix) {
+  const result = spawnSync(process.execPath, [INDEX_PATH, 'status', '--label', 'reused'], {
+    encoding: 'utf8',
+    timeout: 45_000,
+    env: {
+      ...process.env,
+      HOME: join(fix.root, 'home'),
+      OPENCLAW_STATE_DIR: fix.stateDir,
+      PATH: `${fix.binDir}:${process.env.PATH || ''}`,
+      DISPATCH_CONFIG_DIR: fix.root,
+      DISPATCH_STATE_DIR: fix.dispatchState,
+      DISPATCH_LABELS_PATH: join(fix.dispatchState, 'labels.json'),
+      SCHEDULER_DB: join(fix.root, 'scheduler.db'),
+      OPENCLAW_GATEWAY_TOKEN: '',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test('a lane 529 for this run, in the relocated gateway log, resolves the label', { timeout: 60_000 }, (t) => {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 60_000);
+  const status = runStatus(fix);
+  assert.equal(status.status, 'error');
+  assert.match(status.error, /529/);
+});
+
+test('a lane 529 logged before this run started is ignored', { timeout: 60_000 }, (t) => {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs - 10 * 60_000, { alsoInDefaultHome: true });
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+  assert.equal(status.error, null);
+});

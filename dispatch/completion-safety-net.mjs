@@ -38,7 +38,8 @@
  *
  * Exit codes:
  *   0 -- all good (nothing to recover, or recoveries dispatched)
- *   1 -- hard error
+ *   1 -- hard error, including an unreadable labels.json (reported, never
+ *        treated as an empty ledger)
  */
 
 import { readFileSync, writeFileSync, renameSync, realpathSync } from 'fs';
@@ -80,15 +81,29 @@ const MAX_LABEL_AGE_MS = Number(process.env.COMPLETION_SAFETY_NET_MAX_AGE_MS
 // handle it first -- 5 minutes).
 const MIN_SINCE_LAST_ATTEMPT_MS = 5 * 60 * 1000;
 
+/**
+ * A missing ledger is an empty one. A ledger that exists but cannot be parsed
+ * throws: treating it as empty would turn this safety net off while reporting
+ * "no undelivered done labels found".
+ */
 function loadLabels() {
+  let raw;
   try {
-    const parsed = JSON.parse(readFileSync(LABELS_PATH, 'utf-8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? Object.assign(Object.create(null), parsed)
-      : Object.create(null);
-  } catch {
-    return Object.create(null);
+    raw = readFileSync(LABELS_PATH, 'utf-8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return Object.create(null);
+    throw new Error(`cannot read labels ledger ${LABELS_PATH}: ${error.message}`, { cause: error });
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`invalid labels ledger ${LABELS_PATH}: ${error.message}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`invalid labels ledger ${LABELS_PATH}: expected a JSON object`);
+  }
+  return Object.assign(Object.create(null), parsed);
 }
 
 function saveLabels(labels) {
@@ -296,7 +311,14 @@ export async function runSafetyNet() {
     process.exit(1);
   }
 
-  const labels = loadLabels();
+  let labels;
+  try {
+    labels = loadLabels();
+  } catch (err) {
+    process.stderr.write(`[completion-safety-net] ${err.message}\n`);
+    process.stdout.write(`🌶️ Completion Safety Net: labels ledger unreadable, scan skipped (${err.message})\n`);
+    process.exit(1);
+  }
   const results = [];
   for (const [name, entry] of Object.entries(labels)) {
     // Only look at done-state sessions that still lack a recorded delivery.

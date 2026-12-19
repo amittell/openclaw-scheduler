@@ -55,6 +55,8 @@
     "dispatch/label-lock.mjs",
     "dispatch/liveness.mjs",
     "dispatch/message-input.mjs",
+    "dispatch/openclaw-env.mjs",
+    "dispatch/overload.mjs",
     "dispatch/paths.mjs",
     "dispatch/session-store.mjs",
     "dispatch/source-context.mjs",

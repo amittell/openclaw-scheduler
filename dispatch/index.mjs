@@ -27,6 +27,8 @@
  *   3  -- OpenClaw refused a Gateway turn from an agent shell (ATTRIBUTED_SPAWN_REQUIRED)
  *   4  -- refused: the label already holds a live in-flight run (IN_FLIGHT_REFUSED;
  *          re-run with --force-retry to take over explicitly)
+ *   5  -- send: the message was definitely not delivered (no session for the
+ *          label, or a typed Gateway refusal); exit 1 means the outcome is unknown
  *
  * Usage: openclaw-scheduler <subcommand> [options]
  */
@@ -65,6 +67,8 @@ import {
 } from './hooks.mjs';
 import { resolveMessageInput } from './message-input.mjs';
 import { resolveDefaultDispatchModel } from './default-model.mjs';
+import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
+import { isOverloadError, SEND_NOT_DELIVERED_EXIT_CODE } from './overload.mjs';
 import {
   assertRouteMatchesSource,
   normalizeRoute,
@@ -159,17 +163,8 @@ const DEFAULT_DISPATCH_MODEL = resolveDefaultDispatchModel({
   homeDir: HOME_DIR,
 });
 
-/** Load gateway auth token from config or env */
-function getGatewayToken() {
-  if (process.env.OPENCLAW_GATEWAY_TOKEN) return process.env.OPENCLAW_GATEWAY_TOKEN;
-  try {
-    const configPath = join(HOME_DIR, '.openclaw', 'openclaw.json');
-    const cfg = JSON.parse(readFileSync(configPath, 'utf-8'));
-    return cfg?.gateway?.auth?.token || null;
-  } catch { return null; }
-}
-
-const GATEWAY_TOKEN = getGatewayToken();
+/** Load gateway auth token from env or the OpenClaw config (honors OPENCLAW_STATE_DIR/OPENCLAW_CONFIG_PATH). */
+const GATEWAY_TOKEN = resolveOpenClawGatewayToken({ env: process.env, homeDir: HOME_DIR });
 
 // -- Helpers --------------------------------------------------
 
@@ -815,19 +810,29 @@ function failAttributedSpawnRequired({ method, routeFlag, error }) {
 
 // -- Gateway Error Log Check ----------------------------------
 
+// A run's own lane error can be logged while the spawn RPC (15s + 5s CLI
+// grace) is still in flight, before spawnedAt is recorded.
+const LANE_ERROR_SPAWN_SLACK_MS = 30_000;
+
 /**
  * Check the gateway error log for the most recent diagnostic lane task error
  * matching a specific session key.
  *
  * Scans the last N bytes of gateway.err.log for diagnostic lane task errors
- * that reference the session key and returns the newest error line.
+ * that reference the session key and returns the newest error line. With
+ * spawnedAtMs, timestamped lines older than this run (less a small slack) are
+ * ignored, so a reused sessionKey is not failed by the previous run's error.
  *
  * @param {string} sessionKey - The session key to check
+ * @param {number} [spawnedAtMs=0] - When this run started (0 = unknown, no bound)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function getGatewayLaneTaskError(sessionKey) {
+function getGatewayLaneTaskError(sessionKey, spawnedAtMs = 0) {
   try {
-    const logPath = join(HOME_DIR, '.openclaw', 'logs', 'gateway.err.log');
+    const logPath = resolveOpenClawGatewayErrLogPath({ env: process.env, homeDir: HOME_DIR });
+    const notBeforeMs = Number.isFinite(spawnedAtMs) && spawnedAtMs > 0
+      ? spawnedAtMs - LANE_ERROR_SPAWN_SLACK_MS
+      : null;
     if (!existsSync(logPath)) return { found: false, error: null, timestamp: null };
 
     // Read last 512KB of the log (sufficient for recent errors)
@@ -851,6 +856,7 @@ function getGatewayLaneTaskError(sessionKey) {
       if (!errorMatch) continue;
 
       const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)/);
+      if (notBeforeMs !== null && tsMatch && Date.parse(tsMatch[1]) < notBeforeMs) continue;
       return {
         found: true,
         error: errorMatch[1],
@@ -869,19 +875,13 @@ function getGatewayLaneTaskError(sessionKey) {
  * matching a specific session key.
  *
  * @param {string} sessionKey - The session key to check
+ * @param {number} [spawnedAtMs=0] - When this run started (see getGatewayLaneTaskError)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function check529InGatewayLog(sessionKey) {
-  const OVERLOAD_PATTERNS = [
-    /529/i,
-    /failover\s*error/i,
-    /overload/i,
-    /temporarily\s+overloaded/i,
-  ];
-
-  const laneError = getGatewayLaneTaskError(sessionKey);
+function check529InGatewayLog(sessionKey, spawnedAtMs = 0) {
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs);
   if (!laneError.found || !laneError.error) return { found: false, error: null, timestamp: null };
-  if (!OVERLOAD_PATTERNS.some(p => p.test(laneError.error))) return { found: false, error: null, timestamp: null };
+  if (!isOverloadError(laneError.error)) return { found: false, error: null, timestamp: null };
 
   return {
     found: true,
@@ -977,7 +977,7 @@ function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, 
     return { shouldResolve: false, reason: null, errorMsg: null };
   }
 
-  const laneError = getGatewayLaneTaskError(sessionKey);
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs);
   if (laneError.found && laneError.error) {
     return {
       shouldResolve: true,
@@ -1375,7 +1375,7 @@ function checkSessionTurnAborted(labelEntry, sessionsStore) {
 function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0) {
   // 0. Check gateway error log for 529/overload errors FIRST.
   //    If we find a 529, we should resolve as error, not done.
-  const logCheck = check529InGatewayLog(sessionKey);
+  const logCheck = check529InGatewayLog(sessionKey, spawnedAtMs);
 
   if (sessionsStore === null) {
     // Store unavailable -- safe default is to NOT auto-resolve
@@ -2147,7 +2147,7 @@ async function activateDispatchRun({
     }
   }
   if (!spawnConfirmed) {
-    const laneError = getGatewayLaneTaskError(sessionKey);
+    const laneError = getGatewayLaneTaskError(sessionKey, toTimestampMs(getLabel(label)?.spawnedAt) || 0);
     if (laneError.found && laneError.error) {
       const spawnError = `spawn-failure: ${laneError.error}`;
       process.stderr.write(`[${agentBrand}] WARNING: ${spawnError}\n`);
@@ -4211,7 +4211,7 @@ async function cmdSend(flags, subcommand = 'send') {
   let sessionKey = directKey;
   if (!sessionKey) {
     const entry = getLabel(label);
-    if (!entry?.sessionKey) die(`No session found for label "${label}"`);
+    if (!entry?.sessionKey) die(`No session found for label "${label}"`, SEND_NOT_DELIVERED_EXIT_CODE);
     sessionKey = entry.sessionKey;
   }
   try {
@@ -4260,6 +4260,12 @@ async function cmdSend(flags, subcommand = 'send') {
   } catch (err) {
     if (isAttributionRefusal(err)) {
       failAttributedSpawnRequired({ method: 'agent', routeFlag: '--send-via', error: err });
+    }
+    // A typed pre-mutation refusal proves no turn started; callers (the 529
+    // retry) may then fall back to a fresh session. Anything else, including a
+    // timeout, may have delivered the message and keeps the generic exit 1.
+    if (isDefiniteGatewayRejection(err)) {
+      die(`Failed to send message (gateway rejected it, not delivered): ${err.message}`, SEND_NOT_DELIVERED_EXIT_CODE);
     }
     die(`Failed to send message: ${err.message}`);
   }
