@@ -32,6 +32,7 @@ import {
 import { detectTransientError } from './dispatcher-utils.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
+import { buildPayloadToolsNote } from './payload-tools.js';
 
 /**
  * DispatchResult shape (returned by every strategy):
@@ -2857,10 +2858,12 @@ export async function executeMain(job, ctx, deps) {
   const modelNote = job.payload_thinking
     ? `[SYSTEM NOTE -- model policy]\nPrefer reasoning depth: ${job.payload_thinking}.\n[END SYSTEM NOTE]\n\n`
     : '';
+  const payloadToolsNote = buildPayloadToolsNote(job);
+  const toolsNote = payloadToolsNote ? `${payloadToolsNote}\n\n` : '';
 
   const deliveryInstruction = buildFireAndForgetDeliveryInstruction(job);
 
-  const prompt = `${executionNote ? `${executionNote}\n\n` : ''}${modelNote}${deliveryInstruction}${job.payload_message}`;
+  const prompt = `${executionNote ? `${executionNote}\n\n` : ''}${modelNote}${toolsNote}${deliveryInstruction}${job.payload_message}`;
   await sendSystemEvent(prompt, 'now');
 
   result.summary = 'System event dispatched (fire-and-forget)';

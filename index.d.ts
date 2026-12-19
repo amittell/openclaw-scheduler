@@ -58,6 +58,15 @@ export interface JobSpec {
   payload_model_fallback?: string | null;
   payload_thinking?: string | null;
   payload_timeout_seconds?: number;
+  /**
+   * Declarative tool grants for the job's agent turn. Input: non-empty array
+   * of tool names (1-32 unique entries, up to 128 characters each) or null
+   * to clear; duplicates collapse. Persisted as a canonical JSON string, so
+   * persisted records read back the JSON string (null when unset). The
+   * scheduler declares the requirement to the agent in its prompt; it is not
+   * enforced at the Gateway. Agent jobs only; not supported for handoff v4.
+   */
+  payload_tools?: string[] | string | null;
   payload_scope?: 'own' | 'global';
   execution_intent?: 'execute' | 'plan' | 'fire-and-forget';
   execution_read_only?: number | boolean;
