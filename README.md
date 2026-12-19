@@ -1689,6 +1689,7 @@ All CLI commands support `--json` for machine-readable output (useful for piping
 | `SCHEDULER_BACKUP_BUCKET` | `scheduler-backups` | MinIO bucket for snapshots |
 | `SCHEDULER_BACKUP_PREFIX` | `scheduler` | Object prefix inside bucket |
 | `SCHEDULER_ARTIFACTS_DIR` | `~/.openclaw/scheduler/artifacts` | Directory for offloaded shell stdout/stderr files |
+| `SCHEDULER_ATTACHMENT_ROOTS` | *(unset)* | Extra absolute directories, separated by `:` (`;` on Windows), under which a shell job's `[IMAGE:/abs/path]` stdout marker may name a file to attach to its delivery. Without it, only files under the OS temp directory, `/tmp` and `SCHEDULER_ARTIFACTS_DIR` (except its `runs/` and `deliveries/` output) are attached; symbolic links are resolved first. A marker naming any other file is dropped from the output and logged as a skipped attachment, and the run still completes |
 | `SCHEDULER_DEBUG` | *(unset)* | `1` or `true` enables debug logging; `0` or `false` disables it |
 | `SCHEDULER_ALERT_TARGET` | *(unset; alerts disabled)* | Explicit numeric Telegram operator chat ID for repeated isolated-job failures. Surrounding whitespace is trimmed; zero, usernames, prefixes, embedded whitespace and unsafe integers are rejected. No default recipient or fallback route is used. Alerts are attempted only after successful completion bookkeeping commits. |
 | `SCHEDULER_SHELL` | `/bin/zsh` (macOS), `/bin/bash` (Linux/WSL2) | Shell used for shell jobs |

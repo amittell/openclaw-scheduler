@@ -3008,6 +3008,15 @@ export async function executeShell(job, ctx, deps) {
   if (shellResult.imageAttachments?.length > 0) {
     result.imageAttachments = shellResult.imageAttachments;
   }
+  for (const skipped of shellResult.skippedAttachments || []) {
+    // An [IMAGE:] marker naming a file outside the attachment roots is not
+    // attached; the run itself is unaffected (review M6 / B-M1).
+    log('warn', `Skipped [IMAGE:] attachment for ${job.name}: ${skipped.reason}`, {
+      runId: ctx.run.id,
+      jobId: job.id ?? null,
+      path: skipped.path,
+    });
+  }
   result.runFinishFields = {
     context_summary: {
       ...shellResult.contextSummary,
