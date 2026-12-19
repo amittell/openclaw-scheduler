@@ -55,7 +55,7 @@ function result(status = 'error', content = 'non-transient synthetic configurati
   return { status, summary: content, content, errorMessage: status === 'error' ? content : null, runFinishFields: {}, skipAgentCleanup: true, skipChildren: true, skipDequeue: true, skipJobUpdate: false, skipDelivery: false };
 }
 
-test('completion rollback sends no alert and restores run/counter with real SQLite', async () => {
+test('completion rollback sends no alert and records one terminal error with real SQLite', async () => {
   let job = fixture();
   job = updateJob(job.id, { consecutive_errors: 1, delivery_mode: 'announce', delivery_to: 'not-an-id' });
   const run = createRun(job.id);
@@ -63,8 +63,11 @@ test('completion rollback sends no alert and restores run/counter with real SQLi
   const { deps, ctx } = setup(job, run, null, async payload => { calls.push(payload); });
   await assert.rejects(finalizeDispatch(job, ctx, result(), deps), /requires both channel and target/);
   await Promise.resolve();
-  assert.equal(getRun(run.id).status, 'running');
-  assert.equal(getJob(job.id).consecutive_errors, 1);
+  // The rolled-back bookkeeping is replaced by the fallback terminal error,
+  // which counts the failure once and has no external effects.
+  assert.equal(getRun(run.id).status, 'error');
+  assert.match(getRun(run.id).error_message, /Completion bookkeeping failed/);
+  assert.equal(getJob(job.id).consecutive_errors, 2);
   assert.equal(calls.length, 0, 'no external alert from a rolled-back completion');
 });
 
@@ -174,15 +177,15 @@ test('cron transient retry advances its occurrence and counts failures once acro
   assert.equal(getDispatchBacklogCount(job.id), 0);
 });
 
-test('delivery validation rolls back transient retry, occurrence and counter together', async () => {
+test('delivery validation rolls back the transient retry and records one error without a retry', async () => {
   const job = updateJob(fixture().id, { delivery_mode: 'announce', delivery_to: 'not-an-id' });
   const run = createRun(job.id);
   const { deps, ctx } = setup(job, run);
   await assert.rejects(finalizeDispatch(job, ctx, result('error', 'Chat completions failed (500): Internal Server Error'), deps), /requires both channel and target/);
-  assert.equal(getRun(run.id).status, 'running');
+  assert.equal(getRun(run.id).status, 'error');
   assert.equal(getRun(run.id).retry_count, 0);
-  assert.equal(getJob(job.id).last_run_at, null);
-  assert.equal(getJob(job.id).consecutive_errors, 0);
+  assert.equal(getJob(job.id).last_status, 'error');
+  assert.equal(getJob(job.id).consecutive_errors, 1, 'the failure is counted once');
   assert.equal(getJob(job.id).enabled, 1);
-  assert.equal(getDispatchBacklogCount(job.id), 0);
+  assert.equal(getDispatchBacklogCount(job.id), 0, 'the rolled-back retry is not scheduled again');
 });

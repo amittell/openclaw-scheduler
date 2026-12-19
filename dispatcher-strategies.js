@@ -31,6 +31,7 @@ import {
   persistPreparedArtifactBoundEvidence,
 } from './evidence-runtime.js';
 import { detectTransientError } from './dispatcher-utils.js';
+import { persistTerminalEvidence } from './runs.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
 
@@ -1529,21 +1530,105 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   const commitBookkeeping = () => commitCompletionBookkeeping
     ? commitCompletionBookkeeping(getDb(), performBookkeeping)
     : performBookkeeping();
+
+  // Completion bookkeeping is all-or-nothing, so an exception inside it (an
+  // incomplete delivery route, a job that cannot be deleted yet, a database
+  // error) also rolls back the terminal transition. Without this fallback the
+  // run would stay `running` until the health check marked it `timeout` and
+  // possibly retried work that had already finished. The fallback records a
+  // terminal error with no post-completion effects: no retry, delivery,
+  // children, or failure alert. It still releases the idempotency key, fails
+  // the dispatch and advances the job's schedule, so a cron job keeps firing.
+  // It commits only while this dispatcher still owns the run (the fenced
+  // transition is a no-op otherwise); the caller still sees the original error.
+  const commitFinalizationFailure = (finalizationError) => {
+    if (typeof completeRunFenced !== 'function' || typeof transitionRunTerminal !== 'function') return null;
+    const reason = String(finalizationError?.message || finalizationError || 'unknown error').slice(0, 500);
+    const message = `Completion bookkeeping failed after the run finished with status ${result.status}; `
+      + `recorded as error without retry, delivery or child triggers: ${reason}`;
+    const applyFallback = (fields) => () => {
+      const completion = completeRunFenced({
+        runId: ctx.run.id,
+        status: 'error',
+        fields,
+        ownerId: fence?.ownerId || null,
+        fencingToken: fence?.fencingToken || null,
+        transitionRunTerminal,
+      });
+      if (!completion.changed || completion.fenced) return completion;
+      (deps.persistTerminalEvidence || persistTerminalEvidence)(
+        job, ctx.run.id, completion.status, fields, {}, { db: getDb() },
+      );
+      if (ctx.idemKey) releaseIdempotencyKey(ctx.idemKey);
+      if (!result.skipAgentCleanup && job.agent_id) setAgentStatus(job.agent_id, 'idle', null);
+      if (ctx.dispatchRecord) {
+        setDispatchStatus(ctx.dispatchRecord.id, completion.cancelled ? 'cancelled' : 'failed', {
+          lastError: completion.cancelled ? 'Run cancelled' : message.slice(0, 500),
+        });
+      }
+      if (!completion.cancelled) {
+        try {
+          // A savepoint: a schedule update that throws (for example a one-shot
+          // job that still has another active run) must not undo the terminal
+          // state recorded above.
+          getDb().transaction(() => {
+            if (!result.skipJobUpdate) updateJobAfterRun(job, 'error');
+            if (!result.skipDequeue) dequeueJob(job.id);
+          })();
+        } catch (scheduleError) {
+          log('error', `Schedule update after failed completion bookkeeping also failed: ${job.name}: ${scheduleError.message}`, {
+            runId: ctx.run.id,
+            jobId: job.id,
+          });
+        }
+      }
+      return completion;
+    };
+    // Retry with only the error fields in case a finish field caused the failure.
+    for (const fields of [
+      { ...finishFields, summary: message, error_message: message },
+      { summary: message, error_message: message },
+    ]) {
+      try {
+        return getDb().transaction(applyFallback(fields)).immediate();
+      } catch (fallbackError) {
+        log('error', `Fallback terminal state could not be recorded for ${job.name}: ${fallbackError.message}`, {
+          runId: ctx.run.id,
+          jobId: job.id,
+        });
+      }
+    }
+    return null;
+  };
+
   let bookkeeping;
   try {
-    bookkeeping = commitBookkeeping();
-  } catch (error) {
-    if (
-      error?.code !== 'EVIDENCE_STATUS_REPREPARE_REQUIRED'
-      || !preparesV4Evidence
-      || !commitCompletionBookkeeping
-    ) throw error;
     try {
-      preparedV4Evidence = await prepareV4EvidenceForStatus(error.effectiveStatus);
-    } catch (preparationError) {
-      handleV4EvidenceFailure(preparationError);
+      bookkeeping = commitBookkeeping();
+    } catch (error) {
+      if (
+        error?.code !== 'EVIDENCE_STATUS_REPREPARE_REQUIRED'
+        || !preparesV4Evidence
+        || !commitCompletionBookkeeping
+      ) throw error;
+      try {
+        preparedV4Evidence = await prepareV4EvidenceForStatus(error.effectiveStatus);
+      } catch (preparationError) {
+        handleV4EvidenceFailure(preparationError);
+      }
+      bookkeeping = commitBookkeeping();
     }
-    bookkeeping = commitBookkeeping();
+  } catch (error) {
+    const fallback = commitFinalizationFailure(error);
+    if (fallback?.changed && !fallback.fenced) {
+      log('error', `Completion bookkeeping failed for ${job.name}; recorded the run as ${fallback.status} without post-run effects`, {
+        runId: ctx.run.id,
+        jobId: job.id,
+        reportedStatus: result.status,
+        error: error?.message || String(error),
+      });
+    }
+    throw error;
   }
 
   if (bookkeeping.suppressed) {

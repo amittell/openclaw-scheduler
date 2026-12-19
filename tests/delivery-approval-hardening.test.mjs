@@ -186,13 +186,31 @@ test('delivery enqueue participates in an existing completion transaction', () =
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM delivery_outbox').get().count, 1);
 
   db.transaction(() => {
-    assert.throws(() => handleDelivery(job, 'invalid attachment', {
+    assert.throws(() => enqueueDelivery({
       db,
-      eventId: 'invalid-attachment-event',
-      imageAttachments: ['not-an-absolute-path'],
+      channel: 'telegram',
+      target: 'transaction-target',
+      body: 'invalid attachment',
+      attachments: ['not-an-absolute-path'],
     }), /must be absolute/);
   })();
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM delivery_outbox').get().count, 1);
+
+  // A job delivery notes an attachment it cannot stage instead of failing.
+  let skipped;
+  db.transaction(() => {
+    skipped = handleDelivery(job, 'invalid attachment', {
+      db,
+      eventId: 'invalid-attachment-event',
+      imageAttachments: ['not-an-absolute-path'],
+    });
+  })();
+  assert.equal(skipped.attachments.length, 0);
+  assert.equal(
+    skipped.body,
+    'invalid attachment\n\nattachment not-an-absolute-path skipped: attachment path must be absolute',
+  );
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM delivery_outbox').get().count, 2);
 });
 
 test('attachment staging is rollback-safe inside an enclosing transaction', () => {
