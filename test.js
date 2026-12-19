@@ -3790,7 +3790,7 @@ console.log('\n-- Isolated dispatch primitive: no subprocess spawn --');
   const gateway = await import('./gateway.js');
 
   // 1. Source-level check: the isolated dispatch primitive must not pull in
-  // child_process. Note: gateway.js still imports execFileSync for the
+  // child_process. Note: gateway.js still imports execFile for the
   // legacy executeMain/fire-and-forget sendSystemEvent path, so the assertion
   // narrows to the primitive's own definition rather than the whole module.
   const gatewaySrc = readFileSync(join(import.meta.dirname || '.', 'gateway.js'), 'utf-8');

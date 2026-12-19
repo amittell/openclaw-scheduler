@@ -729,15 +729,6 @@ const VALID_MODES = new Set(['now', 'queue']);
 // so a hung CLI cannot pin a fire-and-forget run indefinitely.
 const SYSTEM_EVENT_TIMEOUT_MS = 20_000;
 
-function execFileText(file, args, options) {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, options, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(stdout);
-    });
-  });
-}
-
 export async function sendSystemEvent(text, mode = 'now', opts = {}) {
   if (!VALID_MODES.has(mode)) {
     throw new Error(`Invalid mode '${mode}': must be one of ${[...VALID_MODES].join(', ')}`);
@@ -746,10 +737,13 @@ export async function sendSystemEvent(text, mode = 'now', opts = {}) {
     ? opts.timeoutMs
     : SYSTEM_EVENT_TIMEOUT_MS;
   try {
-    const result = await execFileText(
-      'openclaw', ['system', 'event', '--text', text, '--mode', mode, '--json'],
-      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 },
-    );
+    const result = await new Promise((resolve, reject) => {
+      execFile(
+        'openclaw', ['system', 'event', '--text', text, '--mode', mode, '--json'],
+        { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      );
+    });
     // Strip any non-JSON prefix (e.g. openclaw doctor output) before parsing
     const jsonStart = result.indexOf('{');
     const clean = jsonStart >= 0 ? result.slice(jsonStart) : result;
