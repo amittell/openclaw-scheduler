@@ -275,7 +275,7 @@ launchctl print gui/$UID/ai.openclaw.scheduler
 sudo launchctl print system/ai.openclaw.scheduler
 
 # Either mode
-sleep 5 && tail -5 /tmp/openclaw-scheduler.log
+sleep 5 && tail -5 ~/.openclaw/scheduler/logs/scheduler.log
 ```
 
 ---
@@ -303,7 +303,7 @@ const job = createJob({
 getDb().prepare(\"UPDATE jobs SET next_run_at = datetime('now', '-1 second') WHERE id = ?\").run(job.id);
 console.log('Created smoke test:', job.id);
 "
-sleep 20 && tail -10 /tmp/openclaw-scheduler.log
+sleep 20 && tail -10 ~/.openclaw/scheduler/logs/scheduler.log
 ```
 
 Look for: `Dispatching: Smoke Test` → `Completed: Smoke Test`
@@ -351,7 +351,7 @@ node cli.js jobs list
 
 Wait for the next scheduled job and confirm:
 ```bash
-tail -f /tmp/openclaw-scheduler.log
+tail -f ~/.openclaw/scheduler/logs/scheduler.log
 # Or after it fires:
 node cli.js runs list <job-id>
 ```

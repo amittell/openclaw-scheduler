@@ -16,8 +16,10 @@ Environment=SCHEDULER_STALE_THRESHOLD_S=90
 # Environment=SCHEDULER_DEBUG=1
 Restart=always
 RestartSec=5
-StandardOutput=append:/tmp/openclaw-scheduler.log
-StandardError=append:/tmp/openclaw-scheduler.log
+# Logs go to an owner-only directory under the scheduler home. Create it
+# before the first start: mkdir -p -m 700 ~/.openclaw/scheduler/logs
+StandardOutput=append:%h/.openclaw/scheduler/logs/scheduler.log
+StandardError=append:%h/.openclaw/scheduler/logs/scheduler.log
 
 [Install]
 WantedBy=default.target

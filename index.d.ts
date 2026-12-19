@@ -972,6 +972,7 @@ export const db: {
   applyBundledSchema(label?: string): SchedulerDatabase;
   initDb(): Promise<unknown>;
   checkpointWal(): { busy: number; checkpointed: number; log: number } | null;
+  restrictDbFilePermissions(dbPath: string): void;
   closeDb(): void;
 };
 
@@ -1240,6 +1241,10 @@ export const paths: {
   resolveServiceWorkingDirectory(params?: DbPathParams): string;
   resolveArtifactsDir(params?: ArtifactsDirParams): string;
   ensureArtifactsDir(dirPath: string): string;
+  ensurePrivateDir(dirPath: string): string;
+  resolveSchedulerLogPath(env?: Record<string, string | undefined>): string;
+  PRIVATE_DIR_MODE: number;
+  PRIVATE_FILE_MODE: number;
 };
 
 export const promptContext: {
