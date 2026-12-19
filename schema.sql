@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   delivery_mode   TEXT DEFAULT 'announce',            -- 'announce' | 'announce-always' | 'none'
   delivery_channel TEXT,
   delivery_to     TEXT,
-  delivery_summary TEXT DEFAULT 'none',               -- 'none' | 'llm' (v31: LLM summary of long delivery bodies; v32: 'llm' is the code default for non-v4 jobs at write time — the stored 'none' default covers pre-v32 rows and handoff v4 jobs, which always store 'none')
+  delivery_summary TEXT DEFAULT 'none',               -- 'none' | 'llm' (v31: LLM summary of long delivery bodies; since 0.6.11, no schema bump: 'llm' is the code default for non-v4 jobs at write time — the stored 'none' default covers rows written before 0.6.11 and handoff v4 jobs, which always store 'none')
   delivery_from   TEXT DEFAULT NULL,                  -- line prefix: deliver from the last line that starts with it (NULL = full text); schema version stays 31
   
   -- Metadata
@@ -885,8 +885,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Fresh installs seed all versions 1-30 (all columns already in schema above).
--- Existing installs are brought up to v30 by migrate-consolidate.js.
+-- Fresh installs seed all versions 1-31 (all columns already in schema above).
+-- Existing installs are brought up to v31 by migrate-consolidate.js.
 INSERT OR IGNORE INTO schema_migrations (version) VALUES (1);
 INSERT OR IGNORE INTO schema_migrations (version) VALUES (2);
 INSERT OR IGNORE INTO schema_migrations (version) VALUES (3);

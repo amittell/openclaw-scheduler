@@ -514,15 +514,15 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
     // the v4 contract carries it. The field stays at its current value for v4
     // jobs and 'llm' is refused with a descriptive error.
     //
-    // v32: the gate fires ONLY when the caller explicitly set 'llm' (raw input
-    // presence), never on the code default. Since v32 the default for non-v4
-    // jobs is 'llm' (unset means summarize), so basing the gate on the
-    // defaulted/merged value would reject every v4 create or update that does
-    // not mention the field. A v4 job that never sets the field keeps its
+    // Since 0.6.11 (no schema bump) the gate fires ONLY when the caller
+    // explicitly set 'llm' (raw input presence), never on the code default.
+    // Since 0.6.11 the default for non-v4 jobs is 'llm' (unset means
+    // summarize), so basing the gate on the defaulted/merged value would
+    // reject every v4 create or update that does not mention the field. A v4 job that never sets the field keeps its
     // stored 'none' (no summarization, no error); a v4 create or update that
     // explicitly passes 'llm' is still refused.
     //
-    // v32 (PR #91 finding): an explicit null is also refused for v4 jobs. A
+    // PR #91 finding: an explicit null is also refused for v4 jobs. A
     // null update is accepted and persisted as NULL, and the delivery-time
     // fallback treats a missing delivery_summary as 'llm'; without this gate
     // a v4 job could be flipped into summarization through that fallback,
@@ -1519,7 +1519,7 @@ export function createJob(opts) {
     normalized.delivery_mode || 'announce',
     normalized.delivery_channel || null,
     normalized.delivery_to || null,
-    // v32: summarize long delivery bodies by default. The default lives at
+    // Since 0.6.11 (no schema bump): summarize long delivery bodies by default. The default lives at
     // write time (this INSERT), not as a DB migration: a non-v4 job that never
     // sets delivery_summary stores 'llm', while pre-existing rows that stored
     // 'none' under the old default keep it — a stored 'none' is always the

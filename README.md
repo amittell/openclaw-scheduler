@@ -15,7 +15,7 @@ It can coexist with native OpenClaw cron. Do not run the same job in both system
 **Default location:** `~/.openclaw/scheduler/`
 **Service:** `ai.openclaw.scheduler` (macOS launchd: LaunchAgent or LaunchDaemon)
 **Runtime:** Node.js 22, 24, 25, or 26 (ESM), SQLite via `better-sqlite3`, cron parsing via `croner`
-**Schema:** version 28
+**Schema:** version 31
 **Tests:** run with `npm test` (legacy suite, isolated focused tests, docs, and agentcli integration when a checkout is present; hosted CI requires a pinned public checkout)
 **Platform:** macOS · Linux · Windows (WSL2)
 
@@ -715,6 +715,17 @@ Scheduler tick (every 10s)
   └─ Trigger child jobs if any (workflow chain)
 ```
 
+**Cron occurrences are coalesced while a run is in flight.** `next_run_at`
+advances only when a run finishes, and then to the next cron fire after the
+current time. Occurrences that fall due while the job's run is still active do
+not start extra runs and are not caught up afterwards: a 10-minute run of a
+`*/1 * * * *` job produces one run, not ten. `overlap_policy` therefore never
+applies to a job's own cron occurrences. It decides what happens when another
+dispatch of the same job arrives while a run is active (a manual `jobs run`, a
+workflow-chain trigger, or a retry): `skip` drops it, `allow` starts a
+concurrent run, and `queue` defers it until the active run completes (up to
+`max_queued_dispatches`).
+
 ### Main Session Jobs
 
 For jobs that need the main session context (rare), use
@@ -790,7 +801,7 @@ channel-specific target (chat ID, channel ID, phone number, handle, etc.).
 
 By default the scheduler posts a job's raw output to the channel. For noisy
 runs (long test suites, verbose logs, big reports) that can be a wall of text.
-Since v32 the scheduler asks the OpenClaw gateway to summarize long output into
+Since 0.6.11 the scheduler asks the OpenClaw gateway to summarize long output into
 2-4 plain-English sentences before it is posted, unless the job opts out with
 `delivery_summary: "none"`.
 
@@ -1478,7 +1489,7 @@ openclaw-scheduler agents register <id> [name]
 
 ## Database Schema
 
-**Schema version:** 28 | **Mode:** WAL | **Foreign keys:** ON
+**Schema version:** 31 | **Mode:** WAL | **Foreign keys:** ON
 
 ### Tables
 
@@ -1852,8 +1863,12 @@ Use `--legacy-json ~/.openclaw/cron/jobs.json` only for an old export.
 
 ### Schema baseline
 
-The current package uses schema version 30. Schema v30 adds identifier-only
-authoritative inbound source fields to durable watcher and watchdog jobs.
+The current package uses schema version 31. Schema v31 adds LLM summarization
+of long delivery bodies (`jobs.delivery_summary`,
+`delivery_outbox.summary_source`). Schema v30 adds identifier-only
+authoritative inbound source fields to durable watcher and watchdog jobs. The
+per-job `jobs.delivery_from` column (0.6.13) was added without a schema version
+bump, so an older v31 release can still open the database after a rollback.
 
 - Net-new installs apply `schema.sql` transactionally.
 - Existing databases run the idempotent consolidation migration, then reapply the current schema. Migration 28 preserves existing state while rebuilding legacy completion debt rows with a derived delivery scope, multipart outbox coordinates, and immutable checksum evidence. Migration 29 adds handoff v4 artifacts, proof replay claims, runtime events, provider sessions, credential presentations, exact source-run bindings, and signed evidence metadata without rewriting earlier jobs or runs.
@@ -1938,8 +1953,8 @@ See [BEST-PRACTICES.md](BEST-PRACTICES.md) for:
 ├── attachment-store.js       # Durable attachment staging and integrity metadata
 ├── governance.js             # Execution-time governance enforcement
 ├── db.js                  # SQLite connection, fail-closed schema init, WAL checkpoints
-├── schema.sql             # Complete schema (v28)
-├── migrate-consolidate.js # Single migration for existing DBs through v28
+├── schema.sql             # Complete schema (v31)
+├── migrate-consolidate.js # Single migration for existing DBs through v31
 ├── jobs.js                # Job CRUD, cron, chains, cycle detection, resource pools, queue
 ├── runs.js                # Run lifecycle, stale/timeout, cancellation, context summary
 ├── messages.js            # Inter-agent message queue (priority, TTL, typed messages)
