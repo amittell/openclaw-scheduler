@@ -116,9 +116,13 @@ function skippedAttachmentName(rawInput, ordinal) {
 
 /** A short reason without the source path, for a note in the delivered text. */
 function skippedAttachmentReason(error) {
-  if (error?.code === 'ENOENT') return 'file not found';
+  // Filesystem errors carry the full path in their message; map them instead.
+  if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return 'file not found';
   if (error?.code === 'EACCES' || error?.code === 'EPERM') return 'permission denied';
   if (error?.code === 'ELOOP') return 'symbolic links are not allowed';
+  if (error?.code === 'EISDIR') return 'not a regular file';
+  if (error?.code) return 'could not be read';
+  // Messages thrown here end with ": <absolute path>"; keep only the reason.
   const message = String(error?.message || 'could not be read');
   const pathStart = message.indexOf(': /');
   return (pathStart >= 0 ? message.slice(0, pathStart) : message).slice(0, 200);

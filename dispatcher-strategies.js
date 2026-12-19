@@ -31,7 +31,7 @@ import {
   persistPreparedArtifactBoundEvidence,
 } from './evidence-runtime.js';
 import { detectTransientError } from './dispatcher-utils.js';
-import { persistTerminalEvidence } from './runs.js';
+import { persistTerminalEvidence, quarantineRunRecovery } from './runs.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
 
@@ -1556,9 +1556,15 @@ export async function finalizeDispatch(job, ctx, result, deps) {
         transitionRunTerminal,
       });
       if (!completion.changed || completion.fenced) return completion;
-      (deps.persistTerminalEvidence || persistTerminalEvidence)(
-        job, ctx.run.id, completion.status, fields, {}, { db: getDb() },
-      );
+      try {
+        (deps.persistTerminalEvidence || persistTerminalEvidence)(
+          job, ctx.run.id, completion.status, fields, {}, { db: getDb() },
+        );
+      } catch (cause) {
+        throw Object.assign(new Error(`Terminal evidence could not be recorded: ${cause.message}`, { cause }), {
+          code: 'FALLBACK_EVIDENCE_PERSIST_FAILED',
+        });
+      }
       if (ctx.idemKey) releaseIdempotencyKey(ctx.idemKey);
       if (!result.skipAgentCleanup && job.agent_id) setAgentStatus(job.agent_id, 'idle', null);
       if (ctx.dispatchRecord) {
@@ -1566,6 +1572,9 @@ export async function finalizeDispatch(job, ctx, result, deps) {
           lastError: completion.cancelled ? 'Run cancelled' : message.slice(0, 500),
         });
       }
+      // A job the run asked to disable (failed credential cleanup, for
+      // example) stays disabled: the rolled-back bookkeeping did that.
+      if (result.cleanupFailed || result.disableJob) updateJob(job.id, { enabled: 0 });
       if (!completion.cancelled) {
         try {
           // A savepoint: a schedule update that throws (for example a one-shot
@@ -1585,6 +1594,7 @@ export async function finalizeDispatch(job, ctx, result, deps) {
       return completion;
     };
     // Retry with only the error fields in case a finish field caused the failure.
+    let evidenceError = null;
     for (const fields of [
       { ...finishFields, summary: message, error_message: message },
       { summary: message, error_message: message },
@@ -1596,9 +1606,39 @@ export async function finalizeDispatch(job, ctx, result, deps) {
           runId: ctx.run.id,
           jobId: job.id,
         });
+        if (fallbackError?.code === 'FALLBACK_EVIDENCE_PERSIST_FAILED') {
+          evidenceError = fallbackError;
+          break;
+        }
       }
     }
-    return null;
+    if (!evidenceError) return null;
+    // Declared evidence cannot be produced for an error status (for example a
+    // signed v4 evidence provider). Fail closed as the health check would:
+    // recovery_blocked, job disabled, dispatch failed.
+    try {
+      const quarantine = (deps.quarantineRunRecovery || quarantineRunRecovery)(
+        ctx.run.id,
+        `${message}; ${evidenceError.message}`.slice(0, 1000),
+        { db: getDb(), dispatcherFence: fence },
+      );
+      if (!quarantine?.changed) return null;
+      if (ctx.idemKey) releaseIdempotencyKey(ctx.idemKey);
+      if (!result.skipAgentCleanup && job.agent_id) setAgentStatus(job.agent_id, 'idle', null);
+      return {
+        changed: true,
+        run: quarantine.run,
+        status: quarantine.run?.status || 'recovery_blocked',
+        cancelled: false,
+        fenced: false,
+      };
+    } catch (quarantineError) {
+      log('error', `Run could not be quarantined after failed completion bookkeeping: ${job.name}: ${quarantineError.message}`, {
+        runId: ctx.run.id,
+        jobId: job.id,
+      });
+      return null;
+    }
   };
 
   let bookkeeping;

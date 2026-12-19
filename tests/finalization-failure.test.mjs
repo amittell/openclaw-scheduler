@@ -141,6 +141,21 @@ for (const status of ['ok', 'error']) {
   });
 }
 
+test('a job the failed run asked to disable stays disabled after the fallback', async () => {
+  const job = fixture({ delivery_mode: 'announce', delivery_to: 'not-an-id' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('error', 'Credential cleanup failed', { cleanupFailed: true }), deps),
+    /requires both channel and target/,
+  );
+
+  assert.equal(getRun(run.id).status, 'error');
+  assert.equal(getJob(job.id).enabled, 0, 'the rolled-back disable is applied again');
+  assert.equal(retryRows(job.id).length, 0);
+});
+
 test('a delete_after_run job with another active run still ends its finished run', async () => {
   const job = fixture({ delete_after_run: 1 });
   const { claimed, run, idemKey } = claimedOccurrence(job);
