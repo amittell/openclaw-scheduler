@@ -21,8 +21,12 @@ All notable changes to this project will be documented in this file.
   before, matching the gateway's classification. A failed or errored run is
   never silenced, so a broken job stays visible. The raw reply is checked
   before `delivery_from` (a silent run logs no missing-marker warning) and a
-  marker-selected token-only report is silent too. Shell jobs are silent when
-  the command prints only the token on a successful run.
+  marker-selected token-only report is silent too; a successful announce
+  whose `deliveryOverride` resolves to only the token (shell `delivery_from`
+  included) is silent as well. Shell jobs are silent when the raw command
+  output is only the token — checked before attachment-marker stripping —
+  and the suppression is revoked if post-run verification later fails the
+  job, so the failure notification still goes out.
 
 ## [0.6.13] -- 2026-11-25
 

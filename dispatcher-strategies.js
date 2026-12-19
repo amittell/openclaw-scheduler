@@ -921,6 +921,18 @@ export async function finalizeDispatch(job, ctx, result, deps) {
     storeRunArtifact: deps.storeRunArtifact,
   });
   result = await applyVerificationContract(job, ctx, result, deps);
+  // A silent-reply suppression was set while the run still looked successful
+  // (shell jobs decide in executeShell, before verification runs). If the
+  // verification contract made the run fail, the failure notification must go
+  // out: undo only the token-induced suppression, never a deliberate one.
+  if (result.tokenSilenced && result.status !== 'ok') {
+    result.tokenSilenced = false;
+    result.skipDelivery = false;
+    log?.('info', `Silent reply revoked: ${job?.name ?? 'job'} failed post-run verification`, {
+      runId: ctx?.run?.id ?? null,
+      status: result.status,
+    });
+  }
   if (result.preserveForRecovery) {
     ctx.preserveForRecovery = true;
     await cleanupDispatchMaterialization(job, ctx, deps);
@@ -1135,6 +1147,7 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   // selected check covers a marker that selects a token-only report.
   if (deliversContent && result.status === 'ok' && isSilentReplyText(result.content)) {
     result.skipDelivery = true;
+    result.tokenSilenced = true;
     log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
       runId: ctx.run.id,
       jobId: job.id ?? null,
@@ -1146,10 +1159,26 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   if (deliversContent && !result.skipDelivery
     && result.status === 'ok' && isSilentReplyText(deliveryText)) {
     result.skipDelivery = true;
+    result.tokenSilenced = true;
     log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
       runId: ctx.run.id,
       jobId: job.id ?? null,
       viaDeliveryFrom: true,
+    });
+  }
+  // A deliveryOverride bypasses the content checks above; a successful
+  // announce whose effective outgoing body was overridden to only the token
+  // (for example a shell job whose delivery_from selected it) is silence too.
+  if (!result.skipDelivery && result.status === 'ok'
+    && result.deliveryOverride != null
+    && ['announce', 'announce-always'].includes(job.delivery_mode)
+    && isSilentReplyText(result.deliveryOverride)) {
+    result.skipDelivery = true;
+    result.tokenSilenced = true;
+    log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
+      runId: ctx.run.id,
+      jobId: job.id ?? null,
+      viaDeliveryOverride: true,
     });
   }
   const fullBody = String(result.deliveryOverride ?? result.content ?? '');
@@ -3045,11 +3074,15 @@ export async function executeShell(job, ctx, deps) {
     // delivery_from selects the payload before the failure header is added.
     const announcePayload = shellResult.deliveryText.trim() ? shellResult.deliveryText : shellResult.errorMessage;
     const deliveryFromOpts = { log, runId: ctx.run.id };
-    if (shellResult.status === 'ok' && isSilentReplyText(shellResult.stdout)) {
+    if (shellResult.status === 'ok' && isSilentReplyText(shellExec.stdout)) {
       // silent-reply: a shell job whose command printed only the NO_REPLY
       // token chose silence; a failed shell is never silenced. Checked on the
-      // raw stdout because deliveryText carries a "stdout:" block prefix.
+      // raw command stdout: shellResult.stdout has attachment markers stripped
+      // and deliveryText carries a "stdout:" block prefix, so either could
+      // misclassify mixed output as silence. finalizeDispatch revokes this if
+      // post-run verification later fails the job.
       result.skipDelivery = true;
+      result.tokenSilenced = true;
       log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
         runId: ctx.run.id,
         jobId: job.id ?? null,

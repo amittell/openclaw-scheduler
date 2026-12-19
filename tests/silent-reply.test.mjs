@@ -74,7 +74,7 @@ function finalizeFixture(job, extraDeps = {}) {
   return { run, deps, ctx, logs };
 }
 
-function agentResult(content, status = 'ok') {
+function agentResult(content, status = 'ok', overrides = {}) {
   return {
     status,
     summary: content.slice(0, 5000),
@@ -88,6 +88,7 @@ function agentResult(content, status = 'ok') {
     skipDequeue: true,
     skipAgentCleanup: true,
     idemAction: 'noop',
+    ...overrides,
   };
 }
 
@@ -122,6 +123,8 @@ test('isSilentReplyText mirrors the gateway: trimmed, upper-cased, token only', 
   assert.equal(isSilentReplyText(`${TOKEN_LINE}\n\n${SILENT_REPLY_TOKEN}`), false);
   assert.equal(isSilentReplyText('The NO_REPLY convention means silence.'), false);
   assert.equal(isSilentReplyText('NO_REPLYx'), false);
+  // Raw shell stdout carrying a separate attachment output is not silence:
+  assert.equal(isSilentReplyText('NO_REPLY\n[IMAGE:/tmp/chart.png]'), false);
 });
 
 test('the published package ships silent-reply.js', () => {
@@ -196,6 +199,30 @@ test('a delivery_from marker that selects a token-only report announces nothing'
   await finalizeDispatch(job, ctx, agentResult(`${TOKEN_LINE}\n\nNO_REPLY`), deps);
   assert.deepEqual(outboxBodies(run.id), []);
   assert.equal(silentLogs(logs).length, 1);
+});
+
+test('a deliveryOverride whose effective body is the token announces nothing', async () => {
+  await memoryDb();
+  const job = agentJob({ name: 'marker-selects-token-override' });
+  const { run, deps, ctx, logs } = finalizeFixture(job);
+  await finalizeDispatch(job, ctx, agentResult(`${TOKEN_LINE}\n\nNO_REPLY`, 'ok', {
+    deliveryOverride: 'NO_REPLY',
+  }), deps);
+  assert.deepEqual(outboxBodies(run.id), []);
+  assert.equal(silentLogs(logs).length, 1);
+});
+
+test('token-induced silence is revoked when verification later fails the run', async () => {
+  await memoryDb();
+  const job = agentJob({ name: 'quiet-then-broken-verify' });
+  const { run, deps, ctx, logs } = finalizeFixture(job);
+  await finalizeDispatch(job, ctx, agentResult('NO_REPLY', 'error', {
+    skipDelivery: true,
+    tokenSilenced: true,
+    deliveryOverride: `Job soft-failed: ${'quiet-then-broken-verify'}\n\nverify_shell exited 9`,
+  }), deps);
+  assert.ok(outboxBodies(run.id).length >= 1, 'the failure notification goes out');
+  assert.ok(logs.some(entry => /Silent reply revoked/.test(entry.msg)));
 });
 
 // -- shell announce path -----------------------------------------------------
