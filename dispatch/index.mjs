@@ -3300,7 +3300,7 @@ function cmdStatus(flags) {
         }
 
         if (check.shouldResolve) {
-          let resolved = false;
+          let resolved;
           if (check.is529) {
             resolved = autoResolveLabel(label, entry, {
               status:  'error',
@@ -3473,7 +3473,7 @@ async function cmdStuck(flags) {
       // Gateway says this session is done -- auto-mark and skip alert.
       // A label that changed meanwhile (done, re-enqueued, deleted) is left
       // as it is now and is no longer this check's to alert on.
-      let resolved = false;
+      let resolved;
       if (check.is529) {
         resolved = autoResolveLabel(name, entry, {
           status:  'error',
