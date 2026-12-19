@@ -1,10 +1,9 @@
 import './isolate-environment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { delimiter, join, parse } from 'node:path';
 
 import { executeShell } from '../dispatcher-strategies.js';
 import {
@@ -18,64 +17,76 @@ import {
 // that file to the delivery, wherever it was. Markers are now honoured only
 // for files under an attachment root.
 
-const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-// The checkout lives outside the temp directories on CI runners and dev
-// machines, so a real file in it stands in for ~/.ssh or a config file.
-const outsideFile = join(repoRoot, 'package.json');
-
+// Fixture-scoped roots: the policy tests below must not depend on where the
+// checkout or the temp directory lives. `outside/` stands in for ~/.ssh or a
+// config directory: it is a sibling of the allowed directories.
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'image-marker-roots-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'image-marker-roots-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const allowedDir = join(root, 'allowed');
   const artifactsDir = join(root, 'artifacts');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(allowedDir, { recursive: true });
   mkdirSync(join(artifactsDir, 'images'), { recursive: true });
   mkdirSync(join(artifactsDir, 'runs', 'run-1'), { recursive: true });
-  const chart = join(root, 'chart.png');
+  mkdirSync(outsideDir, { recursive: true });
+  const chart = join(allowedDir, 'chart.png');
   writeFileSync(chart, 'png');
   const artifactImage = join(artifactsDir, 'images', 'plot.png');
   writeFileSync(artifactImage, 'png');
   const runOutput = join(artifactsDir, 'runs', 'run-1', 'stdout.txt');
   writeFileSync(runOutput, 'another run\'s output');
-  return { root, artifactsDir, chart, artifactImage, runOutput };
+  const outsideFile = join(outsideDir, 'id_ed25519');
+  writeFileSync(outsideFile, 'secret');
+  const roots = {
+    allowed: [allowedDir, artifactsDir],
+    denied: [join(artifactsDir, 'runs'), join(artifactsDir, 'deliveries')],
+  };
+  return { root, allowedDir, artifactsDir, outsideDir, chart, artifactImage, runOutput, outsideFile, roots };
 }
 
-test('attachment roots accept temp and artifact files and refuse everything else', (t) => {
+test('resolveAttachmentRoots uses temp and artifact directories and operator additions only', (t) => {
   const f = fixture(t);
-  const roots = resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env: {} });
+  const defaults = resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env: {} });
+  assert.ok(defaults.allowed.includes(realpathSync(tmpdir())));
+  assert.ok(defaults.allowed.includes(f.artifactsDir));
+  assert.ok(defaults.denied.includes(join(f.artifactsDir, 'runs')));
+  assert.ok(!defaults.allowed.includes(f.outsideDir));
+
+  const env = { [ATTACHMENT_ROOTS_ENV]: ['relative-ignored', f.outsideDir, '/'].join(delimiter) };
+  const extended = resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env });
+  assert.ok(extended.allowed.includes(f.outsideDir));
+  assert.ok(!extended.allowed.some(path => parse(path).root === path), 'the filesystem root is never a root');
+  assert.ok(!extended.allowed.some(path => path.endsWith('relative-ignored')));
+});
+
+test('attachment roots accept files under a root and refuse everything else', (t) => {
+  const f = fixture(t);
+  const { roots } = f;
 
   assert.deepEqual(checkAttachmentPath(f.chart, roots), { ok: true });
   assert.deepEqual(checkAttachmentPath(f.artifactImage, roots), { ok: true });
   // A file the job has not written yet (staging reports it later) is allowed
   // when its directory is under a root.
-  assert.deepEqual(checkAttachmentPath(join(f.root, 'later.png'), roots), { ok: true });
+  assert.deepEqual(checkAttachmentPath(join(f.allowedDir, 'later.png'), roots), { ok: true });
 
-  assert.equal(checkAttachmentPath(outsideFile, roots).ok, false);
-  assert.equal(checkAttachmentPath('/etc/passwd', roots).ok, false);
-  assert.equal(checkAttachmentPath(`${f.root}/../../../../../../etc/passwd`, roots).ok, false);
+  assert.equal(checkAttachmentPath(f.outsideFile, roots).ok, false);
+  assert.equal(checkAttachmentPath(`${f.allowedDir}/../outside/id_ed25519`, roots).ok, false, '.. cannot escape a root');
   assert.equal(checkAttachmentPath(f.runOutput, roots).ok, false, 'scheduler run output is not attachable');
-  assert.equal(checkAttachmentPath(join(f.root, 'missing-dir', 'x.png'), roots).ok, false);
+  assert.equal(checkAttachmentPath(join(f.allowedDir, 'missing-dir', 'x.png'), roots).ok, false);
   assert.equal(checkAttachmentPath('relative/chart.png', roots).ok, false);
-  assert.equal(checkAttachmentPath(tmpdir(), roots).ok, false, 'a root itself is not a file');
+  assert.equal(checkAttachmentPath(f.allowedDir, roots).ok, false, 'a root itself is not a file');
 });
 
 test('a symbolic link under a root cannot point outside it', (t) => {
   const f = fixture(t);
-  const roots = resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env: {} });
-  const fileLink = join(f.root, 'innocent.png');
-  symlinkSync(outsideFile, fileLink);
-  const dirLink = join(f.root, 'repo');
-  symlinkSync(repoRoot, dirLink);
+  const fileLink = join(f.allowedDir, 'innocent.png');
+  symlinkSync(f.outsideFile, fileLink);
+  const dirLink = join(f.allowedDir, 'keys');
+  symlinkSync(f.outsideDir, dirLink);
 
-  assert.equal(checkAttachmentPath(fileLink, roots).ok, false);
-  assert.equal(checkAttachmentPath(join(dirLink, 'package.json'), roots).ok, false);
-});
-
-test('operators can add attachment roots', (t) => {
-  const f = fixture(t);
-  const env = { [ATTACHMENT_ROOTS_ENV]: ['relative-ignored', repoRoot, '/'].join(delimiter) };
-  const roots = resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env });
-  assert.deepEqual(checkAttachmentPath(outsideFile, roots), { ok: true });
-  // The filesystem root is never accepted as an attachment root.
-  assert.equal(checkAttachmentPath('/etc/passwd', roots).ok, false);
+  assert.equal(checkAttachmentPath(fileLink, f.roots).ok, false);
+  assert.equal(checkAttachmentPath(join(dirLink, 'id_ed25519'), f.roots).ok, false);
 });
 
 test('normalizeShellResult attaches only marker paths under a root and strips every marker', (t) => {
@@ -83,17 +94,17 @@ test('normalizeShellResult attaches only marker paths under a root and strips ev
   const stdout = [
     'report line',
     `[IMAGE:${f.chart}]`,
-    `[IMAGE:${outsideFile}]`,
-    '[IMAGE:/etc/passwd]',
+    `[IMAGE:${f.outsideFile}]`,
+    `[IMAGE:${f.runOutput}]`,
     'last line',
   ].join('\n');
   const result = normalizeShellResult({ stdout, stderr: '' }, {
     runId: 'marker-run',
     artifactsDir: f.artifactsDir,
-    attachmentRoots: resolveAttachmentRoots({ artifactsDir: f.artifactsDir, env: {} }),
+    attachmentRoots: f.roots,
   });
   assert.deepEqual(result.imageAttachments, [f.chart]);
-  assert.deepEqual(result.skippedAttachments.map(entry => entry.path), [outsideFile, '/etc/passwd']);
+  assert.deepEqual(result.skippedAttachments.map(entry => entry.path), [f.outsideFile, f.runOutput]);
   assert.ok(result.skippedAttachments.every(entry => typeof entry.reason === 'string' && entry.reason));
   assert.equal(result.stdout, 'report line\n\nlast line');
   assert.doesNotMatch(result.deliveryText, /\[IMAGE:/);
@@ -114,11 +125,12 @@ test('executeShell logs a skipped marker and still completes the run', async (t)
     executionEnv: {},
   }, {
     async runShellCommand() {
-      return { stdout: `done\n[IMAGE:${f.chart}]\n[IMAGE:${outsideFile}]\n`, stderr: '', exitCode: 0 };
+      return { stdout: `done\n[IMAGE:${f.chart}]\n[IMAGE:${f.outsideFile}]\n`, stderr: '', exitCode: 0 };
     },
     normalizeShellResult: (shellExec, opts) => normalizeShellResult(shellExec, {
       ...opts,
       artifactsDir: f.artifactsDir,
+      attachmentRoots: f.roots,
     }),
     log: (level, message, meta) => logs.push({ level, message, meta }),
   });
@@ -127,5 +139,5 @@ test('executeShell logs a skipped marker and still completes the run', async (t)
   const skipped = logs.filter(entry => /Skipped \[IMAGE:\] attachment/.test(entry.message));
   assert.equal(skipped.length, 1);
   assert.equal(skipped[0].level, 'warn');
-  assert.equal(skipped[0].meta.path, outsideFile);
+  assert.equal(skipped[0].meta.path, f.outsideFile);
 });
