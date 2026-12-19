@@ -259,3 +259,78 @@ test('a shell job that prints only the token skips delivery', async () => {
   assert.equal(failed.skipDelivery, false, 'a failed shell job is never silenced');
   assert.ok(failed.deliveryOverride.includes('Shell job failed'));
 });
+
+// -- silence revoked when a post-run step fails the run -----------------------
+
+function shellAnnounceJob(overrides = {}) {
+  return createJob({
+    name: 'shell-quiet-watch',
+    schedule_cron: '*/15 * * * *',
+    session_target: 'shell',
+    payload_kind: 'shellCommand',
+    payload_message: 'check.sh',
+    shell_env_policy: 'minimal',
+    delivery_mode: 'announce-always',
+    delivery_channel: 'telegram',
+    delivery_to: '123456789',
+    delivery_summary: 'none',
+    run_timeout_ms: 30_000,
+    origin: 'system',
+    ...overrides,
+  });
+}
+
+async function quietShellResult(job, ctx) {
+  return executeShell(job, ctx, {
+    runShellCommand: async () => ({ stdout: 'NO_REPLY\n', stderr: '', error: null, exitCode: 0 }),
+    normalizeShellResult,
+    log: () => {},
+  });
+}
+
+test('a shell job that prints the token and then fails verify_shell still announces the failure', async () => {
+  await memoryDb();
+  const job = shellAnnounceJob({ name: 'shell-quiet-bad-verify', verify_shell: 'exit 9', verify_on_failure: 'error' });
+  const { run, deps, ctx, logs } = finalizeFixture(job, {
+    runShellCommand: async () => ({ stdout: '', stderr: '', error: null, exitCode: 9 }),
+  });
+  const result = await quietShellResult(job, ctx);
+  assert.equal(result.skipDelivery, true, 'executeShell chose silence before verification');
+  await finalizeDispatch(job, ctx, result, deps);
+  assert.equal(getRun(run.id).status, 'error');
+  const bodies = outboxBodies(run.id);
+  assert.ok(bodies.length >= 1, 'the failure notification goes out');
+  assert.ok(bodies.join('\n').includes('Verification failed with exit code 9'));
+  assert.ok(logs.some(entry => /Silent reply revoked/.test(entry.msg)));
+});
+
+test('a token-silenced run whose credential cleanup fails still announces the failure', async () => {
+  await memoryDb();
+  const job = shellAnnounceJob({ name: 'shell-quiet-bad-cleanup' });
+  const { run, deps, ctx, logs } = finalizeFixture(job, {
+    cleanupCredentialMaterialization: async () => { throw new Error('credential store unreachable'); },
+    materializationCleanupRetryDelaysMs: [0],
+  });
+  ctx.v4CredentialMaterialization = { materialized: true };
+  const result = await quietShellResult(job, ctx);
+  assert.equal(result.skipDelivery, true);
+  await finalizeDispatch(job, ctx, result, deps);
+  assert.equal(getRun(run.id).status, 'error');
+  const bodies = outboxBodies(run.id);
+  assert.ok(bodies.length >= 1, 'the cleanup failure is announced, not silenced');
+  assert.ok(bodies.join('\n').includes('Credential cleanup failed'));
+  assert.ok(logs.some(entry => /Silent reply revoked/.test(entry.msg)));
+});
+
+test('a token-silenced run cancelled during verification stays quiet', async () => {
+  await memoryDb();
+  const job = shellAnnounceJob({ name: 'shell-quiet-cancelled-verify', verify_shell: 'sleep 60' });
+  const { run, deps, ctx, logs } = finalizeFixture(job, {
+    runShellCommand: async () => ({ stdout: '', stderr: '', error: null, exitCode: null, aborted: true }),
+    isRunCancellationRequested: () => true,
+  });
+  const result = await quietShellResult(job, ctx);
+  await finalizeDispatch(job, ctx, result, deps);
+  assert.deepEqual(outboxBodies(run.id), [], 'a cancel keeps its own deliberate skip');
+  assert.equal(logs.some(entry => /Silent reply revoked/.test(entry.msg)), false);
+});

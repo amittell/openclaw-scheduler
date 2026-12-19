@@ -857,6 +857,7 @@ export async function applyVerificationContract(job, ctx, result, deps) {
       content: 'Run cancelled during post-execution verification',
       errorMessage: 'Run cancelled during post-execution verification',
       skipDelivery: true,
+      tokenSilenced: false,
       skipChildren: true,
       idemAction: 'release',
       runFinishFields,
@@ -921,18 +922,6 @@ export async function finalizeDispatch(job, ctx, result, deps) {
     storeRunArtifact: deps.storeRunArtifact,
   });
   result = await applyVerificationContract(job, ctx, result, deps);
-  // A silent-reply suppression was set while the run still looked successful
-  // (shell jobs decide in executeShell, before verification runs). If the
-  // verification contract made the run fail, the failure notification must go
-  // out: undo only the token-induced suppression, never a deliberate one.
-  if (result.tokenSilenced && result.status !== 'ok') {
-    result.tokenSilenced = false;
-    result.skipDelivery = false;
-    log?.('info', `Silent reply revoked: ${job?.name ?? 'job'} failed post-run verification`, {
-      runId: ctx?.run?.id ?? null,
-      status: result.status,
-    });
-  }
   if (result.preserveForRecovery) {
     ctx.preserveForRecovery = true;
     await cleanupDispatchMaterialization(job, ctx, deps);
@@ -975,6 +964,20 @@ export async function finalizeDispatch(job, ctx, result, deps) {
         },
       },
     };
+  }
+  // A silent-reply suppression can be set while the run still looks
+  // successful (shell jobs decide in executeShell, before verification and
+  // credential cleanup run). If the structured-output contract, verification
+  // or credential cleanup then failed the run, the failure notification must
+  // go out: undo only the token-induced suppression. Steps that skip delivery
+  // on purpose (a cancel during verification, required v4 evidence failing)
+  // clear tokenSilenced, so their skip is kept.
+  if (result.tokenSilenced && result.status !== 'ok') {
+    result = { ...result, tokenSilenced: false, skipDelivery: false };
+    log?.('info', `Silent reply revoked: ${job?.name ?? 'job'} failed after the run`, {
+      runId: ctx?.run?.id ?? null,
+      status: result.status,
+    });
   }
 
   const currentRunContext = getDb
@@ -1070,6 +1073,7 @@ export async function finalizeDispatch(job, ctx, result, deps) {
         content: reason,
         errorMessage: reason,
         skipDelivery: true,
+        tokenSilenced: false,
         skipJobUpdate: true,
         skipChildren: true,
         skipDequeue: true,
@@ -3080,7 +3084,7 @@ export async function executeShell(job, ctx, deps) {
       // raw command stdout: shellResult.stdout has attachment markers stripped
       // and deliveryText carries a "stdout:" block prefix, so either could
       // misclassify mixed output as silence. finalizeDispatch revokes this if
-      // post-run verification later fails the job.
+      // verification or credential cleanup later fails the job.
       result.skipDelivery = true;
       result.tokenSilenced = true;
       log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {

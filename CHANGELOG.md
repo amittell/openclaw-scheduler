@@ -25,8 +25,9 @@ All notable changes to this project will be documented in this file.
   whose `deliveryOverride` resolves to only the token (shell `delivery_from`
   included) is silent as well. Shell jobs are silent when the raw command
   output is only the token — checked before attachment-marker stripping —
-  and the suppression is revoked if post-run verification later fails the
-  job, so the failure notification still goes out.
+  and the suppression is revoked if post-run verification or credential
+  cleanup later fails the job, so the failure notification still goes out. A
+  cancel during verification keeps its own skip.
 
 ## [0.6.13] -- 2026-11-25
 
