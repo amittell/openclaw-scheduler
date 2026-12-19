@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Silent replies: a job that ends with the `NO_REPLY` control token
+  announces nothing.** OpenClaw treats a final reply of only `NO_REPLY` as
+  authored silence and delivers nothing, but the chat-completions lane the
+  scheduler dispatches through resolves reply text verbatim, so the token
+  reached channels as literal text: on 2026-12-19 a CI watcher's pending tick
+  posted "…Checks still pending… NO_REPLY" to its group. The scheduler now
+  honors the token at delivery assembly: an announce whose delivered body is
+  only the token (trimmed, upper-cased — the gateway's exact
+  `isSilentReplyText` rule) is skipped like any other skipped delivery, and
+  the log line `Silent reply (NO_REPLY): no delivery for <job>` records it.
+  Prose with a token appended, a report that mentions the token, empty
+  replies, and the gateway's empty-reply notice all deliver exactly as
+  before, matching the gateway's classification. A failed or errored run is
+  never silenced, so a broken job stays visible. The raw reply is checked
+  before `delivery_from` (a silent run logs no missing-marker warning) and a
+  marker-selected token-only report is silent too; a successful announce
+  whose `deliveryOverride` resolves to only the token (shell `delivery_from`
+  included) is silent as well. Shell jobs are silent when the raw command
+  output is only the token — checked before attachment-marker stripping —
+  and the suppression is revoked if post-run verification or credential
+  cleanup later fails the job, so the failure notification still goes out. A
+  cancel during verification keeps its own skip.
+
 ## [0.6.13] -- 2026-11-25
 
 ### Added

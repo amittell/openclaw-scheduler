@@ -23,6 +23,7 @@ import {
   summarizeDeliveryContent,
 } from './delivery-summary.js';
 import { applyDeliveryFrom } from './delivery-from.js';
+import { isSilentReplyText } from './silent-reply.js';
 import { negotiateCredentialCapabilities } from './capability-negotiation.js';
 import { appendRuntimeEvent } from './runtime-events.js';
 import {
@@ -856,6 +857,7 @@ export async function applyVerificationContract(job, ctx, result, deps) {
       content: 'Run cancelled during post-execution verification',
       errorMessage: 'Run cancelled during post-execution verification',
       skipDelivery: true,
+      tokenSilenced: false,
       skipChildren: true,
       idemAction: 'release',
       runFinishFields,
@@ -963,6 +965,20 @@ export async function finalizeDispatch(job, ctx, result, deps) {
       },
     };
   }
+  // A silent-reply suppression can be set while the run still looks
+  // successful (shell jobs decide in executeShell, before verification and
+  // credential cleanup run). If the structured-output contract, verification
+  // or credential cleanup then failed the run, the failure notification must
+  // go out: undo only the token-induced suppression. Steps that skip delivery
+  // on purpose (a cancel during verification, required v4 evidence failing)
+  // clear tokenSilenced, so their skip is kept.
+  if (result.tokenSilenced && result.status !== 'ok') {
+    result = { ...result, tokenSilenced: false, skipDelivery: false };
+    log?.('info', `Silent reply revoked: ${job?.name ?? 'job'} failed after the run`, {
+      runId: ctx?.run?.id ?? null,
+      status: result.status,
+    });
+  }
 
   const currentRunContext = getDb
     ? safeParse(getDb().prepare('SELECT context_summary FROM runs WHERE id = ?').get(ctx.run.id)?.context_summary)
@@ -1057,6 +1073,7 @@ export async function finalizeDispatch(job, ctx, result, deps) {
         content: reason,
         errorMessage: reason,
         skipDelivery: true,
+        tokenSilenced: false,
         skipJobUpdate: true,
         skipChildren: true,
         skipDequeue: true,
@@ -1126,9 +1143,48 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   const deliversContent = !result.skipDelivery
     && result.deliveryOverride == null
     && ['announce', 'announce-always'].includes(job.delivery_mode);
-  const deliveryText = deliversContent
+  // silent-reply: a delivered body that is only the NO_REPLY control token is
+  // authored silence (the gateway's own isSilentReplyText semantics), so the
+  // announce is skipped like any other skipDelivery. Only successful runs can
+  // be silenced: a failed job stays visible. The raw check runs before
+  // delivery_from so a silent run logs no spurious missing-marker warning; the
+  // selected check covers a marker that selects a token-only report.
+  if (deliversContent && result.status === 'ok' && isSilentReplyText(result.content)) {
+    result.skipDelivery = true;
+    result.tokenSilenced = true;
+    log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
+      runId: ctx.run.id,
+      jobId: job.id ?? null,
+    });
+  }
+  const deliveryText = deliversContent && !result.skipDelivery
     ? applyDeliveryFrom(job, result.content, { log, runId: ctx.run.id })
     : result.content;
+  if (deliversContent && !result.skipDelivery
+    && result.status === 'ok' && isSilentReplyText(deliveryText)) {
+    result.skipDelivery = true;
+    result.tokenSilenced = true;
+    log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
+      runId: ctx.run.id,
+      jobId: job.id ?? null,
+      viaDeliveryFrom: true,
+    });
+  }
+  // A deliveryOverride bypasses the content checks above; a successful
+  // announce whose effective outgoing body was overridden to only the token
+  // (for example a shell job whose delivery_from selected it) is silence too.
+  if (!result.skipDelivery && result.status === 'ok'
+    && result.deliveryOverride != null
+    && ['announce', 'announce-always'].includes(job.delivery_mode)
+    && isSilentReplyText(result.deliveryOverride)) {
+    result.skipDelivery = true;
+    result.tokenSilenced = true;
+    log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
+      runId: ctx.run.id,
+      jobId: job.id ?? null,
+      viaDeliveryOverride: true,
+    });
+  }
   const fullBody = String(result.deliveryOverride ?? result.content ?? '');
   const rawBody = String(result.deliveryOverride ?? deliveryText ?? '');
   // Do not run the summarizer for a completion that will not announce.
@@ -3022,7 +3078,21 @@ export async function executeShell(job, ctx, deps) {
     // delivery_from selects the payload before the failure header is added.
     const announcePayload = shellResult.deliveryText.trim() ? shellResult.deliveryText : shellResult.errorMessage;
     const deliveryFromOpts = { log, runId: ctx.run.id };
-    if (job.delivery_mode === 'announce-always' && announcePayload) {
+    if (shellResult.status === 'ok' && isSilentReplyText(shellExec.stdout)) {
+      // silent-reply: a shell job whose command printed only the NO_REPLY
+      // token chose silence; a failed shell is never silenced. Checked on the
+      // raw command stdout: shellResult.stdout has attachment markers stripped
+      // and deliveryText carries a "stdout:" block prefix, so either could
+      // misclassify mixed output as silence. finalizeDispatch revokes this if
+      // verification or credential cleanup later fails the job.
+      result.skipDelivery = true;
+      result.tokenSilenced = true;
+      log('info', `Silent reply (NO_REPLY): no delivery for ${job.name}`, {
+        runId: ctx.run.id,
+        jobId: job.id ?? null,
+        shell: true,
+      });
+    } else if (job.delivery_mode === 'announce-always' && announcePayload) {
       const prefix = shellResult.status === 'ok' ? '' : `\u26a0\ufe0f Shell job failed: ${job.name}\n\n`;
       result.deliveryOverride = `${prefix}${applyDeliveryFrom(job, announcePayload, deliveryFromOpts)}`;
     } else if (job.delivery_mode === 'announce' && shellResult.status !== 'ok' && announcePayload) {

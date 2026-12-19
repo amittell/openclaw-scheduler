@@ -896,6 +896,28 @@ openclaw-scheduler jobs update <id> '{"delivery_from":null}'
 
 ---
 
+## Silent Replies (`NO_REPLY`)
+
+OpenClaw's convention for a run with nothing to say is a final reply of only
+the control token `NO_REPLY` — the gateway treats that as authored silence and
+delivers nothing. The chat-completions lane the scheduler dispatches through
+resolves reply text verbatim, so the scheduler honors the token itself: an
+announce whose delivered body is only `NO_REPLY` (any case, surrounding
+whitespace ignored — the gateway's exact rule) is skipped, and the run record
+and logs show why (`Silent reply (NO_REPLY): no delivery for <job>`).
+
+- **Quiet ticks:** a watcher job instructs its model to end a no-change tick
+  with a reply of exactly `NO_REPLY` and nothing else.
+- **Not silence:** prose with a token appended (`...\n\nNO_REPLY`), a report
+  that mentions the token, or any failed or errored run — those all deliver,
+  matching the gateway's classification. A job that wants silence ends its
+  final message with the bare token, not beside other text.
+- **Shell jobs:** the command may print only the token on a quiet run.
+- **Empty stays visible:** a run that returns no text at all still delivers
+  the gateway's empty-reply notice; silence is opt-in through the token.
+
+---
+
 ## Delivery Aliases
 
 Delivery aliases let you define named delivery targets (e.g., `@my_team`) instead of hard-coding channel/target pairs in every job.
