@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { resolve as resolvePath } from 'node:path';
 import { transitionRunTerminal } from './run-state.js';
 import { persistTerminalEvidence, quarantineRunRecovery } from './runs.js';
 import { pruneTerminalDeliveries } from './delivery-outbox.js';
@@ -570,7 +571,13 @@ export function ensureAgentInboxJobs({ log, getDb, createJob }) {
 
       // Use the bin command registered in package.json so the job does not
       // embed an absolute filesystem path that would break after upgrades.
-      const consumerCmd = `openclaw-inbox-consumer --agent ${sq(agent.id)} --to ${sq(agent.delivery_to)} --channel ${sq(agent.delivery_channel)}`;
+      // The dispatcher drains the durable outbox itself, so the job handles
+      // only legacy routed rows. Its minimal shell environment has no
+      // SCHEDULER_DB, so pin the database this dispatcher uses.
+      const dbArg = typeof db.name === 'string' && db.name && db.name !== ':memory:' && !db.memory
+        ? ` --db ${sq(resolvePath(db.name))}`
+        : '';
+      const consumerCmd = `openclaw-inbox-consumer --agent ${sq(agent.id)} --to ${sq(agent.delivery_to)} --channel ${sq(agent.delivery_channel)}${dbArg} --legacy-only`;
 
       createJob({
         name:             jobName,

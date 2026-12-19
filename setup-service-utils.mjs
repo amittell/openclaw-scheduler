@@ -261,6 +261,19 @@ export function buildPm2StartArgs({ indexPath, processName, workingDirectory, lo
 }
 
 /** Format an explicitly intended POSIX shell command with every argv item isolated. */
+/**
+ * Arguments for the setup-created "Inbox Consumer" job. The dispatcher drains
+ * the durable outbox itself, so the job only handles legacy routed message
+ * rows (--legacy-only). The database path is pinned because the job's minimal
+ * shell environment does not carry SCHEDULER_DB.
+ */
+export function buildInboxConsumerJobArgs({ scriptPath, deliverTo, dbPath = null }) {
+  const args = [scriptPath, '--to', deliverTo];
+  if (dbPath && dbPath !== ':memory:') args.push('--db', dbPath);
+  args.push('--legacy-only');
+  return args;
+}
+
 export function formatPosixCommand(command, args = []) {
   assertNonEmptyString(command, 'command');
   if (!Array.isArray(args)) throw new TypeError('command args must be an array');

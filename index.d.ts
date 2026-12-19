@@ -1102,6 +1102,9 @@ export const messages: {
   expireMessages(): SqliteRunResult;
   pruneMessages(keepDays?: number, deliveredKeepDays?: number, systemKeepDays?: number): SqliteRunResult;
   recordMessageAttempt(messageId: string, opts?: { ok?: boolean; actor?: string; error?: string }): MessageRecord | null;
+  claimLegacyDelivery(messageId: string, opts?: { owner?: string; leaseSeconds?: number; db?: SchedulerDatabase }): { message: MessageRecord; claimToken: string } | null;
+  completeLegacyDelivery(messageId: string, claimToken: string, opts?: { actor?: string; detail?: string | null; attempted?: boolean; db?: SchedulerDatabase }): MessageRecord | null;
+  releaseLegacyDelivery(messageId: string, claimToken: string, opts?: { actor?: string; error?: string; db?: SchedulerDatabase }): MessageRecord | null;
   listMessageReceipts(messageId: string, limit?: number): Array<Record<string, unknown>>;
 };
 
@@ -1189,6 +1192,7 @@ export const gateway: {
   MAX_GATEWAY_ENV_VALUE_BYTES: number;
   MAX_GATEWAY_ENV_INJECT_HEADER_BYTES: number;
   resolveGatewayTokenPath(configuredPath?: string): string | null;
+  hasGatewayAuth(): boolean;
   GatewayCompatibilityError: new (
     code: string,
     message: string,

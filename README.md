@@ -822,6 +822,12 @@ How it behaves:
 - **Uses the gateway's model.** The summary is produced by the gateway's
   OpenAI-compatible chat-completions endpoint using the job's agent routing
   model -- no extra API key or config is required.
+- **Output leaves the machine.** This applies to shell jobs too, even though
+  they never call a model themselves: up to 12,000 characters of the job's
+  delivered output (stdout, or the failure text) are sent to whichever model
+  provider the gateway routes that agent to. If a job's output can contain
+  secrets, credentials, personal data or anything you would not send to that
+  provider, set `delivery_summary: "none"` on the job.
 - **Fail-open.** If the model call fails, times out (30s bound), or returns
   nothing usable, the original output is delivered instead. A delivery is
   never dropped because summarization failed.
@@ -1667,7 +1673,8 @@ All CLI commands support `--json` for machine-readable output (useful for piping
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENCLAW_GATEWAY_URL` | `http://127.0.0.1:18789` | Gateway endpoint |
+| `OPENCLAW_GATEWAY_URL` | `http://127.0.0.1:18789` | Gateway endpoint. Plain `http:` is accepted only for loopback hosts (`127.0.0.0/8`, `localhost`, `[::1]`); use `https:` for a gateway on another host, because the bearer token is sent with every request |
+| `OPENCLAW_GATEWAY_ALLOW_INSECURE` | *(unset)* | `1` allows a plain `http:` `OPENCLAW_GATEWAY_URL` on a non-loopback host (for example a trusted private network). The token then travels unencrypted |
 | `OPENCLAW_GATEWAY_TOKEN` | *(required)* | Gateway auth token |
 | `OPENCLAW_GATEWAY_TOKEN_PATH` | `~/.openclaw/credentials/.gateway-token` | Path to a gateway token file under `~/.openclaw/credentials`, `/run/secrets`, or `/var/run/secrets` (used when `OPENCLAW_GATEWAY_TOKEN` is not set) |
 | `SCHEDULER_HOME` | `~/.openclaw/scheduler` | Base dir for scheduler data when installed from npm or when the package dir is not a writable source checkout |
@@ -2616,6 +2623,12 @@ Signal path:   script → cli.js msg send → queue → Inbox Consumer → Teleg
 ```
 
 Scripts write to the queue **only when they have found something** — not unconditionally. A companion `scripts/inbox-consumer.mjs` shell job (run every 5 min) drains the queue and delivers to Telegram. It exits 0 when the queue is empty, so there is no noise.
+
+The consumer job that setup creates, and the `inbox-consumer:<agent>` jobs the dispatcher creates for agents with a delivery route, run with `--legacy-only --db <path>`. The dispatcher already drains the durable delivery outbox, so these jobs deliver only queued routed messages, from the same database the dispatcher uses. Each message is leased before it is sent, so two consumers never send the same message.
+
+The consumer needs a Gateway token: `OPENCLAW_GATEWAY_TOKEN`, or the token file at `~/.openclaw/credentials/.gateway-token` (shell jobs run with a minimal environment, so as a job it only sees the file). Without a token it leaves the outbox alone and exits with code 2 when routed messages are waiting, rather than spending their delivery attempts. It also refuses to start when the database it resolves does not exist. Pass `--allow-unauthenticated` only for a Gateway that does not require a token.
+
+> **Upgrading:** consumer jobs created by an earlier setup keep their old command and still drain the outbox too. To change that, add `--legacy-only` (and `--db <path to scheduler.db>` if you use a non-default `SCHEDULER_DB`) to the job's `payload_message`, for example with `openclaw-scheduler jobs update <id> '{"payload_message":"..."}'`. The scheduler does not rewrite existing jobs.
 
 > **Important:** The dispatcher does **not** write to the message queue automatically.
 > Every message in the queue was put there by a script with a specific receiver in mind.

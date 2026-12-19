@@ -8,6 +8,18 @@
  * Usage:
  *   node scripts/inbox-consumer.mjs [--to <legacy-fallback-target>] [--channel telegram] [--agent main] [--limit 50]
  *   node scripts/inbox-consumer.mjs --watch
+ *   node scripts/inbox-consumer.mjs --legacy-only --db <scheduler.db> [--to ...]
+ *
+ * --legacy-only   Deliver only legacy routed message rows. Scheduled consumer
+ *                 jobs use this: the dispatcher drains the durable outbox.
+ * --db <path>     Scheduler database to use (must already exist).
+ * --allow-unauthenticated
+ *                 Deliver even when no Gateway token is available (for a
+ *                 Gateway that does not require auth).
+ *
+ * Without a Gateway token (OPENCLAW_GATEWAY_TOKEN or the credential token
+ * file) the consumer leaves the outbox untouched and exits non-zero if legacy
+ * rows are waiting, rather than spending their delivery attempts.
  *
  * Env fallbacks:
  *   INBOX_DELIVERY_TO (optional legacy fallback)
@@ -18,12 +30,21 @@
 
 import { dirname, basename, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { watch } from 'fs';
+import { existsSync, watch } from 'fs';
 import { hostname } from 'os';
-import { getDb } from '../db.js';
+import { getDb, setDbPath } from '../db.js';
 import { resolveSchedulerDbPath } from '../paths.js';
-import { deliverMessage, invokeGatewayTool, resolveDeliveryAccountId } from '../gateway.js';
-import { ackMessage, recordMessageAttempt } from '../messages.js';
+import {
+  deliverMessage,
+  hasGatewayAuth,
+  invokeGatewayTool,
+  resolveDeliveryAccountId,
+} from '../gateway.js';
+import {
+  claimLegacyDelivery,
+  completeLegacyDelivery,
+  releaseLegacyDelivery,
+} from '../messages.js';
 import {
   claimDueDeliveries,
   markDeliveryDelivered,
@@ -335,31 +356,41 @@ export async function drainLegacyMessages(db, opts) {
     agentId,
     limit,
     brand,
+    owner = `inbox-consumer:${hostname()}:${process.pid}`,
+    leaseSeconds = 300,
     interDeliveryDelayMs = 1500,
     deliverText = deliverMessage,
   } = opts;
   const msgs = selectPendingMessages(db, agentId, limit);
   let delivered = 0;
+  let attempted = 0;
   const deliveryErrors = [];
 
-  for (const msg of msgs) {
+  for (const candidate of msgs) {
+    // Lease the row before sending so two consumers (the setup job and an
+    // inbox-consumer:<agent> job, or a --watch process) cannot both send it.
+    const claim = claimLegacyDelivery(candidate.id, { db, owner, leaseSeconds });
+    if (!claim) continue;
+    attempted += 1;
+    const msg = claim.message;
     const msgTarget = msg.delivery_to || to;
     const msgChannel = msg.channel || channel;
     const text = formatMessageForDelivery(msg, { brand });
 
     if (!msgTarget || !msgChannel) {
       const error = new Error(`Legacy message ${msg.id} has no complete external delivery route`);
-      recordMessageAttempt(msg.id, {
-        ok: false,
-        actor: 'inbox-consumer',
-        error: error.message,
-      });
+      releaseLegacyDelivery(msg.id, claim.claimToken, { db, actor: 'inbox-consumer', error: error.message });
       deliveryErrors.push(error);
       continue;
     }
 
     if (!text) {
-      ackMessage(msg.id, 'inbox-consumer', 'Suppressed (empty after sentinel strip)');
+      completeLegacyDelivery(msg.id, claim.claimToken, {
+        db,
+        actor: 'inbox-consumer',
+        attempted: false,
+        detail: 'Suppressed (empty after sentinel strip)',
+      });
       delivered += 1;
       continue;
     }
@@ -369,12 +400,18 @@ export async function drainLegacyMessages(db, opts) {
         await new Promise(resolveDelay => setTimeout(resolveDelay, interDeliveryDelayMs));
       }
       await deliverText(msgChannel, msgTarget, text);
-      recordMessageAttempt(msg.id, { ok: true, actor: 'inbox-consumer' });
-      ackMessage(msg.id, 'inbox-consumer', `Delivered to ${msgChannel}:${msgTarget}`);
+      const completed = completeLegacyDelivery(msg.id, claim.claimToken, {
+        db,
+        actor: 'inbox-consumer',
+        detail: `Delivered to ${msgChannel}:${msgTarget}`,
+      });
+      if (!completed) {
+        throw new Error(`Legacy message ${msg.id} lost its delivery claim before completion`);
+      }
       delivered += 1;
     } catch (err) {
-      recordMessageAttempt(msg.id, {
-        ok: false,
+      releaseLegacyDelivery(msg.id, claim.claimToken, {
+        db,
         actor: 'inbox-consumer',
         error: err.message || 'delivery failed',
       });
@@ -382,11 +419,17 @@ export async function drainLegacyMessages(db, opts) {
     }
   }
 
-  return { delivered, attempted: msgs.length, errors: deliveryErrors };
+  return { delivered, attempted, errors: deliveryErrors };
 }
 
 export async function drainOnce(db, opts) {
-  const outbox = await drainDeliveryOutbox(db, opts);
+  // The dispatcher drains the durable outbox itself. Scheduled consumer jobs
+  // run with --legacy-only so they never claim outbox rows (and spend their
+  // attempts) from a shell environment without the dispatcher's Gateway
+  // settings.
+  const outbox = opts.legacyOnly
+    ? { delivered: 0, attempted: 0, errors: [] }
+    : await drainDeliveryOutbox(db, opts);
   const legacy = await drainLegacyMessages(db, opts);
   const delivered = outbox.delivered + legacy.delivered;
   const deliveryErrors = [...outbox.errors, ...legacy.errors];
@@ -398,6 +441,53 @@ export async function drainOnce(db, opts) {
     throw new Error(`Delivery failed for ${deliveryErrors.length} item(s): ${deliveryErrors.map(error => error.message).join('; ')}`);
   }
   return delivered;
+}
+
+/**
+ * Decide whether this process may deliver anything. Without a resolvable
+ * database or Gateway token a run would only fail, and every failure spends a
+ * delivery attempt, so refuse before claiming any row.
+ *
+ * Returns { ok: true } or { ok: false, exitCode, message }.
+ */
+export function preflightConsumer({
+  dbPath,
+  explicitDb = false,
+  dbExists = existsSync,
+  hasAuth = hasGatewayAuth,
+  allowUnauthenticated = false,
+  pendingLegacyCount = () => 0,
+  legacyOnly = false,
+  watch: watching = false,
+}) {
+  if (dbPath !== ':memory:' && !dbExists(dbPath)) {
+    return {
+      ok: false,
+      exitCode: 2,
+      message: `scheduler database not found at ${dbPath}${explicitDb ? '' : ' (set SCHEDULER_DB or pass --db <path>)'}; refusing to create a new one`,
+    };
+  }
+  if (allowUnauthenticated || hasAuth()) return { ok: true, legacyOnly };
+  if (watching) {
+    return {
+      ok: false,
+      exitCode: 2,
+      message: 'no Gateway token is available to this process (set OPENCLAW_GATEWAY_TOKEN or create '
+        + '~/.openclaw/credentials/.gateway-token); refusing to watch for deliveries',
+    };
+  }
+  // No token: leave the durable outbox to the dispatcher. Legacy rows have no
+  // other consumer, so fail loudly when some are waiting.
+  const waiting = pendingLegacyCount();
+  if (waiting > 0) {
+    return {
+      ok: false,
+      exitCode: 2,
+      message: `${waiting} legacy message(s) are waiting but no Gateway token is available to this process `
+        + '(set OPENCLAW_GATEWAY_TOKEN or create ~/.openclaw/credentials/.gateway-token); refusing to attempt delivery',
+    };
+  }
+  return { ok: true, legacyOnly: true, idle: true };
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -418,22 +508,37 @@ if (!brand) {
 }
 if (!brand) brand = 'Scheduler';
 const watchMode = Boolean(args.watch);
-
-const dbPath = resolve(resolveSchedulerDbPath({ env: process.env }));
+const explicitDb = typeof args.db === 'string' && args.db.length > 0;
+const rawDbPath = explicitDb ? args.db : resolveSchedulerDbPath({ env: process.env });
+const dbPath = rawDbPath === ':memory:' ? rawDbPath : resolve(rawDbPath);
 const watchDir = dirname(dbPath);
 const walFile = `${basename(dbPath)}-wal`;
+if (explicitDb) setDbPath(dbPath);
 
 try {
+  const preflight = preflightConsumer({
+    dbPath,
+    explicitDb,
+    allowUnauthenticated: Boolean(args['allow-unauthenticated']),
+    legacyOnly: Boolean(args['legacy-only']),
+    watch: watchMode,
+    pendingLegacyCount: () => selectPendingMessages(getDb(), agentId, limit).length,
+  });
+  if (!preflight.ok) {
+    process.stderr.write(`[inbox-consumer] ${preflight.message}\n`);
+    process.exit(preflight.exitCode);
+  }
+  const legacyOnly = preflight.legacyOnly;
   const db = getDb();
 
   if (!watchMode) {
-    await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand });
+    if (!preflight.idle) await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand, legacyOnly });
     process.exit(0);
   }
 
   process.stdout.write(`[inbox-consumer] watching ${join(watchDir, walFile)}\n`);
   try {
-    await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand });
+    await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand, legacyOnly });
   } catch (err) {
     process.stderr.write(`[inbox-consumer] initial drain error: ${err.message}\n`);
   }
@@ -445,7 +550,7 @@ try {
     if (draining) return;
     draining = true;
     try {
-      await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand });
+      await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand, legacyOnly });
     } catch (err) {
       process.stderr.write(`[inbox-consumer] drain error: ${err.message}\n`);
     } finally {
@@ -471,7 +576,7 @@ try {
     if (draining) return;
     draining = true;
     try {
-      const n = await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand });
+      const n = await drainOnce(db, { to: deliveryTo, channel, agentId, limit, brand, legacyOnly });
       if (n > 0) {
         process.stdout.write(`[inbox-consumer] poll fallback delivered ${n} pending message(s)\n`);
       }

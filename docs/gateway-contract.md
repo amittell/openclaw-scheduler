@@ -51,6 +51,9 @@ Reference:
 ## Gateway Base URL
 
 Resolved from `OPENCLAW_GATEWAY_URL`, defaulting to `http://127.0.0.1:18789`.
+Plain `http:` is refused for a non-loopback host, because the bearer token and
+any credential env header travel with each request; use `https:`, or set
+`OPENCLAW_GATEWAY_ALLOW_INSECURE=1` to accept the risk explicitly.
 
 Reference:
 - `gateway.js` (`GATEWAY_URL`)

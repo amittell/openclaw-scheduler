@@ -197,7 +197,32 @@ export function resolveSessionTranscriptPath(homeDir, agentId, sessionId) {
   return assertContainedPath(sessionsDirectory, transcriptPath, 'session transcript path');
 }
 
-export function parseGatewayBaseUrl(value, name = 'OPENCLAW_GATEWAY_URL') {
+export const GATEWAY_ALLOW_INSECURE_ENV = 'OPENCLAW_GATEWAY_ALLOW_INSECURE';
+
+/** True for hostnames that can only reach this machine. */
+export function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/u, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '[::1]' || host === '::1') return true;
+  return /^127(?:\.\d{1,3}){3}$/u.test(host);
+}
+
+/**
+ * The scheduler sends its Gateway bearer token (and, for credential handoff,
+ * secret env headers) on every request. Plain http: is only safe when the
+ * Gateway is on this machine, so refuse it for any other host unless the
+ * operator opts in with OPENCLAW_GATEWAY_ALLOW_INSECURE=1.
+ */
+export function assertSecureGatewayTransport(url, name = 'OPENCLAW_GATEWAY_URL', env = process.env) {
+  if (url.protocol !== 'http:' || isLoopbackHostname(url.hostname)) return url;
+  if (env?.[GATEWAY_ALLOW_INSECURE_ENV] === '1') return url;
+  throw new Error(
+    `${name} uses plain http: for non-loopback host ${url.hostname}; the Gateway token would be sent unencrypted. `
+    + `Use https:, a loopback address, or set ${GATEWAY_ALLOW_INSECURE_ENV}=1 to allow it`,
+  );
+}
+
+export function parseGatewayBaseUrl(value, name = 'OPENCLAW_GATEWAY_URL', opts = {}) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError(`${name} must be a non-empty string`);
   }
@@ -220,6 +245,8 @@ export function parseGatewayBaseUrl(value, name = 'OPENCLAW_GATEWAY_URL') {
   if (parsed.search || parsed.hash) {
     throw new Error(`${name} must not contain a query string or fragment`);
   }
+
+  assertSecureGatewayTransport(parsed, name, opts.env || process.env);
 
   const normalizedPath = `${parsed.pathname.replace(/\/+$/, '')}/`;
   parsed.pathname = normalizedPath.replaceAll("'", '%27');

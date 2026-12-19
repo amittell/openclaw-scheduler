@@ -277,6 +277,15 @@ function getGatewayToken() {
   }
 }
 
+/**
+ * True when a Gateway bearer token is available to this process, from
+ * OPENCLAW_GATEWAY_TOKEN or the credential-root token file. The value itself
+ * is never returned.
+ */
+export function hasGatewayAuth() {
+  return Boolean(getGatewayToken());
+}
+
 function authHeaders(scopes = null) {
   const token = getGatewayToken();
   return token
