@@ -21,7 +21,7 @@ No scheduler DB dependency. No dispatcher tick delay. Sessions start instantly.
 | `label-lock.mjs` | Process-safe mutex for ledger read-modify-write operations |
 | `529-recovery.mjs` | Transient error recovery |
 | `completion-safety-net.mjs` | Completion-delivery safety net for done labels with a lost watcher |
-| `deliver-watcher.sh` | Shell wrapper for result retrieval |
+| `verify-cmd.mjs` | Runs a label's `--verify-cmd` in its own process group with a group kill on timeout |
 | `chilisaus.mjs` | Branded chilisaus wrapper over this dispatch engine |
 | `gateway-rpc.mjs` | Gateway CLI parsing and RPC error-envelope validation |
 | `session-store.mjs` | Read-only SQLite-first session/transcript compatibility layer |
@@ -539,14 +539,16 @@ dispatch enqueue --deliver-to <telegram-user-id>
 
 ### Watcher script
 
-`deliver-watcher.sh` checks the session result. For a configured route, a
+The `<brand>-deliver:<label>` job runs `watcher.mjs --label <label> --once`,
+which checks the session result once per tick. For a configured route, a
 successful watcher enqueues the completion durably, exits 0 with empty stdout,
 and emits `WATCHER_ALREADY_DELIVERED` on stderr so the scheduler wrapper does
 not enqueue a duplicate. The legacy marker is not a channel delivery receipt;
 completion debt remains open until all outbox parts are actually delivered.
 Without a route, the watcher retains its historical stdout delivery result
-after acquiring the durable completion claim. Exit 1 with no output means retry
-on the next cron tick.
+after acquiring the durable completion claim. While the session is still
+running, a tick exits 0 with empty stdout and `WATCHER_PENDING` on stderr; the
+next tick checks again.
 
 Completion claims are scoped to the label, session, and run, so reusing a label
 does not suppress a later run. If the claim store is unavailable, the operation
