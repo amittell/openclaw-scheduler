@@ -78,25 +78,27 @@ function timeAgo(dateStr) {
 const DELIVERY_SENTINELS = ['HEARTBEAT_OK', 'NO_FLUSH', 'IDEMPOTENT_SKIP'];
 
 /**
- * Strip common shell output noise from delivery content:
- * - "stdout:\n" prefix added by the shell strategy
- * - Timestamped INFO log lines like "[2026-03-31 00:21:03] INFO ..."
- * Keep lines that look like actual results.
+ * Strip common shell output noise from a shell job's delivery content:
+ * - the "stdout:"/"stderr:" block label the shell strategy puts first
+ * - timestamped INFO/DEBUG log lines like "[2026-03-31 00:21:03] INFO ..."
+ *
+ * Only bodies that start with that block label are shell output; agent
+ * reports and other bodies pass through untouched. Blank lines are kept
+ * (runs of three or more collapse to one empty line) and WARN lines are kept,
+ * since they are often what the job meant to report (review L4).
  */
+const SHELL_BLOCK_LABEL_RE = /^(?:stdout|stderr):\s*/i;
+const SHELL_LOG_NOISE_RE = /^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(?:INFO|DEBUG)\s/;
+
 function cleanShellOutput(text) {
-  let cleaned = text;
-  // Strip leading "stdout:" or "stderr:" prefix
-  cleaned = cleaned.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
-  // Remove timestamped log lines (keep everything else)
-  const lines = cleaned.split('\n');
-  const meaningful = lines.filter(line => {
-    const trimmed = line.trim();
-    if (!trimmed) return false;
-    // Skip lines like "[2026-03-31 00:21:03] INFO === Auto-Settle starting ==="
-    if (/^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(INFO|DEBUG|WARN)\s/.test(trimmed)) return false;
-    return true;
-  });
-  return meaningful.join('\n').trim();
+  if (!SHELL_BLOCK_LABEL_RE.test(text)) return text;
+  const cleaned = text.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
+  return cleaned
+    .split('\n')
+    .filter(line => !SHELL_LOG_NOISE_RE.test(line.trim()))
+    .join('\n')
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n')
+    .trim();
 }
 
 /**

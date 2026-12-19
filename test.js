@@ -13819,6 +13819,28 @@ console.log('\n-- delivery_summary: finalizeDispatch precomputes summary before 
     assert(delivered[0].content.startsWith('\u26a0\ufe0f Job soft-failed: llm-summary-finalize (Status: error)\n'), 'delivery_summary: soft-failure summary keeps the failure marker + status line');
     assert(delivered[0].content.includes('The backup stopped after a disk timeout; retrying at the next schedule.'), 'delivery_summary: soft-failure summary carries the LLM summary below the marker');
 
+    // A shell timeout (status 'timeout', body under the "Shell job failed"
+    // header) keeps a code-generated failure header too, so the summary
+    // cannot read as a normal completion (review L2).
+    delivered.length = 0;
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'The run completed normally.' } }] }) });
+    const timeoutBody = '\u26a0\ufe0f Shell job failed: llm-summary-finalize\n\n' + longContent;
+    const ctxTimeout = await prepareDispatch(getJob(job.id), {}, finalizeDeps());
+    await finalizeDispatch(
+      getJob(job.id),
+      ctxTimeout,
+      {
+        status: 'timeout', summary: 'timeout', content: timeoutBody, errorMessage: 'Shell command timed out after 300000ms',
+        runFinishFields: { shell_stdout: longContent },
+        deliveryOverride: timeoutBody, skipDelivery: false, skipJobUpdate: true, skipChildren: true,
+        skipDequeue: true, skipAgentCleanup: true, idemAction: 'noop', retryFiresChildren: false, earlyReturn: false,
+      },
+      finalizeDeps(),
+    );
+    assert(delivered.length === 1, 'delivery_summary: timeout path still delivers once');
+    assert(delivered[0].content.startsWith('\u26a0\ufe0f Job soft-failed: llm-summary-finalize (Status: timeout)\n'), 'delivery_summary: timeout summary keeps a failure header with the status');
+    assert(delivered[0].content.includes('The run completed normally.'), 'delivery_summary: timeout summary carries the LLM summary below the header');
+
     // Long isolated-agent reply (>5000 chars, output_format unset): the full
     // agent response must be persisted as a run artifact BEFORE the delivery
     // body is replaced by the summary, so the scheduler retains a complete

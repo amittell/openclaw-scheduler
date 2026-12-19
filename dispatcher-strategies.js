@@ -30,7 +30,7 @@ import {
   prepareArtifactBoundEvidence,
   persistPreparedArtifactBoundEvidence,
 } from './evidence-runtime.js';
-import { detectTransientError } from './dispatcher-utils.js';
+import { detectTransientError, detectTransientReply } from './dispatcher-utils.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
 
@@ -317,8 +317,16 @@ function buildFireAndForgetDeliveryInstruction(job) {
   return [
     '\n[SYSTEM NOTE -- delivery]',
     'When you have completed this task, queue the result through the scheduler post office.',
-    `Final result: ${baseCmd} --kind result --body "<final result>"`,
-    `Progress update: ${baseCmd} --kind status --body "<brief progress update>"`,
+    // The body goes through stdin in a quoted heredoc: inside a double-quoted
+    // argument, $(...) or backticks in the result text would be expanded by
+    // the agent's shell (review L6).
+    'Pass the text on stdin with a quoted heredoc exactly as shown, so the shell does not expand anything in it:',
+    `Final result: ${baseCmd} --kind result --body-file - <<'SCHEDULER_BODY'`,
+    '<final result>',
+    'SCHEDULER_BODY',
+    `Progress update: ${baseCmd} --kind status --body-file - <<'SCHEDULER_BODY'`,
+    '<brief progress update>',
+    'SCHEDULER_BODY',
     'Do NOT use the message tool, sessions_send, or any direct chat delivery.',
     'The inbox consumer will deliver queued messages durably to the configured target.',
     'Keep queued updates concise and actionable.',
@@ -1247,7 +1255,9 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   }
   if (summary) {
     // Preserve the status line that would otherwise be replaced by the summary.
-    const failureContext = rawBody.startsWith('\u26a0\ufe0f Job soft-failed') || result.status === 'error';
+    // Any non-ok status (error, timeout, ...) keeps a code-generated header so
+    // model prose cannot present a failed run as a normal completion (review L2).
+    const failureContext = rawBody.startsWith('\u26a0\ufe0f Job soft-failed') || result.status !== 'ok';
     result.deliveryOverride = failureContext
       ? `\u26a0\ufe0f Job soft-failed: ${job.name} (Status: ${result.status})\n${summary}`
       : summary;
@@ -3255,7 +3265,7 @@ export async function executeAgent(job, ctx, deps) {
     // runner when callers (e.g. tests) wire only the older name -- both helpers
     // share the same HTTP-only contract, no subprocess spawn.
     runIsolatedAgentTurn,
-    updateContextSummary, matchesSentinel, detectTransientError,
+    updateContextSummary, matchesSentinel,
     sqliteNow, log, summarizeGovernance = () => null,
     isRunCancellationRequested,
   } = deps;
@@ -3396,7 +3406,9 @@ export async function executeAgent(job, ctx, deps) {
   const isNoFlush = matchesSentinel(trimmed, 'NO_FLUSH');
   const isIdempotentSkip = matchesSentinel(trimmed, 'IDEMPOTENT_SKIP');
   const isTaskFailed = matchesSentinel(trimmed, 'TASK_FAILED');
-  const isTransientError = detectTransientError(content);
+  // Classify only a reply that is itself a gateway/provider error notice, not
+  // report prose that mentions "rate limit" or "API error" (review M5).
+  const isTransientError = detectTransientReply(content);
 
   if (isNoFlush) log('info', `Flush: nothing to flush for ${job.name}`);
   if (isIdempotentSkip) log('info', `Idempotent skip (agent): ${job.name}`);
