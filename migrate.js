@@ -5,7 +5,8 @@ import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { initDb } from './db.js';
+import Database from 'better-sqlite3';
+import { getResolvedDbPath, initDb } from './db.js';
 import { createJob, listJobs, validateJobSpec } from './jobs.js';
 
 const DEFAULT_LEGACY_JSON = process.env.OPENCLAW_JOBS_JSON
@@ -73,6 +74,8 @@ function exactEveryCron(schedule) {
   return null;
 }
 
+const MAX_APPROXIMATED_EVERY_MS = 24 * 60 * 60_000;
+
 function approximateEveryCron(schedule) {
   const everyMs = Number(schedule.everyMs ?? schedule.every_ms);
   if (!Number.isFinite(everyMs) || everyMs <= 0) {
@@ -80,7 +83,8 @@ function approximateEveryCron(schedule) {
   }
   const roundedMinutes = Math.max(1, Math.round(everyMs / 60_000));
   if (roundedMinutes < 60) return `*/${roundedMinutes} * * * *`;
-  const roundedHours = Math.min(23, Math.max(1, Math.round(roundedMinutes / 60)));
+  const roundedHours = Math.max(1, Math.round(roundedMinutes / 60));
+  if (roundedHours >= 24) return '0 0 * * *';
   return `0 */${roundedHours} * * *`;
 }
 
@@ -124,6 +128,16 @@ export function cronFromSchedule(schedule, { allowInexactEvery = false } = {}) {
         warnings: [],
         exact: true,
       };
+    }
+    // Five-field cron has no step longer than a day. Clamping a multi-day
+    // interval to an hourly step would run the job several times a day, so
+    // it is refused even with --allow-inexact-every.
+    const everyMs = Number(schedule.everyMs ?? schedule.every_ms);
+    if (everyMs > MAX_APPROXIMATED_EVERY_MS) {
+      throw migrationError(
+        `every schedule of ${everyMs} ms is longer than 24 hours and cannot be approximated as five-field cron; recreate it with an explicit cron expression`,
+        'UNSUPPORTED_EVERY',
+      );
     }
     if (!allowInexactEvery) {
       throw migrationError(
@@ -419,7 +433,32 @@ export function parseMigrationArgs(argv) {
 }
 
 function printMigrationUsage() {
-  process.stdout.write(`Usage: openclaw-scheduler migrate [options]\n\nOptions:\n  --dry-run                 Validate and report without creating jobs\n  --json                    Emit one machine-readable report\n  --openclaw-bin <path>     OpenClaw executable (default: openclaw)\n  --legacy-json [path]      Explicitly import a pre-SQLite jobs.json export\n  --allow-inexact-every     Opt in to approximating intervals cron cannot express\n  --help                    Show this help\n`);
+  process.stdout.write(`Usage: openclaw-scheduler migrate [options]\n\nOptions:\n  --dry-run                 Validate and report without creating jobs\n  --json                    Emit one machine-readable report\n  --openclaw-bin <path>     OpenClaw executable (default: openclaw)\n  --legacy-json [path]      Explicitly import a pre-SQLite jobs.json export\n  --allow-inexact-every     Opt in to approximating intervals cron cannot express (24h at most)\n  --help                    Show this help\n`);
+}
+
+/**
+ * Ids of the jobs already in the scheduler database, read through a
+ * read-only connection so a dry run never creates or migrates the database.
+ * A database that does not exist yet (or has no jobs table) has no jobs.
+ */
+export function readExistingJobIds(dbPath = getResolvedDbPath()) {
+  if (!dbPath || dbPath === ':memory:' || !existsSync(dbPath)) return new Set();
+  let db;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const hasJobsTable = db.prepare(`
+      SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs' LIMIT 1
+    `).get();
+    if (!hasJobsTable) return new Set();
+    return new Set(db.prepare('SELECT id FROM jobs').all().map(row => row.id));
+  } catch (err) {
+    throw migrationError(
+      `Unable to read existing jobs from ${dbPath} for the dry run: ${err.message}`,
+      'TARGET_DB_UNREADABLE',
+    );
+  } finally {
+    db?.close();
+  }
 }
 
 export async function migrateJobs(jobs, {
@@ -428,7 +467,11 @@ export async function migrateJobs(jobs, {
   initialResults = [],
 } = {}) {
   const existingIds = new Set();
-  if (!dryRun) {
+  if (dryRun) {
+    // Report the same skips a real import would make, without opening the
+    // database for writing.
+    for (const id of readExistingJobIds()) existingIds.add(id);
+  } else {
     await initDb();
     for (const job of listJobs()) existingIds.add(job.id);
   }
@@ -445,6 +488,7 @@ export async function migrateJobs(jobs, {
       const converted = convertOpenClawJob(source, { allowInexactEvery });
       validateJobSpec(converted.spec, null, 'create');
       if (dryRun) {
+        existingIds.add(converted.spec.id);
         results.push({
           id: converted.spec.id,
           name: converted.spec.name,

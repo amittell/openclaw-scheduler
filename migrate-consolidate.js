@@ -1,7 +1,8 @@
 /**
  * migrate-consolidate.js -- Single idempotent migration for existing databases
  *
- * Brings any DB from any prior version up to the current schema (v31).
+ * Brings any DB from any prior version up to the current schema
+ * (SCHEDULER_SCHEMA_VERSION in scheduler-schema.js).
  * Fresh installs get everything from schema.sql directly -- this only
  * runs ALTER TABLEs needed for DBs created before the current schema.
  *
@@ -17,6 +18,28 @@ import { Cron } from 'croner';
 import { accessSync, constants as fsConstants } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { applyBundledSchema, getDb } from './db.js';
+import { SCHEDULER_SCHEMA_VERSION } from './scheduler-schema.js';
+
+// Every version from 1 through the current one is recorded once the
+// consolidation completes. schema.sql seeds the same list for fresh installs
+// (tests/schema-migration-hardening.test.mjs keeps the two in step).
+const SCHEMA_VERSIONS = Array.from({ length: SCHEDULER_SCHEMA_VERSION }, (_, index) => index + 1);
+
+// Timestamp columns the consolidator adds to legacy partial tables with
+// `DEFAULT CURRENT_TIMESTAMP`. SQLite only accepts that non-constant default
+// on an empty table ("Cannot add a column with non-constant default"), so on
+// a legacy table that already holds rows the column is added without a
+// default instead, then backfilled and given an insert trigger that supplies
+// the same datetime('now') value the default would have.
+const LEGACY_TIMESTAMP_COLUMNS = [
+  ['jobs', 'created_at'],
+  ['jobs', 'updated_at'],
+  ['messages', 'created_at'],
+  ['approvals', 'requested_at'],
+  ['task_tracker', 'created_at'],
+  ['runs', 'last_heartbeat'],
+];
+const NON_CONSTANT_DEFAULT_SUFFIX = ' DEFAULT CURRENT_TIMESTAMP';
 
 function parseObject(value) {
   if (value == null) return null;
@@ -99,8 +122,25 @@ function nextRunFromCron(cronExpr, tz) {
   return next.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
 }
 
+// Every DB-backed process (daemon, CLI commands, dispatch helpers) runs this
+// on startup, so the first start after an upgrade can run it in several
+// processes at once. While one of them holds the write lock for a long
+// backfill, the others wait this long for it (instead of the connection's
+// usual 5 s) and then find the work already done.
+const MIGRATION_BUSY_TIMEOUT_MS = 60_000;
+
 export default function migrateConsolidate() {
   const db = getDb();
+  const previousBusyTimeout = Number(db.pragma('busy_timeout', { simple: true })) || 0;
+  db.pragma(`busy_timeout = ${Math.max(previousBusyTimeout, MIGRATION_BUSY_TIMEOUT_MS)}`);
+  try {
+    return runConsolidation(db);
+  } finally {
+    db.pragma(`busy_timeout = ${previousBusyTimeout}`);
+  }
+}
+
+function runConsolidation(db) {
   const hasTable = (name) => !!db.prepare(`
     SELECT 1
     FROM sqlite_master
@@ -128,8 +168,8 @@ export default function migrateConsolidate() {
   const current = hasTable('schema_migrations')
     ? (db.prepare('SELECT MAX(version) as v FROM schema_migrations').get()?.v ?? 0)
     : 0;
-  if (current > 31) {
-    const error = new Error(`Database schema version ${current} is newer than supported version 31`);
+  if (current > SCHEDULER_SCHEMA_VERSION) {
+    const error = new Error(`Database schema version ${current} is newer than supported version ${SCHEDULER_SCHEMA_VERSION}`);
     error.code = 'SCHEMA_VERSION_UNSUPPORTED';
     throw error;
   }
@@ -478,8 +518,8 @@ export default function migrateConsolidate() {
     ? db.prepare(`
         SELECT COUNT(DISTINCT version) AS count
         FROM schema_migrations
-        WHERE version BETWEEN 1 AND 31
-      `).get().count
+        WHERE version BETWEEN 1 AND ?
+      `).get(SCHEDULER_SCHEMA_VERSION).count
     : 0;
   const evidenceMetadataBackfills = hasTable('evidence_records')
     && hasTable('runs')
@@ -494,8 +534,8 @@ export default function migrateConsolidate() {
     ? collectEvidenceMetadataBackfills(db)
     : [];
   if (
-    current >= 31
-    && recordedVersionCount === 31
+    current >= SCHEDULER_SCHEMA_VERSION
+    && recordedVersionCount === SCHEDULER_SCHEMA_VERSION
     && hasLatestColumns
     && queueBindingIsNotNull
     && !queueSourceRunHasForeignKey
@@ -554,6 +594,11 @@ export default function migrateConsolidate() {
     `ALTER TABLE messages ADD COLUMN subject TEXT`,
     `ALTER TABLE messages ADD COLUMN body TEXT`,
     `ALTER TABLE messages ADD COLUMN metadata TEXT`,
+    // Legacy message text column. Only upgraded databases have it: the
+    // backfill below copies it into body, nothing reads or writes it after
+    // that, and schema.sql (fresh installs) never creates it. It is left in
+    // place rather than rebuilding messages, so `SELECT *` on an upgraded
+    // database returns one more column than on a fresh one.
     `ALTER TABLE messages ADD COLUMN content TEXT`,
     `ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE messages ADD COLUMN channel TEXT`,
@@ -840,6 +885,12 @@ export default function migrateConsolidate() {
     } catch (err) {
       const msg = err.message || '';
       if (msg.includes('duplicate column name') || msg.includes('no such table')) continue;
+      if (msg.includes('non-constant default') && sql.endsWith(NON_CONSTANT_DEFAULT_SUFFIX)) {
+        // The table has rows. Add the column without a default; the backfill
+        // transaction below fills it and installs the insert trigger.
+        db.exec(sql.slice(0, -NON_CONSTANT_DEFAULT_SUFFIX.length));
+        continue;
+      }
       throw err;
     }
   }
@@ -906,7 +957,7 @@ export default function migrateConsolidate() {
         if (violations.length > 0) {
           throw new Error(`Migration v28 queue rebuild violated ${violations.length} foreign key constraint(s)`);
         }
-      })();
+      }).immediate();
     } finally {
       db.pragma(`foreign_keys = ${foreignKeysWereEnabled ? 'ON' : 'OFF'}`);
     }
@@ -915,7 +966,28 @@ export default function migrateConsolidate() {
   // Wrap all backfill statements, table creation, index creation, and version
   // inserts in a single transaction so that partial backfill cannot occur.
   // ALTER TABLE stays outside because some SQLite builds reject DDL in transactions.
+  // BEGIN IMMEDIATE takes the write lock up front (waiting under the busy
+  // timeout above), so a concurrent migrator cannot make this transaction
+  // fail with SQLITE_BUSY when it upgrades from reading to writing.
   db.transaction(() => {
+
+  // Legacy timestamp columns that ended up without a default (added to a
+  // non-empty table above): stamp existing rows, and keep later inserts that
+  // omit the column (messages, runs and jobs inserts do) from storing NULL.
+  for (const [table, column] of LEGACY_TIMESTAMP_COLUMNS) {
+    if (!hasTable(table)) continue;
+    const info = columnInfoFor(table).find((entry) => entry.name === column);
+    if (!info || info.dflt_value !== null) continue;
+    db.exec(`
+      UPDATE ${table} SET ${column} = datetime('now') WHERE ${column} IS NULL;
+      CREATE TRIGGER IF NOT EXISTS trg_legacy_${table}_${column}_default
+      AFTER INSERT ON ${table}
+      FOR EACH ROW WHEN NEW.${column} IS NULL
+      BEGIN
+        UPDATE ${table} SET ${column} = datetime('now') WHERE rowid = NEW.rowid;
+      END;
+    `);
+  }
 
   // v29: immutable handoff artifacts, ordered runtime events, proof replay,
   // provider sessions, and credential presentation recovery state.
@@ -1302,6 +1374,8 @@ export default function migrateConsolidate() {
   }
 
   // Backfill modern message body from the old content column when present.
+  // messages.content stays behind as an unused legacy column on upgraded
+  // databases (see the ALTER list above).
   try {
     db.exec(`
       UPDATE messages
@@ -1913,35 +1987,35 @@ export default function migrateConsolidate() {
   // treated index creation as best effort; a missing uniqueness or due-work
   // index changes correctness, not just performance.
   for (const table of migrationRequiredTables) {
-    if (!hasTable(table)) throw new Error(`Migration v31 failed to create required table ${table}`);
+    if (!hasTable(table)) throw new Error(`Migration v${SCHEDULER_SCHEMA_VERSION} failed to create required table ${table}`);
   }
   for (const index of migrationRequiredIndexes) {
-    if (!hasIndex(index)) throw new Error(`Migration v31 failed to create required index ${index}`);
+    if (!hasIndex(index)) throw new Error(`Migration v${SCHEDULER_SCHEMA_VERSION} failed to create required index ${index}`);
   }
   for (const spec of criticalUniqueIndexes) {
     if (hasTable(spec.table) && !criticalIndexMatches(spec)) {
-      throw new Error(`Migration v31 failed to enforce required unique index ${spec.name}`);
+      throw new Error(`Migration v${SCHEDULER_SCHEMA_VERSION} failed to enforce required unique index ${spec.name}`);
     }
   }
   for (const spec of requiredPartialIndexes) {
     if (hasTable(spec.table) && !partialIndexMatches(spec)) {
-      throw new Error(`Migration v31 failed to create required partial index ${spec.name}`);
+      throw new Error(`Migration v${SCHEDULER_SCHEMA_VERSION} failed to create required partial index ${spec.name}`);
     }
   }
   for (const trigger of schemaNoOpTriggers) {
     if (!hasTrigger(trigger)) {
-      throw new Error(`Migration v31 failed to create required trigger ${trigger}`);
+      throw new Error(`Migration v${SCHEDULER_SCHEMA_VERSION} failed to create required trigger ${trigger}`);
     }
   }
 
   // -- Record all versions -----------------------------------------------
 
   const stmt = db.prepare('INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)');
-  for (const v of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]) {
+  for (const v of SCHEMA_VERSIONS) {
     stmt.run(v);
   }
 
-  })(); // end backfill + version-insert transaction
+  }).immediate(); // end backfill + version-insert transaction
 
   return true;
 }
@@ -1956,7 +2030,7 @@ if (process.argv[1] && process.argv[1].endsWith('migrate-consolidate.js')) {
     }
   }
   console.log(applied
-    ? 'Consolidation migration applied -- DB is now at schema v31'
-    : 'DB already at v31 -- nothing to do'
+    ? `Consolidation migration applied -- DB is now at schema v${SCHEDULER_SCHEMA_VERSION}`
+    : `DB already at v${SCHEDULER_SCHEMA_VERSION} -- nothing to do`
   );
 }
