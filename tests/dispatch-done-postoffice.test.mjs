@@ -8,20 +8,23 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import Database from 'better-sqlite3';
+import { closeDb, initDb, setDbPath } from '../db.js';
 
 // `dispatch done` completion signal: post-office delivery path. Moved here
 // from the former dispatch/test-done-postoffice.mjs, which no test runner
-// executed.
+// executed. Its assertions still expected the older messages-table queue and
+// an immediately closed debt; completions now go to delivery_outbox and the
+// debt stays 'delivering' until the outbox confirms delivery.
 //
 //   1. Unregistered label -> marked done, no delivery (no deliverTo in config)
-//   2. Unregistered label + config.deliverTo -> completion queued to messages
+//   2. Unregistered label + config.deliverTo -> completion queued to the
+//      durable delivery outbox (the "post office")
 //   3. Registered label -> normal done path (no direct gateway invoke)
 //   4. Missing --label -> non-zero exit
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(__dirname, '..');
 const DISPATCH_INDEX = join(REPO_DIR, 'dispatch', 'index.mjs');
-const SCHEMA_PATH = join(REPO_DIR, 'schema.sql');
 
 /**
  * Run `dispatch done` and return { stdout, stderr, exitCode }. The child runs
@@ -79,13 +82,13 @@ function writeConfig(dir, data = {}) {
   writeFileSync(join(dir, 'config.json'), JSON.stringify(data, null, 2));
 }
 
-function initSchedulerDb(dir) {
+async function initSchedulerDb(dir) {
   const dbPath = join(dir, 'scheduler.db');
-  const db = new Database(dbPath);
+  setDbPath(dbPath);
   try {
-    db.exec(readFileSync(SCHEMA_PATH, 'utf-8'));
+    await initDb();
   } finally {
-    db.close();
+    closeDb();
   }
   return dbPath;
 }
@@ -157,7 +160,7 @@ test('unregistered label with a configured deliverTo queues the completion to th
   const tmpDir = makeTempDir();
   const gateway = await startMockGateway();
   try {
-    const schedulerDb = initSchedulerDb(tmpDir);
+    const schedulerDb = await initSchedulerDb(tmpDir);
     writeLabels(tmpDir, {});
     writeConfig(tmpDir, {
       name: 'test-dispatch',
@@ -185,21 +188,23 @@ test('unregistered label with a configured deliverTo queues the completion to th
     assert.ok(!stderr.includes('no deliverTo'), 'no "no deliverTo" warning when deliverTo is set');
     assert.ok(!stderr.includes('completion not delivered'), 'no "completion not delivered" warning');
 
-    const messages = readDbRows(
+    const deliveries = readDbRows(
       schedulerDb,
-      'SELECT subject, body, channel, delivery_to FROM messages WHERE subject = ? ORDER BY created_at DESC',
+      'SELECT channel, target, body FROM delivery_outbox WHERE completion_label = ?',
       'unregistered-with-deliver',
     );
-    assert.equal(messages.length, 1, 'completion notification enqueued to the messages table');
-    assert.ok(messages[0].body.includes('agent finished work'), 'queued completion keeps the authoritative summary');
+    assert.equal(deliveries.length, 1, 'completion notification enqueued to the delivery outbox');
+    assert.equal(deliveries[0].channel, 'telegram');
+    assert.equal(deliveries[0].target, '1234567890', 'config deliverTo is the fallback target');
+    assert.ok(deliveries[0].body.includes('agent finished work'), 'queued completion keeps the authoritative summary');
 
     const debts = readDbRows(
       schedulerDb,
-      'SELECT status, close_reason FROM completion_debts WHERE task_label = ?',
+      'SELECT status FROM completion_debts WHERE task_label = ?',
       'unregistered-with-deliver',
     );
     assert.equal(debts.length, 1);
-    assert.equal(debts[0].status, 'closed', 'completion debt closed after visible delivery');
+    assert.equal(debts[0].status, 'delivering', 'durable enqueue keeps the debt open until delivery is confirmed');
   } finally {
     await gateway.close();
     rmSync(tmpDir, { recursive: true, force: true });
@@ -210,7 +215,7 @@ test('registered label queues the completion without a direct gateway invoke', a
   const tmpDir = makeTempDir();
   const gateway = await startMockGateway();
   try {
-    const schedulerDb = initSchedulerDb(tmpDir);
+    const schedulerDb = await initSchedulerDb(tmpDir);
     // Backdate spawnedAt by 5 minutes to clear the premature-done guard.
     const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
     writeLabels(tmpDir, {
@@ -254,21 +259,22 @@ test('registered label queues the completion without a direct gateway invoke', a
     const invokeCalls = gateway.calls.filter(call => call.url === '/tools/invoke');
     assert.equal(invokeCalls.length, 0, 'gateway /tools/invoke is not called (post-office queue is used)');
 
-    const messages = readDbRows(
+    const deliveries = readDbRows(
       schedulerDb,
-      'SELECT subject, body FROM messages WHERE subject = ? ORDER BY created_at DESC',
+      'SELECT channel, target, body FROM delivery_outbox WHERE completion_label = ?',
       'registered-label',
     );
-    assert.equal(messages.length, 1, 'registered label enqueues the completion notification immediately');
-    assert.ok(messages[0].body.includes('registered completed'), 'notification contains the summary');
+    assert.equal(deliveries.length, 1, 'registered label enqueues the completion notification immediately');
+    assert.equal(deliveries[0].target, '1234567890');
+    assert.ok(deliveries[0].body.includes('registered completed'), 'notification contains the summary');
 
     const debts = readDbRows(
       schedulerDb,
-      'SELECT status, close_reason FROM completion_debts WHERE task_label = ?',
+      'SELECT status FROM completion_debts WHERE task_label = ?',
       'registered-label',
     );
     assert.equal(debts.length, 1);
-    assert.equal(debts[0].status, 'closed', 'completion debt closed after enqueue');
+    assert.equal(debts[0].status, 'delivering', 'durable enqueue keeps the debt open until delivery is confirmed');
     assert.ok(!stderr.includes('no session found for label'), 'no unregistered-label warning');
   } finally {
     await gateway.close();
