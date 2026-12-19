@@ -37,7 +37,6 @@ import { fileURLToPath } from 'url';
 import { createHash, randomUUID } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
-import Database from 'better-sqlite3';
 import { withLabelsLock } from './label-lock.mjs';
 import {
   buildCompletionSignalInstructions,
@@ -64,6 +63,7 @@ import {
   labelCompletionIdentity,
 } from './hooks.mjs';
 import { resolveMessageInput } from './message-input.mjs';
+import { probeActiveDeliveryWatcher } from './watcher-jobs.mjs';
 import { resolveDefaultDispatchModel } from './default-model.mjs';
 import {
   assertRouteMatchesSource,
@@ -480,6 +480,45 @@ function setLabelDone(name, data) {
     current[name] = updated;
   });
   return labels[name];
+}
+
+// The fields that identify one run of a label. An auto-resolve decided for one
+// run must never land on another.
+const RUN_IDENTITY_FIELDS = ['sessionKey', 'runId', 'spawnedAt'];
+
+function isSameRunningRun(live, snapshot) {
+  if (!live || typeof live !== 'object' || Array.isArray(live)) return false;
+  if (live.status !== 'running') return false;
+  return RUN_IDENTITY_FIELDS.every((field) => (live[field] ?? null) === (snapshot?.[field] ?? null));
+}
+
+/**
+ * Conditional auto-resolve for status/stuck/sync. Those paths inspect a
+ * snapshot, then do slow work (store scan, transcript read, gateway RPCs, log
+ * tail) before writing. Under the labels lock, re-check that the label is
+ * still `running` for the same sessionKey/runId/spawnedAt; if the agent ran
+ * `done`, the label was re-enqueued, or it was deleted in between, write
+ * nothing. Returns whether the update was applied.
+ */
+function autoResolveLabel(name, snapshot, data, { done = false } = {}) {
+  let applied = false;
+  mutateLabels((current) => {
+    const live = current[name];
+    if (!isSameRunningRun(live, snapshot)) return false;
+    const updated = {
+      ...live,
+      ...data,
+      ...(done ? { status: 'done', error: null } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    assertValidLabelSessionMetadata(name, updated);
+    current[name] = updated;
+    applied = true;
+  });
+  if (!applied) {
+    process.stderr.write(`[${BRAND}] auto-resolve skipped for "${name}": label changed since it was inspected\n`);
+  }
+  return applied;
 }
 
 function effectiveCompletionSummary(entry, lastReply = null) {
@@ -3191,25 +3230,27 @@ function cmdStatus(flags) {
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      setLabel(label, {
+      if (autoResolveLabel(label, entry, {
         status:  'error',
         error:   bootstrapFailure.errorMsg,
         summary: `Auto-resolved as spawn failure: ${bootstrapFailure.reason}`,
-      });
-      syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
-      disarmWatchdog(label);
+      })) {
+        syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
+        disarmWatchdog(label);
+      }
     } else {
       const turnAbortCheck = checkSessionTurnAborted(entry, sessionsStore);
       if (turnAbortCheck.shouldResolve) {
-        setLabel(label, {
+        if (autoResolveLabel(label, entry, {
           status:  'interrupted',
           summary: buildAutoResolvedIncompleteSummary({
             sessionStatus: turnAbortCheck.sessionStatus,
             reason: turnAbortCheck.reason,
           }),
-        });
-        syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
-        disarmWatchdog(label);
+        })) {
+          syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
+          disarmWatchdog(label);
+        }
       } else {
         // -- Heartbeat-based liveness guard --------------------------------
         // The watcher process writes lastPing every 60s while the session is
@@ -3259,30 +3300,31 @@ function cmdStatus(flags) {
         }
 
         if (check.shouldResolve) {
+          let resolved = false;
           if (check.is529) {
-            setLabel(label, {
+            resolved = autoResolveLabel(label, entry, {
               status:  'error',
               error:   check.errorMsg || `529/overload: ${check.reason}`,
               summary: `Auto-resolved as error: ${check.reason}`,
             });
-            syncAction = `auto-resolved as 529 error: ${check.reason}`;
+            if (resolved) syncAction = `auto-resolved as 529 error: ${check.reason}`;
           } else if (check.completed) {
-            setLabelDone(label, {
+            resolved = autoResolveLabel(label, entry, {
               summary: 'Recovered completed session from OpenClaw SQLite state',
-            });
-            syncAction = `auto-resolved as done: ${check.reason}`;
+            }, { done: true });
+            if (resolved) syncAction = `auto-resolved as done: ${check.reason}`;
           } else {
-            setLabel(label, {
+            resolved = autoResolveLabel(label, entry, {
               status:  'interrupted',
               summary: buildAutoResolvedIncompleteSummary({
                 sessionStatus: check.sessionStatus,
                 reason: check.reason,
               }),
             });
-            syncAction = `auto-resolved as interrupted: ${check.reason}`;
+            if (resolved) syncAction = `auto-resolved as interrupted: ${check.reason}`;
           }
           // Disarm watchdog when session is auto-resolved
-          disarmWatchdog(label);
+          if (resolved) disarmWatchdog(label);
         }
       }
     }
@@ -3352,30 +3394,18 @@ function cmdStatus(flags) {
  */
 /**
  * Check if a dispatch-deliver watcher job is actively running for a label.
- * Uses scheduler DB to check for a running/recent-pending run.
- * Fails open (returns false) on any DB error.
+ * Uses the scheduler DB (resolved like the scheduler resolves it) and exact
+ * watcher-job matching shared with the completion safety net.
+ * Returns true/false, or null when the DB exists but cannot be read.
  */
-function hasActiveWatcher(label) {
-  let db = null;
-  try {
-    const dbPath = process.env.SCHEDULER_DB || join(HOME_DIR, '.openclaw', 'scheduler', 'scheduler.db');
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const row = db.prepare(`
-      SELECT COUNT(*) AS c
-      FROM jobs j
-      JOIN runs r ON r.job_id = j.id
-      WHERE j.name LIKE ?
-        AND (
-          r.status = 'running'
-          OR (r.status = 'pending' AND r.started_at > datetime('now','-5 minutes'))
-        )
-    `).get(`%-deliver:${label}%`);
-    return (row?.c || 0) > 0;
-  } catch {
-    return false;
-  } finally {
-    try { db?.close(); } catch {}
+function hasActiveWatcher(label, entry) {
+  const probe = probeActiveDeliveryWatcher(label, entry, { env: process.env });
+  if (probe.active === null) {
+    process.stderr.write(
+      `[${BRAND}] watcher state unknown for "${label}" (scheduler DB ${probe.dbPath} unreadable: ${probe.error?.message}); leaving it alone\n`,
+    );
   }
+  return probe.active;
 }
 
 async function cmdStuck(flags) {
@@ -3424,8 +3454,14 @@ async function cmdStuck(flags) {
     if (ageMs < STARTUP_GRACE_MS) continue;
 
     // -- Skip if an active watcher is already monitoring this session ------
-    if (hasActiveWatcher(name)) {
-      watcherSkipped.push({ label: name, reason: 'active dispatch-deliver watcher' });
+    // Unknown (unreadable scheduler DB) is not "no watcher": do not alert on or
+    // auto-resolve a session a live watcher may own.
+    const watcherActive = hasActiveWatcher(name, entry);
+    if (watcherActive !== false) {
+      watcherSkipped.push({
+        label: name,
+        reason: watcherActive ? 'active dispatch-deliver watcher' : 'watcher state unknown (scheduler DB unreadable)',
+      });
       continue;
     }
 
@@ -3434,31 +3470,34 @@ async function cmdStuck(flags) {
     const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt);
 
     if (check.shouldResolve) {
-      // Gateway says this session is done -- auto-mark and skip alert
+      // Gateway says this session is done -- auto-mark and skip alert.
+      // A label that changed meanwhile (done, re-enqueued, deleted) is left
+      // as it is now and is no longer this check's to alert on.
+      let resolved = false;
       if (check.is529) {
-        setLabel(name, {
+        resolved = autoResolveLabel(name, entry, {
           status:  'error',
           error:   check.errorMsg || `529/overload: ${check.reason}`,
           summary: `Auto-resolved as error: ${check.reason}`,
         });
-        autoResolved.push({ label: name, reason: `529 error: ${check.reason}` });
+        if (resolved) autoResolved.push({ label: name, reason: `529 error: ${check.reason}` });
       } else if (check.completed) {
-        setLabelDone(name, {
+        resolved = autoResolveLabel(name, entry, {
           summary: 'Recovered completed session from OpenClaw SQLite state',
-        });
-        autoResolved.push({ label: name, reason: check.reason });
+        }, { done: true });
+        if (resolved) autoResolved.push({ label: name, reason: check.reason });
       } else {
-        setLabel(name, {
+        resolved = autoResolveLabel(name, entry, {
           status:  'interrupted',
           summary: buildAutoResolvedIncompleteSummary({
             sessionStatus: check.sessionStatus,
             reason: check.reason,
           }),
         });
-        autoResolved.push({ label: name, reason: check.reason });
+        if (resolved) autoResolved.push({ label: name, reason: check.reason });
       }
       // Disarm watchdog when session is auto-resolved
-      disarmWatchdog(name);
+      if (resolved) disarmWatchdog(name);
       continue;
     }
 
@@ -3529,6 +3568,29 @@ function cmdSync(flags) {
   const labels  = loadValidatedLabels();
   const changes = [];
 
+  // Conditional write: the label must still be the run this pass inspected.
+  function applySyncCheck(name, entry, check) {
+    if (check.is529) {
+      return autoResolveLabel(name, entry, {
+        status:  'error',
+        error:   check.errorMsg || `529/overload: ${check.reason}`,
+        summary: `Synced as error: ${check.reason}`,
+      });
+    }
+    if (check.completed) {
+      return autoResolveLabel(name, entry, {
+        summary: 'Recovered completed session from OpenClaw SQLite state',
+      }, { done: true });
+    }
+    return autoResolveLabel(name, entry, {
+      status:  'interrupted',
+      summary: buildAutoResolvedIncompleteSummary({
+        sessionStatus: check.sessionStatus,
+        reason: check.reason,
+      }),
+    });
+  }
+
   // Preload sessions stores per agent
   const syncStoreByAgent = {};
   function getSyncStore(e) {
@@ -3568,13 +3630,15 @@ function cmdSync(flags) {
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status: 'error',
-          error: bootstrapFailure.errorMsg,
-          summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
-        });
+      const change = { label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason };
+      if (dryRun) {
+        changes.push(change);
+      } else if (autoResolveLabel(name, entry, {
+        status: 'error',
+        error: bootstrapFailure.errorMsg,
+        summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
+      })) {
+        changes.push(change);
         disarmWatchdog(name);
       }
       continue;
@@ -3582,15 +3646,17 @@ function cmdSync(flags) {
 
     const turnAbortCheck = checkSessionTurnAborted(entry, syncStore);
     if (turnAbortCheck.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status:  'interrupted',
-          summary: buildAutoResolvedIncompleteSummary({
-            sessionStatus: turnAbortCheck.sessionStatus,
-            reason: turnAbortCheck.reason,
-          }),
-        });
+      const change = { label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason };
+      if (dryRun) {
+        changes.push(change);
+      } else if (autoResolveLabel(name, entry, {
+        status:  'interrupted',
+        summary: buildAutoResolvedIncompleteSummary({
+          sessionStatus: turnAbortCheck.sessionStatus,
+          reason: turnAbortCheck.reason,
+        }),
+      })) {
+        changes.push(change);
         disarmWatchdog(name);
       }
       continue;
@@ -3612,27 +3678,11 @@ function cmdSync(flags) {
       const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs);
       if (!check.shouldResolve) continue;
       const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
+      const change = { label: name, from: 'running', to: newStatus, reason: check.reason };
+      if (dryRun) {
+        changes.push(change);
+      } else if (applySyncCheck(name, entry, check)) {
+        changes.push(change);
         disarmWatchdog(name);
       }
       continue;
@@ -3651,27 +3701,11 @@ function cmdSync(flags) {
 
     if (check.shouldResolve) {
       const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
+      const change = { label: name, from: 'running', to: newStatus, reason: check.reason };
+      if (dryRun) {
+        changes.push(change);
+      } else if (applySyncCheck(name, entry, check)) {
+        changes.push(change);
         // Disarm watchdog when session is synced as interrupted
         disarmWatchdog(name);
       }

@@ -61,6 +61,7 @@
     "dispatch/turn-abort.mjs",
     "dispatch/README.md",
     "dispatch/watcher.mjs",
+    "dispatch/watcher-jobs.mjs",
     "scripts/dispatch-cli-utils.mjs",
     "scripts/inbox-consumer.mjs",
     "scripts/inbox-watcher-guardrail.mjs",
