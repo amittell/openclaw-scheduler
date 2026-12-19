@@ -1702,6 +1702,11 @@ export async function prepareDispatch(job, opts, deps) {
     const pendingApprovalCount = countPendingApprovalsForJob(job.id);
     if (pendingApprovalCount >= (job.max_pending_approvals || 10)) {
       completeCurrentDispatch('cancelled');
+      // Move the schedule past this occurrence, like the overlap-skip path.
+      // Otherwise next_run_at / schedule_at stays in the past, every later
+      // tick finds the same cancelled dispatch, and the job never fires again.
+      if (dispatchKind === 'schedule') advanceNextRun(job);
+      if (dispatchKind === 'at') updateJobAfterRun(job, 'skipped');
       log('warn', `Approval backlog limit reached for ${job.name}`, {
         jobId: job.id,
         pendingApprovals: pendingApprovalCount,

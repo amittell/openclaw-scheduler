@@ -1104,7 +1104,7 @@ openclaw-scheduler jobs update <id> '{"delivery_guarantee":"at-most-once"}'
 - **`at-most-once`** (default): if dispatcher crashes mid-run, run is marked `crashed` and the schedule advances normally. The run is not replayed.
 - **`at-least-once`**: on startup, any `running` run from a crashed dispatcher is replayed with a new run. `replay_of` field tracks the original run ID for lineage.
 
-**Idempotent agents** can return `IDEMPOTENT_SKIP` in their response to acknowledge they've already processed this execution (detected via the idempotency ledger).
+**Idempotent agents** can return `IDEMPOTENT_SKIP` in their response to acknowledge they've already processed this execution (detected via the idempotency ledger). A retry or replay claims a fresh ledger key, but the `[IDEMPOTENCY KEY: ...]` line in its prompt shows the key of the original run, so the agent can recognise an execution it already handled.
 
 The ledger also prevents double-dispatch in concurrent tick scenarios — each run acquires a lock before dispatch.
 
@@ -1286,9 +1286,11 @@ A running agent can create new jobs on the fly by sending a `spawn` message:
   "from_agent": "main",
   "to_agent": "scheduler",
   "kind": "spawn",
-  "body": "{\"name\":\"Dynamic Task\",\"payload_message\":\"analyze results\",\"delete_after_run\":true,\"run_now\":true}"
+  "body": "{\"name\":\"Dynamic Task\",\"payload_message\":\"analyze results\",\"delete_after_run\":true}"
 }
 ```
+
+The dispatcher picks the message up on its next message pass (`SCHEDULER_MESSAGE_DELIVERY_MS`). Without `schedule_cron`, the spawned job is a one-shot `at` job due immediately, and it is deleted after it runs unless the body sets `"delete_after_run": false`. With `schedule_cron`, it is a recurring root job that also runs once immediately. A spawned job is a standalone job, not a child of the sender. If the request cannot become a job (bad JSON, no `payload_message`, or a spec that fails job validation), the message is marked `failed` and the reason is stored in its `last_error`.
 
 ### Visualizing Chains
 

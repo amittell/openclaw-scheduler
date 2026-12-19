@@ -625,6 +625,14 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
     normalized.schedule_at = normalizeSqliteUtcDateTime('schedule_at', merged.schedule_at);
     merged.schedule_at = normalized.schedule_at;
   }
+  // next_run_at and last_run_at are compared as text against datetime('now'),
+  // so an ISO value ('2026-12-19T09:00:00Z') would sort after every
+  // 'YYYY-MM-DD HH:MM:SS' value of the same day. Store them in SQLite form.
+  for (const key of ['next_run_at', 'last_run_at']) {
+    if (normalized[key] == null || normalized[key] === '') continue;
+    normalized[key] = normalizeSqliteUtcDateTime(key, normalized[key]);
+    merged[key] = normalized[key];
+  }
   if (mode === 'create' || 'schedule_tz' in normalized) {
     assertSafeString('schedule_tz', merged.schedule_tz || 'UTC', { maxLength: 128 });
     if (merged.schedule_tz && merged.schedule_tz !== 'UTC') {

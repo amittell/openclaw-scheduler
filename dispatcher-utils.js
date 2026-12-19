@@ -103,3 +103,55 @@ export function getBackoffMs(n) {
   const backoff = [30_000, 60_000, 300_000, 900_000, 3_600_000];
   return backoff[Math.min(Math.max(n, 1) - 1, backoff.length - 1)];
 }
+
+// Phases of an active run in which the periodic health check must not abort
+// it. 'verification' has its own timeout. 'finalizing' runs after the agent
+// turn has returned (summary, evidence, cleanup), when the run's agent
+// heartbeat has already stopped; a health abort then would only send a
+// gateway abort to a session that is no longer running this job (for main
+// session jobs, the user's own session).
+const HEALTH_ABORT_EXEMPT_PHASES = new Set(['verification', 'finalizing']);
+
+export function isHealthAbortExemptPhase(phase) {
+  return HEALTH_ABORT_EXEMPT_PHASES.has(phase);
+}
+
+/**
+ * Wrap a timer callback so an exception is logged instead of escaping the
+ * timer as an uncaught exception that would stop the process.
+ */
+export function guardTimerCallback(name, fn, log) {
+  return (...args) => {
+    try {
+      return fn(...args);
+    } catch (err) {
+      try {
+        log?.('error', `${name} failed: ${err?.message || err}`);
+      } catch {}
+      return undefined;
+    }
+  };
+}
+
+/**
+ * The idempotency key shown to the agent in the prompt. A retry or an
+ * at-least-once replay gets a fresh ledger key so it can claim the ledger
+ * again, but the agent must see the key of the original occurrence, or it
+ * can never recognise that it already handled this execution. Walk the
+ * retry_of chain back to the oldest run that has a key.
+ */
+export function resolveAgentIdempotencyKey(run, getRunById, maxDepth = 50) {
+  if (!run?.idempotency_key) return null;
+  let key = run.idempotency_key;
+  let current = run;
+  const seen = new Set([run.id]);
+  for (let depth = 0; depth < maxDepth && current?.retry_of; depth += 1) {
+    if (seen.has(current.retry_of)) break;
+    seen.add(current.retry_of);
+    const previous = getRunById(current.retry_of);
+    if (!previous) break;
+    if (previous.idempotency_key) key = previous.idempotency_key;
+    current = previous;
+  }
+  return key;
+}

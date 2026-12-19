@@ -221,7 +221,19 @@ export function reconcileCompletedDueSchedules({
       ...RECONCILABLE_TERMINAL_STATUSES,
     );
     if (!terminalRun) continue;
-    updateJobAfterRun(job, terminalRun.status);
+    try {
+      // Savepoint per job: a job whose bookkeeping throws (for example
+      // deleteJob refusing a delete_after_run job with another active run)
+      // rolls back alone and does not stop the repair of the others.
+      db.transaction(() => updateJobAfterRun(job, terminalRun.status))();
+    } catch (err) {
+      log('error', `Could not reconcile ${kind} dispatch bookkeeping: ${job.name}: ${err.message}`, {
+        jobId: job.id,
+        runId: terminalRun.id,
+        dispatchId: dispatch.id,
+      });
+      continue;
+    }
     repaired += 1;
     log('warn', `Reconciled terminal ${kind} dispatch bookkeeping: ${job.name}`, {
       jobId: job.id,
@@ -232,6 +244,215 @@ export function reconcileCompletedDueSchedules({
     });
   }
   return repaired;
+}
+
+/**
+ * Materialize every due schedule occurrence into the durable dispatch queue.
+ * Each job is materialized in its own savepoint, so one job that throws is
+ * logged and skipped instead of aborting materialization for every job.
+ */
+export function materializeDueSchedules({
+  log,
+  getDb,
+  getDueJobs,
+  getDueAtJobs,
+  getDispatch,
+  enqueueDispatch,
+  scheduledDispatchId,
+  updateJobAfterRun,
+}) {
+  const materialize = (job, kind, scheduledFor) => {
+    if (!scheduledFor) return null;
+    const id = scheduledDispatchId(job.id, kind, scheduledFor);
+    const existing = getDispatch(id);
+    if (existing) return existing;
+    const dispatch = enqueueDispatch(job.id, {
+      id,
+      kind,
+      scheduled_for: scheduledFor,
+    });
+    log('debug', `Materialized due ${kind} dispatch: ${job.name}`, {
+      jobId: job.id,
+      dispatchId: dispatch.id,
+      scheduledFor,
+    });
+    return dispatch;
+  };
+
+  const db = getDb();
+  return db.transaction(() => {
+    reconcileCompletedDueSchedules({
+      log,
+      getDb,
+      getDueJobs,
+      getDueAtJobs,
+      getDispatch,
+      scheduledDispatchId,
+      updateJobAfterRun,
+    });
+    let created = 0;
+    const due = [
+      ...getDueJobs().map(job => ({ job, kind: 'schedule', scheduledFor: job.next_run_at })),
+      ...getDueAtJobs().map(job => ({ job, kind: 'at', scheduledFor: job.schedule_at })),
+    ];
+    for (const { job, kind, scheduledFor } of due) {
+      try {
+        const isNew = db.transaction(() => {
+          if (!scheduledFor) return false;
+          const before = getDispatch(scheduledDispatchId(job.id, kind, scheduledFor));
+          materialize(job, kind, scheduledFor);
+          return !before;
+        })();
+        if (isNew) created += 1;
+      } catch (err) {
+        log('error', `Could not materialize due ${kind} dispatch: ${job.name}: ${err.message}`, {
+          jobId: job.id,
+          scheduledFor,
+        });
+      }
+    }
+    return created;
+  })();
+}
+
+const VALID_SPAWN_SESSION_TARGETS = ['isolated', 'shell'];
+const VALID_SPAWN_DELIVERY_MODES = ['none', 'announce', 'announce-always'];
+const NON_AGENT_SPAWN_RECIPIENTS = new Set(['scheduler', 'broadcast']);
+
+function isTransientSqliteError(err) {
+  return typeof err?.code === 'string'
+    && (err.code.startsWith('SQLITE_BUSY') || err.code.startsWith('SQLITE_LOCKED'));
+}
+
+/**
+ * Turn pending `spawn` messages into jobs. A spawn without `schedule_cron`
+ * becomes a one-shot `at` job due now (deleted after it runs, by default);
+ * a spawn with `schedule_cron` becomes a recurring root cron job that also
+ * fires once now. A request that cannot become a job is marked `failed` with
+ * the reason in `last_error`, never `delivered`.
+ */
+export function processSpawnMessages({
+  log,
+  getDb,
+  createJob,
+  markDelivered,
+  recordMessageAttempt = null,
+  sqliteNow,
+  atJobCronSentinel,
+}) {
+  const db = getDb();
+  const spawnMsgs = db.prepare(`
+    SELECT * FROM messages
+    WHERE kind = 'spawn' AND delivered_at IS NULL AND status = 'pending'
+    ORDER BY created_at ASC, rowid ASC
+  `).all();
+  const markFailed = (msg, reason) => {
+    try {
+      const changed = db.prepare(`
+        UPDATE messages SET status = 'failed', last_error = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(reason, msg.id).changes;
+      if (changed > 0 && typeof recordMessageAttempt === 'function') {
+        recordMessageAttempt(msg.id, { ok: false, actor: 'dispatcher', error: reason });
+      }
+    } catch (err) {
+      log('error', `Could not mark spawn message failed: ${err.message}`, { msgId: msg.id });
+    }
+  };
+  const result = { spawned: 0, failed: 0, deferred: 0 };
+  for (const msg of spawnMsgs) {
+    let spec;
+    try {
+      spec = JSON.parse(msg.body);
+    } catch (err) {
+      const reason = `Spawn request rejected: body is not valid JSON (${err.message})`;
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+      continue;
+    }
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      const reason = 'Spawn request rejected: body must be a JSON object';
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+      continue;
+    }
+    if (!spec.payload_message || typeof spec.payload_message !== 'string' || !spec.payload_message.trim()) {
+      const reason = 'Spawn request rejected: payload_message is required';
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+      continue;
+    }
+
+    let sessionTarget = spec.session_target || 'isolated';
+    if (!VALID_SPAWN_SESSION_TARGETS.includes(sessionTarget)) {
+      log('warn', `Spawn: invalid session_target "${sessionTarget}", defaulting to "isolated"`, {
+        msgId: msg.id, fromAgent: msg.from_agent,
+      });
+      sessionTarget = 'isolated';
+    }
+
+    let deliveryMode = spec.delivery_mode || 'none';
+    if (!VALID_SPAWN_DELIVERY_MODES.includes(deliveryMode)) {
+      log('warn', `Spawn: invalid delivery_mode "${deliveryMode}", defaulting to "none"`, {
+        msgId: msg.id, fromAgent: msg.from_agent,
+      });
+      deliveryMode = 'none';
+    }
+
+    const recurring = typeof spec.schedule_cron === 'string' && spec.schedule_cron.trim() !== '';
+    const runAt = sqliteNow(-1000);
+    try {
+      // Job creation and the message ack share one transaction, so a crash
+      // between the two cannot leave an unacked spawn that replays.
+      const job = db.transaction(() => {
+        const created = createJob({
+          name: spec.name || `Spawned by ${msg.from_agent}`,
+          ...(recurring
+            ? { schedule_kind: 'cron', schedule_cron: spec.schedule_cron, next_run_at: runAt }
+            : { schedule_kind: 'at', schedule_at: runAt, schedule_cron: atJobCronSentinel }),
+          payload_message: spec.payload_message,
+          session_target: sessionTarget,
+          // to_agent is normally 'scheduler' (the spawn handler itself), which
+          // is not an agent that can run the job.
+          agent_id: spec.agent_id
+            || (msg.to_agent && !NON_AGENT_SPAWN_RECIPIENTS.has(msg.to_agent) ? msg.to_agent : 'main'),
+          delivery_mode: deliveryMode,
+          delivery_channel: spec.delivery_channel,
+          delivery_to: spec.delivery_to,
+          delivery_opt_out_reason: spec.delivery_opt_out_reason
+            || (deliveryMode === 'none' ? 'spawned-child' : null),
+          delete_after_run: spec.delete_after_run !== false ? 1 : 0,
+          enabled: true,
+          run_timeout_ms: spec.run_timeout_ms || 300_000,
+          origin: spec.origin || 'system',
+        });
+        markDelivered(msg.id);
+        return created;
+      })();
+      result.spawned += 1;
+      log('info', `Spawned job: ${job.name}`, {
+        jobId: job.id,
+        scheduleKind: job.schedule_kind,
+        spawnedByJobId: msg.job_id || null,
+        msgId: msg.id,
+      });
+    } catch (err) {
+      if (isTransientSqliteError(err)) {
+        // Leave the message pending; the next pass retries it.
+        result.deferred += 1;
+        log('warn', `Spawn deferred by a busy database: ${err.message}`, { msgId: msg.id, fromAgent: msg.from_agent });
+        continue;
+      }
+      const reason = `Spawn request rejected: ${err.message}`;
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+    }
+  }
+  return result;
 }
 
 export async function checkRunHealth({
@@ -333,97 +554,115 @@ export async function checkRunHealth({
 
   const staleRuns = getStaleRuns(staleThresholdSeconds);
   for (const run of staleRuns) {
-    if (activeRunIdSet.has(run.id)) {
-      log('debug', `Deferring stale-run finalization to active execution: ${run.job_name}`, {
-        runId: run.id,
+    try {
+      if (activeRunIdSet.has(run.id)) {
+        log('debug', `Deferring stale-run finalization to active execution: ${run.job_name}`, {
+          runId: run.id,
+        });
+        continue;
+      }
+      log('warn', `Stale run: ${run.job_name}`, { runId: run.id });
+      const transition = commitTimeout(run, {
+        error_message: `No activity for ${staleThresholdSeconds}s`,
       });
-      continue;
-    }
-    log('warn', `Stale run: ${run.job_name}`, { runId: run.id });
-    const transition = commitTimeout(run, {
-      error_message: `No activity for ${staleThresholdSeconds}s`,
-    });
-    if (!transition?.changed || transition.run?.status !== 'timeout') {
-      log('debug', `Skipped stale timeout side effects after losing terminal transition: ${run.job_name}`, {
-        runId: run.id,
-        status: transition?.run?.status || null,
-      });
-      continue;
-    }
-    const { job, retry } = transition.terminalBookkeeping || {};
-    if (!job) continue;
-    if (retry) {
+      if (!transition?.changed || transition.run?.status !== 'timeout') {
+        log('debug', `Skipped stale timeout side effects after losing terminal transition: ${run.job_name}`, {
+          runId: run.id,
+          status: transition?.run?.status || null,
+        });
+        continue;
+      }
+      const { job, retry } = transition.terminalBookkeeping || {};
+      if (!job) continue;
+      if (retry) {
+        if (['announce', 'announce-always'].includes(job.delivery_mode)) {
+          await handleDelivery(
+            job,
+            `[timeout] Job timed out (stale, will retry): ${job.name}\n\nNo activity for ${staleThresholdSeconds}s\nRetry ${retry.retryCount}/${job.max_retries} in ${retry.delaySec}s`,
+            { runId: run.id }
+          );
+        }
+        if (dequeueJob(job.id)) {
+          log('info', `Dequeued pending dispatch for ${job.name} (after stale timeout retry scheduling)`);
+        }
+        log('info', `Scheduled retry ${retry.retryCount} for timed-out stale run: ${job.name}`, { runId: run.id, delaySec: retry.delaySec });
+        continue;
+      }
       if (['announce', 'announce-always'].includes(job.delivery_mode)) {
         await handleDelivery(
           job,
-          `[timeout] Job timed out (stale, will retry): ${job.name}\n\nNo activity for ${staleThresholdSeconds}s\nRetry ${retry.retryCount}/${job.max_retries} in ${retry.delaySec}s`,
+          `[timeout] Job timed out (stale): ${job.name}\n\nNo activity for ${staleThresholdSeconds}s`,
           { runId: run.id }
         );
       }
       if (dequeueJob(job.id)) {
-        log('info', `Dequeued pending dispatch for ${job.name} (after stale timeout retry scheduling)`);
+        log('info', `Dequeued pending dispatch for ${job.name} (after stale timeout)`);
       }
-      log('info', `Scheduled retry ${retry.retryCount} for timed-out stale run: ${job.name}`, { runId: run.id, delaySec: retry.delaySec });
-      continue;
-    }
-    if (['announce', 'announce-always'].includes(job.delivery_mode)) {
-      await handleDelivery(
-        job,
-        `[timeout] Job timed out (stale): ${job.name}\n\nNo activity for ${staleThresholdSeconds}s`,
-        { runId: run.id }
-      );
-    }
-    if (dequeueJob(job.id)) {
-      log('info', `Dequeued pending dispatch for ${job.name} (after stale timeout)`);
+    } catch (err) {
+      // Isolate each run: one run whose timeout bookkeeping keeps throwing
+      // must not block timeout handling for every run after it.
+      log('error', `Stale run handling failed for ${run.job_name}: ${err.message}`, {
+        runId: run.id,
+        jobId: run.job_id,
+      });
     }
   }
 
   const staleRunIds = new Set(staleRuns.map(r => r.id));
   const timedOut = getTimedOutRuns();
   for (const run of timedOut) {
-    if (staleRunIds.has(run.id)) continue; // already handled above
-    if (activeRunIdSet.has(run.id)) {
-      log('debug', `Deferring timeout finalization to active execution: ${run.job_name}`, {
-        runId: run.id,
+    try {
+      if (staleRunIds.has(run.id)) continue; // already handled above
+      if (activeRunIdSet.has(run.id)) {
+        log('debug', `Deferring timeout finalization to active execution: ${run.job_name}`, {
+          runId: run.id,
+        });
+        continue;
+      }
+      log('warn', `Timed out: ${run.job_name}`, { runId: run.id, timeoutMs: run.run_timeout_ms });
+      const transition = commitTimeout(run, {
+        error_message: `Exceeded ${run.run_timeout_ms}ms timeout`,
       });
-      continue;
-    }
-    log('warn', `Timed out: ${run.job_name}`, { runId: run.id, timeoutMs: run.run_timeout_ms });
-    const transition = commitTimeout(run, {
-      error_message: `Exceeded ${run.run_timeout_ms}ms timeout`,
-    });
-    if (!transition?.changed || transition.run?.status !== 'timeout') {
-      log('debug', `Skipped timeout side effects after losing terminal transition: ${run.job_name}`, {
-        runId: run.id,
-        status: transition?.run?.status || null,
-      });
-      continue;
-    }
-    const { job, retry } = transition.terminalBookkeeping || {};
-    if (!job) continue;
-    if (retry) {
+      if (!transition?.changed || transition.run?.status !== 'timeout') {
+        log('debug', `Skipped timeout side effects after losing terminal transition: ${run.job_name}`, {
+          runId: run.id,
+          status: transition?.run?.status || null,
+        });
+        continue;
+      }
+      const { job, retry } = transition.terminalBookkeeping || {};
+      if (!job) continue;
+      if (retry) {
+        if (['announce', 'announce-always'].includes(job.delivery_mode)) {
+          await handleDelivery(
+            job,
+            `[timeout] Job timed out (will retry): ${job.name}\n\nExceeded ${run.run_timeout_ms}ms timeout\nRetry ${retry.retryCount}/${job.max_retries} in ${retry.delaySec}s`,
+            { runId: run.id }
+          );
+        }
+        if (dequeueJob(job.id)) {
+          log('info', `Dequeued pending dispatch for ${job.name} (after timeout retry scheduling)`);
+        }
+        log('info', `Scheduled retry ${retry.retryCount} for timed-out run: ${job.name}`, { runId: run.id, delaySec: retry.delaySec });
+        continue;
+      }
       if (['announce', 'announce-always'].includes(job.delivery_mode)) {
         await handleDelivery(
           job,
-          `[timeout] Job timed out (will retry): ${job.name}\n\nExceeded ${run.run_timeout_ms}ms timeout\nRetry ${retry.retryCount}/${job.max_retries} in ${retry.delaySec}s`,
+          `[timeout] Job timed out: ${job.name}\n\nExceeded ${run.run_timeout_ms}ms timeout`,
           { runId: run.id }
         );
       }
       if (dequeueJob(job.id)) {
-        log('info', `Dequeued pending dispatch for ${job.name} (after timeout retry scheduling)`);
+        log('info', `Dequeued pending dispatch for ${job.name} (after absolute timeout)`);
       }
-      log('info', `Scheduled retry ${retry.retryCount} for timed-out run: ${job.name}`, { runId: run.id, delaySec: retry.delaySec });
-      continue;
-    }
-    if (['announce', 'announce-always'].includes(job.delivery_mode)) {
-      await handleDelivery(
-        job,
-        `[timeout] Job timed out: ${job.name}\n\nExceeded ${run.run_timeout_ms}ms timeout`,
-        { runId: run.id }
-      );
-    }
-    if (dequeueJob(job.id)) {
-      log('info', `Dequeued pending dispatch for ${job.name} (after absolute timeout)`);
+    } catch (err) {
+      // Isolate each run: one run whose timeout bookkeeping keeps throwing
+      // must not block timeout handling for every run after it.
+      log('error', `Timed-out run handling failed for ${run.job_name}: ${err.message}`, {
+        runId: run.id,
+        jobId: run.job_id,
+      });
     }
   }
 }
