@@ -1216,7 +1216,7 @@ export const gateway: {
   runAgentTurn(opts: AgentTurnOpts): Promise<AgentTurnResult>;
   runAgentTurnWithActivityTimeout(opts: AgentTurnWithTimeoutOpts): Promise<AgentTurnResult>;
   runIsolatedAgentTurn(opts: AgentTurnWithTimeoutOpts): Promise<AgentTurnResult>;
-  sendSystemEvent(text: string, mode?: string): Promise<Record<string, unknown>>;
+  sendSystemEvent(text: string, mode?: string, opts?: { timeoutMs?: number }): Promise<Record<string, unknown>>;
   invokeGatewayTool(tool: string, args: Record<string, unknown>, sessionKey?: string): Promise<Record<string, unknown>>;
   listSessions(opts?: { activeMinutes?: number; limit?: number; kinds?: string[] }): Promise<Record<string, unknown>>;
   getAllSubAgentSessions(activeMinutes?: number): Promise<Array<Record<string, unknown>>>;

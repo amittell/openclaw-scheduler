@@ -397,7 +397,9 @@ openclaw system event --text <text> --mode <now|queue> --json
   Validated against `VALID_MODES` set.
 - `--json`: Request JSON output.
 
-**Timeout**: 30 seconds (`execFileSync` timeout).
+**Timeout**: 20 seconds by default (`opts.timeoutMs` overrides it). The CLI
+runs through async `execFile`, so the dispatcher loop (lease renewal, run
+heartbeats, cancellation polling) keeps running while it waits.
 
 **Response parsing**: stdout is parsed as JSON. Any non-JSON prefix (e.g.
 openclaw doctor output) is stripped by finding the first `{` character.

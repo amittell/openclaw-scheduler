@@ -1,5 +1,5 @@
 // Gateway API client -- independent dispatch via chat completions + system events
-import { execFile, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import {
   readFileSync, realpathSync,
 } from 'fs';
@@ -723,14 +723,32 @@ export async function runIsolatedAgentTurn(opts) {
  */
 const VALID_MODES = new Set(['now', 'queue']);
 
-export async function sendSystemEvent(text, mode = 'now') {
+// The CLI runs asynchronously so a slow `openclaw` no longer stalls the
+// dispatcher loop (lease renewal, run heartbeats, cancellation polling). The
+// timeout is still bounded, and kept well inside the default 30 s lease TTL,
+// so a hung CLI cannot pin a fire-and-forget run indefinitely.
+const SYSTEM_EVENT_TIMEOUT_MS = 20_000;
+
+function execFileText(file, args, options) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, options, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+  });
+}
+
+export async function sendSystemEvent(text, mode = 'now', opts = {}) {
   if (!VALID_MODES.has(mode)) {
     throw new Error(`Invalid mode '${mode}': must be one of ${[...VALID_MODES].join(', ')}`);
   }
+  const timeoutMs = Number.isInteger(opts?.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : SYSTEM_EVENT_TIMEOUT_MS;
   try {
-    const result = execFileSync(
+    const result = await execFileText(
       'openclaw', ['system', 'event', '--text', text, '--mode', mode, '--json'],
-      { encoding: 'utf8', timeout: 30000 }
+      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 },
     );
     // Strip any non-JSON prefix (e.g. openclaw doctor output) before parsing
     const jsonStart = result.indexOf('{');
