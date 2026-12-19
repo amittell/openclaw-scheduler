@@ -196,6 +196,19 @@ rollback to an older release still opens the database; that release ignores
 the column, so jobs that set a marker deliver their full text until the
 upgrade is applied again.
 
+### Per-job tool grants (`payload_tools`)
+
+The first start adds the nullable column `jobs.payload_tools`. Existing jobs
+read `NULL` and dispatch exactly as before; `jobs update` changes the grant
+in place, so a job never has to be deleted and re-added to change its
+declared tools. The schema version stays 31, so a rollback to an older
+release still opens the database; that release ignores the column. On
+rollback, approvals created while a job declared tools can hash differently
+than the older binding code expects and may be rejected as binding
+mismatches; the safe rollback order is to clear `payload_tools` (set it to
+`null` with `jobs update`) before rolling back, or re-approve any pending
+approval after the rollback.
+
 ---
 
 ## Step 1: Pull or Install the Update

@@ -127,6 +127,7 @@
     "migrate.js",
     "migrate-consolidate.js",
     "paths.js",
+    "payload-tools.js",
     "provider-registry.js",
     "prompt-context.js",
     "retrieval.js",

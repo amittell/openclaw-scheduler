@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Per-job `payload_tools` tool grants, updatable in place.** Jobs may
+  declare the tool names their agent turn requires; `jobs update` modifies
+  the grant without deleting and re-adding the job. The grant is
+  declarative: the prompt notes it and the agent reports missing tools, as
+  the gateway chat-completions contract carries no per-request tool list.
+  See UPGRADING.md for the rollback note.
+
 ## [0.6.13] -- 2026-11-25
 
 ### Added
