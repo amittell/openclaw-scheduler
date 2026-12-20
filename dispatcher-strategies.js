@@ -1598,8 +1598,14 @@ export async function finalizeDispatch(job, ctx, result, deps) {
           // A savepoint: a schedule update that throws (for example a one-shot
           // job that still has another active run) must not undo the terminal
           // state recorded above.
+          // A drain retry or a gateway deferral skips the schedule update
+          // because its retry or released dispatch fires the occurrence again.
+          // The fallback drops both and fails the dispatch, so it consumes the
+          // occurrence itself; otherwise the cron job would never fire again.
           getDb().transaction(() => {
-            if (!result.skipJobUpdate) updateJobAfterRun(job, 'error');
+            if (!result.skipJobUpdate || result.drainRetry || result.deferUntil) {
+              updateJobAfterRun(job, 'error');
+            }
             if (!result.skipDequeue) dequeueJob(job.id);
           })();
         } catch (scheduleError) {

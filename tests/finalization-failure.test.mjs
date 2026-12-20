@@ -348,3 +348,51 @@ test('an [IMAGE:] path below a regular file is skipped without its path in the n
   assert.equal(deliveries[0].body, 'daily report text\n\nattachment chart.png skipped: file not found');
   assert.ok(!deliveries[0].body.includes(tempRoot), 'the source path is not in the delivered text');
 });
+
+const failedPostCompletionPaths = [
+  {
+    name: 'a drain retry whose retry enqueue fails',
+    extra: { drainRetry: true, skipDelivery: true, skipChildren: true, idemAction: 'release' },
+    inject: deps => {
+      deps.enqueueDispatch = () => { throw new Error('synthetic retry enqueue failure'); };
+    },
+    error: /synthetic retry enqueue failure/,
+  },
+  {
+    name: 'a gateway deferral whose dispatch release fails',
+    extra: { deferUntil: sqliteNow(60_000), skipDelivery: true, skipChildren: true, idemAction: 'release' },
+    inject: deps => {
+      deps.releaseDispatch = () => { throw new Error('synthetic dispatch release failure'); };
+    },
+    error: /synthetic dispatch release failure/,
+  },
+];
+
+for (const path of failedPostCompletionPaths) {
+  test(`${path.name} still consumes the cron occurrence`, async () => {
+    const job = fixture({ overlap_policy: 'allow' });
+    const { claimed, run, idemKey } = claimedOccurrence(job);
+    const { deps, ctx } = setup(job, run, claimed, idemKey);
+    path.inject(deps);
+
+    await assert.rejects(
+      finalizeDispatch(job, ctx, result('error', 'synthetic gateway draining', {
+        skipJobUpdate: true,
+        ...path.extra,
+      }), deps),
+      path.error,
+    );
+
+    assert.equal(getRun(run.id).status, 'error');
+    assert.equal(getDispatch(claimed.id).status, 'failed');
+    assert.equal(retryRows(job.id).length, 0, 'the dropped retry is not enqueued');
+    const updated = getJob(job.id);
+    assert.equal(updated.enabled, 1);
+    assert.equal(updated.last_status, 'error');
+    assert.notEqual(
+      updated.next_run_at,
+      job.next_run_at,
+      'the failed occurrence dispatch is never materialized again, so the schedule must advance',
+    );
+  });
+}
