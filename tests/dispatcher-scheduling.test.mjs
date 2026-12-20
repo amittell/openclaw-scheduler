@@ -205,6 +205,46 @@ test('A3: a spawn with a non-string schedule_cron is failed, not run as a one-sh
   assert.equal(getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name IN ('array cron', 'number cron')").get().c, 0);
 });
 
+test('A3: a spawn that declares a security setting it cannot carry is failed, not run without it', () => {
+  const approval = sendSpawn({ name: 'needs approval', payload_message: 'x', session_target: 'shell', approval_required: true });
+  const network = sendSpawn({ name: 'no network', payload_message: 'x', contract_network: 'none' });
+  const paths = sendSpawn({ name: 'path limited', payload_message: 'x', contract_allowed_paths: '["/tmp"]' });
+  const plain = sendSpawn({ name: 'plain spawn', payload_message: 'x', approval_required: false });
+  const { deps } = spawnDeps();
+  assert.deepEqual(processSpawnMessages(deps), { spawned: 1, failed: 3, deferred: 0 });
+  for (const [msg, field] of [[approval, 'approval_required'], [network, 'contract_network'], [paths, 'contract_allowed_paths']]) {
+    const stored = getMessage(msg.id);
+    assert.equal(stored.status, 'failed');
+    assert.match(stored.last_error, new RegExp(`spawn does not support ${field}`));
+  }
+  assert.equal(
+    getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name IN ('needs approval', 'no network', 'path limited')").get().c,
+    0,
+    'no job runs without the safeguard it asked for',
+  );
+  assert.equal(getMessage(plain.id).status, 'delivered', 'an explicit false declaration is not a safeguard request');
+});
+
+test('A3: an expired spawn is left for the expiry pass, not run', () => {
+  const expired = sendSpawn({ name: 'expired spawn', payload_message: 'x' }, { expires_at: sqliteNow(-60_000) });
+  const live = sendSpawn({ name: 'live spawn', payload_message: 'x' }, { expires_at: sqliteNow(60 * 60_000) });
+  const { deps } = spawnDeps();
+  assert.deepEqual(processSpawnMessages(deps), { spawned: 1, failed: 0, deferred: 0 });
+  assert.equal(getMessage(expired.id).status, 'pending', 'left for expireMessages');
+  assert.equal(getMessage(live.id).status, 'delivered');
+  assert.equal(getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name = 'expired spawn'").get().c, 0);
+});
+
+test('A3: a recurring spawn keeps its schedule_tz', () => {
+  sendSpawn({ name: 'NY spawn', payload_message: 'x', schedule_cron: '0 9 * * *', schedule_tz: 'America/New_York' });
+  sendSpawn({ name: 'Bad tz spawn', payload_message: 'x', schedule_cron: '0 9 * * *', schedule_tz: 'Not/AZone' });
+  const { deps } = spawnDeps();
+  assert.deepEqual(processSpawnMessages(deps), { spawned: 1, failed: 1, deferred: 0 });
+  const spawned = getDb().prepare("SELECT * FROM jobs WHERE name = 'NY spawn'").get();
+  assert.equal(spawned.schedule_tz, 'America/New_York');
+  assert.equal(getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name = 'Bad tz spawn'").get().c, 0);
+});
+
 test('A3: an agent prompt claim does not take a spawn addressed to that agent', () => {
   const spawn = sendSpawn({ name: 'Agent-addressed spawn', payload_message: 'x' }, { to_agent: 'main' });
   const broadcast = sendSpawn({ name: 'Broadcast spawn', payload_message: 'y' }, { to_agent: 'broadcast' });

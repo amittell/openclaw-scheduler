@@ -318,6 +318,21 @@ export function materializeDueSchedules({
 const VALID_SPAWN_SESSION_TARGETS = ['isolated', 'shell'];
 const VALID_SPAWN_DELIVERY_MODES = ['none', 'announce', 'announce-always'];
 const NON_AGENT_SPAWN_RECIPIENTS = new Set(['scheduler', 'broadcast']);
+// Security declarations the spawn path does not carry into the job. A spawn
+// that sets one is rejected rather than run without that safeguard.
+const UNSUPPORTED_SPAWN_DECLARATION_PREFIXES = [
+  'approval_', 'contract_', 'identity', 'authorization', 'evidence', 'execution_', 'verify_',
+];
+const UNSUPPORTED_SPAWN_DECLARATIONS = new Set(['child_credential_policy', 'shell_env_policy']);
+
+function unsupportedSpawnDeclarations(spec) {
+  return Object.keys(spec).filter(key => (
+    (UNSUPPORTED_SPAWN_DECLARATIONS.has(key)
+      || UNSUPPORTED_SPAWN_DECLARATION_PREFIXES.some(prefix => key.startsWith(prefix)))
+    && spec[key] != null
+    && spec[key] !== false
+  ));
+}
 
 function isTransientSqliteError(err) {
   return typeof err?.code === 'string'
@@ -345,6 +360,7 @@ export function processSpawnMessages({
   const spawnMsgs = db.prepare(`
     SELECT * FROM messages
     WHERE kind = 'spawn' AND delivered_at IS NULL AND status = 'pending'
+      AND (expires_at IS NULL OR expires_at >= datetime('now'))
     ORDER BY created_at ASC, rowid ASC
   `).all();
   const markFailed = (msg, reason) => {
@@ -381,6 +397,16 @@ export function processSpawnMessages({
     }
     if (!spec.payload_message || typeof spec.payload_message !== 'string' || !spec.payload_message.trim()) {
       const reason = 'Spawn request rejected: payload_message is required';
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+      continue;
+    }
+
+    const unsupported = unsupportedSpawnDeclarations(spec);
+    if (unsupported.length > 0) {
+      const reason = `Spawn request rejected: spawn does not support ${unsupported.join(', ')}; `
+        + 'create the job directly to use these settings';
       log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
       markFailed(msg, reason);
       result.failed += 1;
@@ -425,7 +451,12 @@ export function processSpawnMessages({
         const created = createJob({
           name: spec.name || `Spawned by ${msg.from_agent}`,
           ...(recurring
-            ? { schedule_kind: 'cron', schedule_cron: spec.schedule_cron, next_run_at: runAt }
+            ? {
+              schedule_kind: 'cron',
+              schedule_cron: spec.schedule_cron,
+              ...(spec.schedule_tz != null ? { schedule_tz: spec.schedule_tz } : {}),
+              next_run_at: runAt,
+            }
             : { schedule_kind: 'at', schedule_at: runAt, schedule_cron: atJobCronSentinel }),
           payload_message: spec.payload_message,
           session_target: sessionTarget,
