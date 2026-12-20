@@ -94,7 +94,14 @@ test('a non-main agent watcher (coder-deliver:<label>) survives a pending tick',
 
 test('custom brands and handoff watchers are recognised too', async () => {
   await memoryDb();
-  for (const name of ['Coder Bot-deliver:lbl', 'myteam-deliver:lbl:handoff:1734567890123', 'dispatch-deliver:lbl']) {
+  const names = [
+    'Coder Bot-deliver:lbl',
+    // A configured brand may itself contain colons.
+    'Team: Coder-deliver:lbl',
+    'myteam-deliver:lbl:handoff:1734567890123',
+    'dispatch-deliver:lbl',
+  ];
+  for (const name of names) {
     const job = watcherLikeJob(name, watcherCommand('lbl'));
     const result = await pendingTick(job);
     assert.equal(result.status, 'skipped', `${name} is treated as a completion watcher`);
@@ -115,5 +122,44 @@ test('a job whose name merely contains "deliver" is not treated as a watcher', a
     assert.notEqual(result.idemAction, 'release');
     assert.ok(String(result.deliveryOverride || '').includes('WATCHER_PENDING'),
       `${job.name} delivers its output like any announce-always shell job`);
+  }
+});
+
+test('a job that only mentions watcher.mjs, without running it, is not a watcher', async () => {
+  await memoryDb();
+  const notRunningIt = [
+    'echo watcher.mjs >&2',
+    "printf '%s\\n' /opt/openclaw/dispatch/watcher.mjs 1>&2",
+    'cat /opt/openclaw/dispatch/watcher.mjs >/dev/null; echo done >&2',
+  ];
+  for (const command of notRunningIt) {
+    const job = watcherLikeJob('coder-deliver:nightly', command);
+    // A successful run with output on stderr only: a watcher would turn this
+    // into a "no deliverable result" error, an ordinary shell job must not.
+    const result = await executeShell(job, { run: { id: `run-${job.id}` } }, {
+      runShellCommand: async () => ({ stdout: '', stderr: 'watcher.mjs\n', error: null, exitCode: 0 }),
+      normalizeShellResult,
+      log: () => {},
+    });
+    assert.equal(result.status, 'ok', `${command} keeps ordinary shell semantics`);
+    assert.equal(result.errorMessage ?? null, null);
+    assert.doesNotMatch(String(result.deliveryOverride || result.content || ''), /Completion delivery watcher/);
+  }
+});
+
+test('the watcher script is recognised however it is launched', async () => {
+  await memoryDb();
+  const launches = [
+    // No env prefix, bare interpreter, interpreter options before the script.
+    "node --no-warnings '/opt/openclaw/dispatch/watcher.mjs' --label 'lbl' --once",
+    '/home/u/.nvm/versions/node/v22.11.0/bin/node "/opt/open claw/dispatch/watcher.mjs" --label lbl --once',
+    // Legacy wrapper, run directly or through bash.
+    '/opt/openclaw/dispatch/deliver-watcher.sh lbl',
+    'bash /opt/openclaw/dispatch/deliver-watcher.sh lbl',
+  ];
+  for (const command of launches) {
+    const job = watcherLikeJob('coder-deliver:lbl', command);
+    const result = await pendingTick(job);
+    assert.equal(result.status, 'skipped', `${command} is a completion watcher`);
   }
 });

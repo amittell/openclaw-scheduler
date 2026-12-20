@@ -2935,17 +2935,78 @@ export async function executeMain(job, ctx, deps) {
 // Completion delivery watchers are created by scheduleDeliveryWatcherJob() in
 // dispatch/index.mjs as `<brand>-deliver:<label>[:handoff:<ts>]` shell jobs
 // that run dispatch/watcher.mjs. The brand is variable (the agent's configured
-// name, the agent id for any non-main agent, config.name, or "dispatch"), so a
-// brand allow-list misses most of them. Recognise the job structurally instead:
-// a `<brand>-deliver:` name segment AND a payload that runs the watcher script.
+// name, the agent id for any non-main agent, config.name, or "dispatch") and
+// may itself contain colons or spaces, so a brand allow-list misses most of
+// them. Recognise the job structurally instead: a `-deliver:` name segment AND
+// a payload whose command actually executes the watcher script (a mention of
+// the file name in an argument, e.g. `echo watcher.mjs`, does not count).
 // Every watcher row already in a scheduler DB carries both, so no migration is
 // needed. The legacy deliver-watcher.sh wrapper is accepted for old rows.
-const COMPLETION_WATCHER_NAME_RE = /^[^:]+-deliver:./;
-const COMPLETION_WATCHER_PAYLOAD_RE = /(?:^|[\s'"/\\=])(?:watcher\.mjs|deliver-watcher\.sh)(?=$|[\s'";])/;
+const COMPLETION_WATCHER_NAME_RE = /.-deliver:./;
+const COMPLETION_WATCHER_SCRIPT_RE = /(?:^|[/\\])(?:watcher\.mjs|deliver-watcher\.sh)$/;
+const COMPLETION_WATCHER_INTERPRETER_RE = /(?:^|[/\\])(?:node|nodejs|bun|bash|sh|zsh|dash)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+// Split the leading simple command of a shell string into words, honouring
+// single quotes, double quotes and backslash escapes. Stops at the first
+// unquoted control or redirection operator, which is enough to find the
+// command word and its first arguments.
+function leadingShellWords(command) {
+  const words = [];
+  let word = '';
+  let inWord = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return words;
+      word += command.slice(i + 1, end);
+      inWord = true;
+      i = end;
+    } else if (ch === '"') {
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === '\\' && j + 1 < command.length) j++;
+        word += command[j];
+      }
+      if (j >= command.length) return words;
+      inWord = true;
+      i = j;
+    } else if (ch === '\\') {
+      if (i + 1 < command.length) word += command[++i];
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = '';
+      inWord = false;
+    } else if (';&|<>()`'.includes(ch)) {
+      break;
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  return words;
+}
+
+function runsCompletionWatcherScript(command) {
+  const words = leadingShellWords(String(command || ''));
+  let i = 0;
+  while (i < words.length && SHELL_ENV_ASSIGNMENT_RE.test(words[i])) i++;
+  const commandWord = words[i];
+  if (!commandWord) return false;
+  if (COMPLETION_WATCHER_SCRIPT_RE.test(commandWord)) return true;
+  if (!COMPLETION_WATCHER_INTERPRETER_RE.test(commandWord)) return false;
+  // `<node|bash> [interpreter options] <script> ...`
+  let j = i + 1;
+  while (j < words.length && words[j].startsWith('-')) j++;
+  return j < words.length && COMPLETION_WATCHER_SCRIPT_RE.test(words[j]);
+}
 
 function isCompletionDeliveryWatcherJob(job) {
   return COMPLETION_WATCHER_NAME_RE.test(String(job?.name || ''))
-    && COMPLETION_WATCHER_PAYLOAD_RE.test(String(job?.payload_message || ''));
+    && runsCompletionWatcherScript(job?.payload_message);
 }
 
 function isCompletionWatcherPendingTick(shellResult) {
