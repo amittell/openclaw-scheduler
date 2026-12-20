@@ -15,7 +15,7 @@ It can coexist with native OpenClaw cron. Do not run the same job in both system
 **Default location:** `~/.openclaw/scheduler/`
 **Service:** `ai.openclaw.scheduler` (macOS launchd: LaunchAgent or LaunchDaemon)
 **Runtime:** Node.js 22, 24, 25, or 26 (ESM), SQLite via `better-sqlite3`, cron parsing via `croner`
-**Schema:** version 28
+**Schema:** version 31
 **Tests:** run with `npm test` (legacy suite, isolated focused tests, docs, and agentcli integration when a checkout is present; hosted CI requires a pinned public checkout)
 **Platform:** macOS · Linux · Windows (WSL2)
 
@@ -717,6 +717,19 @@ Scheduler tick (every 10s)
   └─ Trigger child jobs if any (workflow chain)
 ```
 
+**Cron occurrences are coalesced while a run is in flight.** `next_run_at`
+advances only when a run finishes, and then to the next cron fire after the
+current time. Occurrences that fall due while the job's run is still active do
+not start extra runs and are not caught up afterwards: a 10-minute run of a
+`*/1 * * * *` job produces one run, not ten. `overlap_policy` therefore does
+not apply between a job's cron run and its own later occurrences. It decides
+what happens when a dispatch of the job arrives while another run of the same
+job is active: a manual `jobs run`, a workflow-chain trigger, a retry, or a
+scheduled cron dispatch that falls due while a manual or triggered run is still
+active. `skip` drops that dispatch (a skipped cron dispatch advances
+`next_run_at`), `allow` starts a concurrent run, and `queue` defers it until
+the active run completes (up to `max_queued_dispatches`).
+
 ### Main Session Jobs
 
 For jobs that need the main session context (rare), use
@@ -792,7 +805,7 @@ channel-specific target (chat ID, channel ID, phone number, handle, etc.).
 
 By default the scheduler posts a job's raw output to the channel. For noisy
 runs (long test suites, verbose logs, big reports) that can be a wall of text.
-Since v32 the scheduler asks the OpenClaw gateway to summarize long output into
+Since 0.6.11 the scheduler asks the OpenClaw gateway to summarize long output into
 2-4 plain-English sentences before it is posted, unless the job opts out with
 `delivery_summary: "none"`.
 
@@ -895,6 +908,44 @@ How it behaves:
 openclaw-scheduler jobs update <id> '{"delivery_from":"**Daily status**"}'
 openclaw-scheduler jobs update <id> '{"delivery_from":null}'
 ```
+
+---
+
+## Declaring Required Tools (`payload_tools`)
+
+A scheduled agent turn runs in an isolated session whose tool availability can
+differ from the main session, and when a job's required tools change the only
+path used to be delete and re-add the job. `payload_tools` is an optional list
+of tool names the job's agent turn requires, stored on the job and updatable
+in place:
+
+```json
+{
+  "payload_tools": ["web_search", "memory_recall"]
+}
+```
+
+```bash
+openclaw-scheduler jobs add '{"payload_tools":["web_search","memory_recall"], ...}'
+openclaw-scheduler jobs update <id> '{"payload_tools":["web_search"]}'   # replace in place
+openclaw-scheduler jobs update <id> '{"payload_tools":null}'             # clear
+```
+
+Details:
+
+- Input is a non-empty array of 1-32 unique tool names (letters, digits, `.`
+  and `_`; `:` and `-` for namespaced names; up to 128 characters each).
+  Duplicates collapse. Invalid entries are rejected at write time.
+- The field is declarative: the Gateway's chat-completions dispatch contract
+  has no per-request tool grant, so the scheduler states the requirement in
+  the job's prompt as a system note, and the agent must report a missing tool
+  explicitly instead of failing silently. It does not restrict the tool set.
+- `jobs get`, `jobs list --json` and `jobs validate` show the stored canonical
+  JSON string; `schema jobs` describes the field. Agent jobs
+  (`session_target: "main"` or `"isolated"`) only; handoff v4 jobs reject it
+  with `HANDOFF_V4_PAYLOAD_TOOLS_UNSUPPORTED` because the field is outside
+  the v4 artifact binding contract. Changing it on an approval-gated job
+  rebinds the pending approval, same as any execution-contract change.
 
 ---
 
@@ -1106,7 +1157,7 @@ openclaw-scheduler jobs update <id> '{"delivery_guarantee":"at-most-once"}'
 - **`at-most-once`** (default): if dispatcher crashes mid-run, run is marked `crashed` and the schedule advances normally. The run is not replayed.
 - **`at-least-once`**: on startup, any `running` run from a crashed dispatcher is replayed with a new run. `replay_of` field tracks the original run ID for lineage.
 
-**Idempotent agents** can return `IDEMPOTENT_SKIP` in their response to acknowledge they've already processed this execution (detected via the idempotency ledger).
+**Idempotent agents** can return `IDEMPOTENT_SKIP` in their response to acknowledge they've already processed this execution (detected via the idempotency ledger). A retry or replay claims a fresh ledger key, but the `[IDEMPOTENCY KEY: ...]` line in its prompt shows the key of the original run, so the agent can recognise an execution it already handled.
 
 The ledger also prevents double-dispatch in concurrent tick scenarios — each run acquires a lock before dispatch.
 
@@ -1288,9 +1339,11 @@ A running agent can create new jobs on the fly by sending a `spawn` message:
   "from_agent": "main",
   "to_agent": "scheduler",
   "kind": "spawn",
-  "body": "{\"name\":\"Dynamic Task\",\"payload_message\":\"analyze results\",\"delete_after_run\":true,\"run_now\":true}"
+  "body": "{\"name\":\"Dynamic Task\",\"payload_message\":\"analyze results\",\"delete_after_run\":true}"
 }
 ```
+
+The dispatcher picks the message up on its next message pass (`SCHEDULER_MESSAGE_DELIVERY_MS`). Without `schedule_cron`, the spawned job is a one-shot `at` job due immediately, and it is deleted after it runs unless the body sets `"delete_after_run": false`. With `schedule_cron` (a cron expression string), it is a recurring root job that also runs once immediately, uses the body's `schedule_tz` (UTC by default), and is kept after it runs unless the body sets `"delete_after_run": true`. A spawned job is a standalone job, not a child of the sender. If the request cannot become a job (bad JSON, no `payload_message`, a `schedule_cron` that is not a string, a security setting the spawn path does not carry such as `approval_required`, `contract_*`, `identity_*`, `authorization*`, `evidence*` or `verify_*`, or a spec that fails job validation), the message is marked `failed` and the reason is stored in its `last_error`. A spawn message whose `expires_at` has passed is not run; the message expiry pass marks it `expired`.
 
 ### Visualizing Chains
 
@@ -1480,7 +1533,7 @@ openclaw-scheduler agents register <id> [name]
 
 ## Database Schema
 
-**Schema version:** 28 | **Mode:** WAL | **Foreign keys:** ON
+**Schema version:** 31 | **Mode:** WAL | **Foreign keys:** ON
 
 ### Tables
 
@@ -1511,7 +1564,7 @@ openclaw-scheduler agents register <id> [name]
 ```
 id, name, enabled, schedule_kind, schedule_cron, schedule_at, schedule_tz,
 session_target, agent_id, payload_kind, payload_message,
-payload_model, payload_model_fallback, payload_thinking, execution_intent, execution_read_only,
+payload_model, payload_model_fallback, payload_thinking, payload_tools, execution_intent, execution_read_only,
 overlap_policy, run_timeout_ms, max_queued_dispatches, max_pending_approvals,
 max_trigger_fanout, output_store_limit_bytes, output_excerpt_limit_bytes,
 output_summary_limit_bytes, output_offload_threshold_bytes,
@@ -1854,8 +1907,12 @@ Use `--legacy-json ~/.openclaw/cron/jobs.json` only for an old export.
 
 ### Schema baseline
 
-The current package uses schema version 30. Schema v30 adds identifier-only
-authoritative inbound source fields to durable watcher and watchdog jobs.
+The current package uses schema version 31. Schema v31 adds LLM summarization
+of long delivery bodies (`jobs.delivery_summary`,
+`delivery_outbox.summary_source`). Schema v30 adds identifier-only
+authoritative inbound source fields to durable watcher and watchdog jobs. The
+per-job `jobs.delivery_from` column (0.6.13) was added without a schema version
+bump, so an older v31 release can still open the database after a rollback.
 
 - Net-new installs apply `schema.sql` transactionally.
 - Existing databases run the idempotent consolidation migration, then reapply the current schema. Migration 28 preserves existing state while rebuilding legacy completion debt rows with a derived delivery scope, multipart outbox coordinates, and immutable checksum evidence. Migration 29 adds handoff v4 artifacts, proof replay claims, runtime events, provider sessions, credential presentations, exact source-run bindings, and signed evidence metadata without rewriting earlier jobs or runs.
@@ -1940,8 +1997,8 @@ See [BEST-PRACTICES.md](BEST-PRACTICES.md) for:
 ├── attachment-store.js       # Durable attachment staging and integrity metadata
 ├── governance.js             # Execution-time governance enforcement
 ├── db.js                  # SQLite connection, fail-closed schema init, WAL checkpoints
-├── schema.sql             # Complete schema (v28)
-├── migrate-consolidate.js # Single migration for existing DBs through v28
+├── schema.sql             # Complete schema (v31)
+├── migrate-consolidate.js # Single migration for existing DBs through v31
 ├── jobs.js                # Job CRUD, cron, chains, cycle detection, resource pools, queue
 ├── runs.js                # Run lifecycle, stale/timeout, cancellation, context summary
 ├── messages.js            # Inter-agent message queue (priority, TTL, typed messages)
