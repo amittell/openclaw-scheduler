@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   payload_model_fallback TEXT,
   payload_thinking TEXT,
   payload_timeout_seconds INTEGER DEFAULT 120,
+  payload_tools   TEXT DEFAULT NULL,                  -- JSON array of tool names the agent turn requires (declarative; NULL = unset); schema version stays 31
   execution_intent TEXT NOT NULL DEFAULT 'execute',   -- 'execute' | 'plan' | 'fire-and-forget'
   execution_read_only INTEGER NOT NULL DEFAULT 0,
   shell_env_policy TEXT NOT NULL DEFAULT 'minimal',   -- 'minimal' | 'inherit'; existing installs migrate to 'inherit'

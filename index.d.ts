@@ -58,6 +58,17 @@ export interface JobSpec {
   payload_model_fallback?: string | null;
   payload_thinking?: string | null;
   payload_timeout_seconds?: number;
+  /**
+   * Declarative tool grants for the job's agent turn. Input: non-empty array
+   * of tool names (1-32 unique entries, up to 128 characters each) or null
+   * to clear; duplicates collapse. A string is NOT accepted as input; the
+   * runtime rejects it. Rows persist the field as a canonical JSON string
+   * (null when unset) — read it back through `jobs get`, not the spec type.
+   * The scheduler declares
+   * the requirement to the agent in its prompt; it is not enforced at the
+   * Gateway. Agent jobs only; not supported for handoff v4.
+   */
+  payload_tools?: string[] | null;
   payload_scope?: 'own' | 'global';
   execution_intent?: 'execute' | 'plan' | 'fire-and-forget';
   execution_read_only?: number | boolean;
@@ -1216,7 +1227,7 @@ export const gateway: {
   runAgentTurn(opts: AgentTurnOpts): Promise<AgentTurnResult>;
   runAgentTurnWithActivityTimeout(opts: AgentTurnWithTimeoutOpts): Promise<AgentTurnResult>;
   runIsolatedAgentTurn(opts: AgentTurnWithTimeoutOpts): Promise<AgentTurnResult>;
-  sendSystemEvent(text: string, mode?: string): Promise<Record<string, unknown>>;
+  sendSystemEvent(text: string, mode?: string, opts?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<Record<string, unknown>>;
   invokeGatewayTool(tool: string, args: Record<string, unknown>, sessionKey?: string): Promise<Record<string, unknown>>;
   listSessions(opts?: { activeMinutes?: number; limit?: number; kinds?: string[] }): Promise<Record<string, unknown>>;
   getAllSubAgentSessions(activeMinutes?: number): Promise<Array<Record<string, unknown>>>;

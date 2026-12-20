@@ -19,6 +19,7 @@ export const SCHEDULER_SCHEMAS = {
       payload_model_fallback: { type: 'string', nullable: true, description: 'Optional fallback model override for a same-run retry; an explicit or inherited effective auth profile requires a concrete provider/model' },
       payload_thinking: { type: 'string', nullable: true },
       payload_timeout_seconds: { type: 'integer', min: 1, default: 120 },
+      payload_tools: { type: 'array', nullable: true, default: null, items: 'string', maxItems: 32, itemMaxLength: 128, description: "Declarative list of tool names this job's agent turn requires. Input: non-empty array of tool names (1-32 unique entries, up to 128 characters each; letters, digits, '.', '_', ':', '-', starting with a letter or digit) or null to clear. Persisted as a canonical JSON string; rows read back the JSON string. The scheduler declares the requirement to the agent in its prompt (missing tools must be reported explicitly); the Gateway chat-completions contract has no per-request tool grant, so the field is declarative, not enforced. Agent jobs only; not supported for handoff v4 jobs." },
       execution_intent: { type: 'string', enum: ['execute', 'plan', 'fire-and-forget'], default: 'execute' },
       execution_read_only: { type: 'boolean', default: false },
       shell_env_policy: { type: 'string', enum: ['minimal', 'inherit'], default: 'minimal', description: 'Fresh jobs default to a minimal environment; migrated jobs retain inherit semantics' },
