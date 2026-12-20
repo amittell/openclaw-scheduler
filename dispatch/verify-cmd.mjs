@@ -8,7 +8,8 @@
  * own process group and, on timeout, kills the whole group. The runner stays
  * in the watcher's process group, so a scheduler cancel/timeout that signals
  * the watcher's group also reaches the runner, which then kills the verify
- * group before exiting.
+ * group before exiting. Work the shell left running in the background when it
+ * exited is killed too: once the runner exits nothing would bound it.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -45,6 +46,9 @@ function signalTree(signal) {
 function finish(code) {
   if (finished) return;
   finished = true;
+  // Nothing outlives the runner: background work the shell left behind would
+  // otherwise run unbounded, with no deadline and no cancel handler.
+  signalTree('SIGKILL');
   if (stderr.length) {
     try { writeSync(2, stderr); } catch {}
   }
@@ -74,7 +78,9 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
 }
 child.on('exit', (code) => {
   clearTimeout(timer);
-  if (timedOut) signalTree('SIGKILL');
+  // The shell is done; stop anything it backgrounded (SIGKILL in finish()
+  // follows for whatever ignores SIGTERM). The check's result is unaffected.
+  signalTree(timedOut ? 'SIGKILL' : 'SIGTERM');
   const status = timedOut ? ${VERIFY_TIMEOUT_EXIT_CODE} : (code ?? 1);
   // A grandchild left in the background may hold the stderr pipe open: give
   // buffered output a moment, then report without waiting for it.

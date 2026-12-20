@@ -89,6 +89,19 @@ test('a background grandchild holding stderr does not stall a passing verify-cmd
   assert.ok(Date.now() - started < 4000, 'returns when the shell exits');
 });
 
+test('background work left by a verify-cmd that exits in time is killed', { ...posixOnly, timeout: 30_000 }, async (t) => {
+  const root = makeRoot(t, 'leftover');
+  const pidFile = join(root, 'grandchild.pid');
+  const started = Date.now();
+  const result = runVerifyCommand(`sleep 30 & echo $! > '${pidFile}'; exit 0`, { timeoutMs: 500, graceMs: 200 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.timedOut, false);
+  assert.ok(Date.now() - started < 4000, 'a passing check still returns promptly');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  assert.equal(await waitUntilGone(pid), true, 'the backgrounded sleep must not outlive the check');
+});
+
 test('signalling the watcher\'s process group also stops the verify-cmd group', { ...posixOnly, timeout: 30_000 }, async (t) => {
   const root = makeRoot(t, 'cancel');
   const pidFile = join(root, 'grandchild.pid');
