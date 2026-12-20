@@ -186,7 +186,7 @@ export default function migrateConsolidate() {
       'approval_risk_level', 'approval_approver_scope', 'output_format',
       'verify_shell', 'verify_timeout_s', 'verify_on_failure',
       'handoff_version', 'handoff_artifact_digest', 'effective_task_hash',
-      'delivery_summary', 'delivery_from',
+      'delivery_summary', 'delivery_from', 'payload_tools',
     ])
     && hasColumns(runColumns, [
       'dispatch_queue_id', 'shell_exit_code', 'shell_signal', 'shell_timed_out',
@@ -832,6 +832,11 @@ export default function migrateConsolidate() {
     // nullable column, so a rollback still opens the database; recording
     // version 32 would make it refuse with SCHEMA_VERSION_UNSUPPORTED.
     `ALTER TABLE jobs ADD COLUMN delivery_from TEXT DEFAULT NULL`,
+    // Declarative per-job tool grants. Same pattern as delivery_from above:
+    // nullable column added on the next start, no schema version bump, so a
+    // rollback to an older release still opens the database (its writes
+    // simply leave the column NULL and its reads ignore it).
+    `ALTER TABLE jobs ADD COLUMN payload_tools TEXT DEFAULT NULL`,
   ];
 
   for (const sql of alters) {
