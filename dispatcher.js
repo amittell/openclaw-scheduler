@@ -32,7 +32,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const { version: SCHEDULER_VERSION = '0.0.0' } = JSON.parse(
   readFileSync(join(__dirname, 'package.json'), 'utf8')
 );
-import { getDueJobs, getDueAtJobs, hasRunningRun, hasRunningRunForPool, updateJob, nextRunFromCron, deleteJob, getJob, pruneExpiredJobs, pruneOrphanedDispatchJobs, fireTriggeredChildren, createJob, shouldRetry, scheduleRetry, enqueueJob, dequeueJob, getDispatchBacklogCount, canEnqueueDispatch } from './jobs.js';
+import { getDueJobs, getDueAtJobs, hasRunningRun, hasRunningRunForPool, updateJob, nextRunFromCron, deleteJob, getJob, pruneExpiredJobs, pruneOrphanedDispatchJobs, fireTriggeredChildren, createJob, shouldRetry, scheduleRetry, enqueueJob, dequeueJob, getDispatchBacklogCount, canEnqueueDispatch, AT_JOB_CRON_SENTINEL } from './jobs.js';
 import {
   createRun, finishRun, getRun, getStaleRuns, getTimedOutRuns, getRunningRuns,
   updateRunSession, updateHeartbeat, pruneRuns, updateContextSummary, persistV02Outcomes,
@@ -44,7 +44,7 @@ import {
   compareTrustLevels, validateDelegation,
 } from './v02-runtime.js';
 import {
-  markDelivered, claimInboxForRun, ackClaimedInboxForRun,
+  markDelivered, recordMessageAttempt, claimInboxForRun, ackClaimedInboxForRun,
   releaseClaimedInboxForRun, recoverStaleInboxClaims,
   expireMessages, pruneMessages
 } from './messages.js';
@@ -89,6 +89,9 @@ import {
   detectTransientError,
   getBackoffMs,
   isDrainError,
+  isHealthAbortExemptPhase,
+  guardTimerCallback,
+  resolveAgentIdempotencyKey,
 } from './dispatcher-utils.js';
 import { createDeliveryHelpers, createTransientFailureAlertHandler } from './dispatcher-delivery.js';
 import { checkApprovals } from './dispatcher-approvals.js';
@@ -99,7 +102,8 @@ import {
   ensureAgentInboxJobs,
   pruneDeliveryHistory,
   pruneDispatchQueueHistory,
-  reconcileCompletedDueSchedules,
+  materializeDueSchedules as materializeDueSchedulesWithDeps,
+  processSpawnMessages,
   createScheduleBookkeeping,
 } from './dispatcher-maintenance.js';
 import {
@@ -794,7 +798,10 @@ async function dispatchJob(job, opts = {}) {
     abortActiveRun(ctx.run.id, reason, 'operator');
   };
   observeCancellation();
-  const cancellationPoll = setInterval(observeCancellation, 200);
+  const cancellationPoll = setInterval(
+    guardTimerCallback(`Cancellation poll for run ${ctx.run.id}`, observeCancellation, log),
+    200,
+  );
   cancellationPoll.unref?.();
   try {
     const currentRun = getRun(ctx.run.id);
@@ -839,6 +846,11 @@ async function dispatchJob(job, opts = {}) {
       return;
     }
     const result = await executeStrategy(job, ctx, deps);
+    // The turn has returned: the agent heartbeat stops here, so mark the run
+    // as finalizing to keep the health check from aborting it (and sending a
+    // gateway abort to its session) while finalization is still running.
+    const activeEntry = activeRunControllers.get(ctx.run.id);
+    if (activeEntry) activeEntry.phase = 'finalizing';
     await finalizeDispatch(job, ctx, result, deps);
   } finally {
     clearInterval(cancellationPoll);
@@ -1008,7 +1020,10 @@ function buildJobPrompt(job, run) {
 
   // Inject idempotency key for at-least-once jobs
   if (run.idempotency_key && job.delivery_guarantee === 'at-least-once') {
-    parts.push(`\n[IDEMPOTENCY KEY: ${run.idempotency_key}]`);
+    // Retries and replays carry a fresh ledger key; show the agent the key of
+    // the original occurrence so its own dedup check can recognise a repeat.
+    const agentIdempotencyKey = resolveAgentIdempotencyKey(run, getRun);
+    parts.push(`\n[IDEMPOTENCY KEY: ${agentIdempotencyKey}]`);
     parts.push('This is an at-least-once job. Before performing side effects, verify this key');
     parts.push('has not already been processed. If you\'ve already handled this exact execution,');
     parts.push('respond with: IDEMPOTENT_SKIP');
@@ -1034,48 +1049,16 @@ const { updateJobAfterRun, scheduledDispatchId } = createScheduleBookkeeping({
 });
 
 function materializeDueSchedules() {
-  const materialize = (job, kind, scheduledFor) => {
-    if (!scheduledFor) return null;
-    const id = scheduledDispatchId(job.id, kind, scheduledFor);
-    const existing = getDispatch(id);
-    if (existing) return existing;
-    const dispatch = enqueueDispatch(job.id, {
-      id,
-      kind,
-      scheduled_for: scheduledFor,
-    });
-    log('debug', `Materialized due ${kind} dispatch: ${job.name}`, {
-      jobId: job.id,
-      dispatchId: dispatch.id,
-      scheduledFor,
-    });
-    return dispatch;
-  };
-
-  const db = getDb();
-  return db.transaction(() => {
-    reconcileCompletedDueSchedules({
-      log,
-      getDb,
-      getDueJobs,
-      getDueAtJobs,
-      getDispatch,
-      scheduledDispatchId,
-      updateJobAfterRun,
-    });
-    let created = 0;
-    for (const job of getDueJobs()) {
-      const before = getDispatch(scheduledDispatchId(job.id, 'schedule', job.next_run_at));
-      materialize(job, 'schedule', job.next_run_at);
-      if (!before) created += 1;
-    }
-    for (const job of getDueAtJobs()) {
-      const before = getDispatch(scheduledDispatchId(job.id, 'at', job.schedule_at));
-      materialize(job, 'at', job.schedule_at);
-      if (!before) created += 1;
-    }
-    return created;
-  })();
+  return materializeDueSchedulesWithDeps({
+    log,
+    getDb,
+    getDueJobs,
+    getDueAtJobs,
+    getDispatch,
+    enqueueDispatch,
+    scheduledDispatchId,
+    updateJobAfterRun,
+  });
 }
 
 function submitDueDispatches() {
@@ -1210,8 +1193,15 @@ async function tick() {
     running = false;
     throw new Error('Dispatcher lease was lost; refusing further state transitions');
   }
+  // Submission runs even when materialization fails, so a fault in one
+  // job's schedule bookkeeping cannot stop already-queued dispatches.
+  let materialized = 0;
   try {
-    const materialized = materializeDueSchedules();
+    materialized = materializeDueSchedules();
+  } catch (err) {
+    log('error', `Dispatch materialization error: ${err.message}`);
+  }
+  try {
     const submitted = submitDueDispatches();
     if (materialized > 0 || submitted > 0) {
       log('debug', 'Dispatch queue tick', {
@@ -1234,7 +1224,7 @@ async function tick() {
         ...getTimedOutRuns(),
       ];
       for (const run of healthCandidates) {
-        if (activeRunControllers.get(run.id)?.phase === 'verification') continue;
+        if (isHealthAbortExemptPhase(activeRunControllers.get(run.id)?.phase)) continue;
         abortActiveRun(run.id, `Dispatcher health timeout for run ${run.id}`, 'health_timeout');
       }
       await checkRunHealth({
@@ -1296,69 +1286,17 @@ async function tick() {
       log('error', `Durable outbox processing error: ${err.message}`);
       if (!running) throw err;
     }
-    // Handle spawn messages -- running jobs can request child job creation
+    // Handle spawn messages -- running jobs can request new job creation
     try {
-      const spawnMsgs = getDb().prepare(`
-        SELECT * FROM messages WHERE kind = 'spawn' AND delivered_at IS NULL
-      `).all();
-      for (const msg of spawnMsgs) {
-        try {
-          const spec = JSON.parse(msg.body);
-          if (!spec.payload_message || typeof spec.payload_message !== 'string' || !spec.payload_message.trim()) {
-            log('error', `Spawn message missing payload_message`, { msgId: msg.id, fromAgent: msg.from_agent });
-            markDelivered(msg.id);
-            continue;
-          }
-          const VALID_SPAWN_SESSION_TARGETS = ['isolated', 'shell'];
-          const VALID_SPAWN_DELIVERY_MODES = ['none', 'announce', 'announce-always'];
-
-          let sessionTarget = spec.session_target || 'isolated';
-          if (!VALID_SPAWN_SESSION_TARGETS.includes(sessionTarget)) {
-            log('warn', `Spawn: invalid session_target "${sessionTarget}", defaulting to "isolated"`, {
-              msgId: msg.id, fromAgent: msg.from_agent,
-            });
-            sessionTarget = 'isolated';
-          }
-
-          let deliveryMode = spec.delivery_mode || 'none';
-          if (!VALID_SPAWN_DELIVERY_MODES.includes(deliveryMode)) {
-            log('warn', `Spawn: invalid delivery_mode "${deliveryMode}", defaulting to "none"`, {
-              msgId: msg.id, fromAgent: msg.from_agent,
-            });
-            deliveryMode = 'none';
-          }
-
-          // Wrap job creation + message ack in a transaction so a crash
-          // between the two cannot leave an unacked spawn that replays.
-          const child = getDb().transaction(() => {
-            const c = createJob({
-              name: spec.name || `Spawned by ${msg.from_agent}`,
-              parent_id: msg.job_id || null,
-              schedule_cron: spec.schedule_cron,
-              payload_message: spec.payload_message,
-              session_target: sessionTarget,
-              agent_id: spec.agent_id || msg.to_agent || 'main',
-              delivery_mode: deliveryMode,
-              delivery_channel: spec.delivery_channel,
-              delivery_to: spec.delivery_to,
-              delivery_opt_out_reason: spec.delivery_opt_out_reason
-                || (deliveryMode === 'none' ? 'spawned-child' : null),
-              delete_after_run: spec.delete_after_run !== false ? 1 : 0,
-              enabled: true,
-              run_timeout_ms: spec.run_timeout_ms || 300_000,
-              origin: spec.origin || 'system',
-            });
-            // Fire immediately
-            getDb().prepare(`UPDATE jobs SET next_run_at = datetime('now', '-1 second') WHERE id = ?`).run(c.id);
-            markDelivered(msg.id);
-            return c;
-          })();
-          log('info', `Spawned child job: ${child.name}`, { childId: child.id, parentJobId: msg.job_id });
-        } catch (e) {
-          log('error', `Spawn message parse error: ${e.message}`, { msgId: msg.id, fromAgent: msg.from_agent });
-          markDelivered(msg.id); // Don't retry bad messages
-        }
-      }
+      processSpawnMessages({
+        log,
+        getDb,
+        createJob,
+        markDelivered,
+        recordMessageAttempt,
+        sqliteNow,
+        atJobCronSentinel: AT_JOB_CRON_SENTINEL,
+      });
     } catch (err) {
       log('error', `Spawn handler error: ${err.message}`);
     }

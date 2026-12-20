@@ -1870,7 +1870,23 @@ export async function prepareDispatch(job, opts, deps) {
     }
     const pendingApprovalCount = countPendingApprovalsForJob(job.id);
     if (pendingApprovalCount >= (job.max_pending_approvals || 10)) {
-      completeCurrentDispatch('cancelled');
+      // Cancel and move the schedule past this occurrence in one transaction.
+      // Otherwise next_run_at / schedule_at stays in the past, every later
+      // tick finds the same cancelled dispatch, and the job never fires again.
+      // If the bookkeeping throws, the cancel rolls back too and the claimed
+      // dispatch stays recoverable.
+      getDb().transaction(() => {
+        if (!completeCurrentDispatch('cancelled')) return;
+        if (dispatchKind === 'schedule') advanceNextRun(job);
+        if (dispatchKind === 'at') {
+          // Consume only this occurrence. Disabling or deleting the at-job
+          // (updateJobAfterRun) would cancel the pending approvals that caused
+          // the skip; an approved one still runs and then retires the job.
+          getDb().prepare(`
+            UPDATE jobs SET last_run_at = ?, last_status = 'skipped' WHERE id = ?
+          `).run(sqliteNow(), job.id);
+        }
+      })();
       log('warn', `Approval backlog limit reached for ${job.name}`, {
         jobId: job.id,
         pendingApprovals: pendingApprovalCount,
