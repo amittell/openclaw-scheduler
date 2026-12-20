@@ -1299,4 +1299,15 @@ test('dry-run reports the existing-ID skips a real import makes without migratin
     'the dry run predicted the real import',
   );
   assert.equal(readVersions(), versionsBefore);
+
+  // With no database (or no directory for it) yet, the dry run still works
+  // and still creates nothing.
+  const missingDir = join(dir, 'not-created-yet');
+  const missingDb = join(missingDir, 'scheduler.db');
+  const fresh = runNode(migratePath, ['--legacy-json', source, '--dry-run', '--json'], {
+    env: { SCHEDULER_DB: missingDb },
+  });
+  assert.equal(fresh.status, 0, fresh.stderr);
+  assert.equal(parseStdout(fresh).summary.would_import, 2);
+  assert.equal(existsSync(missingDir), false, 'dry-run must not create the database directory');
 });

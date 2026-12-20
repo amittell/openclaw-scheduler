@@ -442,10 +442,22 @@ function printMigrationUsage() {
  * A database that does not exist yet (or has no jobs table) has no jobs.
  */
 export function readExistingJobIds(dbPath = getResolvedDbPath()) {
-  if (!dbPath || dbPath === ':memory:' || !existsSync(dbPath)) return new Set();
+  if (!dbPath || dbPath === ':memory:') return new Set();
   let db;
   try {
     db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  } catch (err) {
+    // No database yet. A read-only open never creates one: SQLite reports
+    // SQLITE_CANTOPEN, and better-sqlite3 rejects a missing parent directory.
+    if (err?.code === 'SQLITE_CANTOPEN' || /directory does not exist/i.test(err?.message || '')) {
+      return new Set();
+    }
+    throw migrationError(
+      `Unable to open ${dbPath} to read existing jobs for the dry run: ${err.message}`,
+      'TARGET_DB_UNREADABLE',
+    );
+  }
+  try {
     const hasJobsTable = db.prepare(`
       SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs' LIMIT 1
     `).get();
@@ -457,7 +469,7 @@ export function readExistingJobIds(dbPath = getResolvedDbPath()) {
       'TARGET_DB_UNREADABLE',
     );
   } finally {
-    db?.close();
+    db.close();
   }
 }
 
