@@ -451,10 +451,12 @@ openclaw-scheduler migrate --json
 openclaw-scheduler jobs list --json
 ```
 
-The dry run never opens, creates, or migrates the target scheduler database.
-Existing-ID duplicate checks therefore occur during the real import.
+The dry run never creates or migrates the target scheduler database. When the
+database already exists, it reads the existing job IDs through a read-only
+connection, so jobs a real import would skip as duplicates are reported as
+`skipped` in the dry run too.
 
-Cron expressions and one-shot timestamps are preserved exactly. Intervals that five-field cron cannot represent exactly are rejected unless the operator explicitly passes `--allow-inexact-every`. A pre-SQLite export is opt-in:
+Cron expressions and one-shot timestamps are preserved exactly. Intervals that five-field cron cannot represent exactly are rejected unless the operator explicitly passes `--allow-inexact-every`. Intervals longer than 24 hours cannot be approximated and are always rejected. A pre-SQLite export is opt-in:
 
 ```bash
 openclaw-scheduler migrate --legacy-json ~/.openclaw/cron/jobs.json --dry-run --json

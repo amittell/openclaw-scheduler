@@ -291,6 +291,8 @@ CREATE INDEX IF NOT EXISTS idx_runs_cancel_requested ON runs(cancel_requested_at
 
 -- ============================================================
 -- MESSAGES: inter-agent message queue
+-- Databases upgraded from early releases also carry a legacy `content`
+-- column (copied into `body` by migrate-consolidate.js, otherwise unused).
 -- ============================================================
 CREATE TABLE IF NOT EXISTS messages (
   id              TEXT PRIMARY KEY,
