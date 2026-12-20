@@ -168,6 +168,11 @@ test('watcher jobs match a label exactly, never by substring or wildcard', () =>
   assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:backup-extra'), 'backup'), false);
   assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:aXb'), 'a_b'), false);
   assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:abc'), 'a%'), false);
+  // The watcher of the valid label `other-deliver:backup` is not `backup`'s.
+  assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:other-deliver:backup'), 'backup'), false);
+  assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:other-deliver:backup'), 'other-deliver:backup'), true);
+  assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:x-backup'), 'backup'), false);
+  assert.equal(isDeliveryWatcherJobForLabel(job('-deliver:backup'), 'backup'), false);
   // A recorded job id is authoritative for the label's current run.
   assert.equal(isDeliveryWatcherJobForLabel(job('dispatch-deliver:backup', 'old'), 'backup', { deliveryWatcherJobId: 'new' }), false);
   assert.equal(isDeliveryWatcherJobForLabel(job('renamed', 'new'), 'backup', { deliveryWatcherJobId: 'new' }), true);
@@ -229,6 +234,27 @@ test('the probe and the shared lookup find a live watcher run', (t) => {
   }
   assert.equal(probeActiveDeliveryWatcher('backup', null, { env: { SCHEDULER_DB: dbPath } }).active, true);
   assert.equal(probeActiveDeliveryWatcher('backup', null, { env: { SCHEDULER_DB: join(root, 'missing.db') } }).active, false);
+});
+
+test('the probe reports unknown, not "no watcher", when the DB path cannot be looked up', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0
+    ? 'directory permissions are not enforced here'
+    : false,
+}, (t) => {
+  const root = makeRoot(t, 'probe-eacces');
+  const lockedDir = join(root, 'locked');
+  const dbPath = join(lockedDir, 'scheduler.db');
+  createSchedulerDb(dbPath, 'dispatch-deliver:backup');
+  chmodSync(lockedDir, 0o000);
+  let probe;
+  try {
+    probe = probeActiveDeliveryWatcher('backup', null, { env: { SCHEDULER_DB: dbPath } });
+  } finally {
+    // Restore before makeRoot's cleanup removes the tree.
+    chmodSync(lockedDir, 0o700);
+  }
+  assert.equal(probe.active, null);
+  assert.equal(probe.error?.code, 'EACCES');
 });
 
 test('stuck finds the watcher in the DB resolved through SCHEDULER_HOME', { timeout: 60_000 }, (t) => {

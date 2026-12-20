@@ -4,7 +4,7 @@
  * DB the same way the scheduler does and match watcher jobs exactly.
  */
 
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 
 import Database from 'better-sqlite3';
 
@@ -20,19 +20,42 @@ const ACTIVE_WATCHER_RUNS_SQL = `
     )
 `;
 
+const DELIVER_LABEL_MARKER = '-deliver:';
+
 /**
  * Exact watcher-job match for a label. The recorded job id wins: it belongs to
  * this label's run. Legacy labels only have the literal watcher name
- * `<brand>-deliver:<label>` (with an optional `:handoff:<n>` suffix). SQL LIKE
- * or a prefix match would let `backup-extra` suppress `backup`, and `_`/`%` in
- * a label would act as wildcards.
+ * `<brand>-deliver:<label>` (with an optional `:handoff:<n>` suffix). The label
+ * is everything after the first `-deliver:` (as the scheduler's own prune
+ * parses it) and must equal this label exactly: a suffix match would let the
+ * watcher of `other-deliver:backup` suppress `backup`, SQL LIKE or a prefix
+ * match would let `backup-extra` suppress `backup`, and `_`/`%` in a label
+ * would act as wildcards.
  */
 export function isDeliveryWatcherJobForLabel(job, label, entry = null) {
   if (!job) return false;
   if (entry?.deliveryWatcherJobId) return job.id === entry.deliveryWatcherJobId;
   const name = String(job.name ?? '');
-  const suffix = `-deliver:${label}`;
-  return name.endsWith(suffix) || name.replace(/:handoff:\d+$/, '').endsWith(suffix);
+  const markerIndex = name.indexOf(DELIVER_LABEL_MARKER);
+  if (markerIndex <= 0) return false;
+  const watchedLabel = name.slice(markerIndex + DELIVER_LABEL_MARKER.length);
+  return watchedLabel === label || watchedLabel.replace(/:handoff:\d+$/, '') === label;
+}
+
+/**
+ * 'missing' only when the path provably does not exist (ENOENT/ENOTDIR);
+ * any other lookup failure (EACCES on a parent directory, EIO) is returned as
+ * an error so the caller reports unknown watcher state instead of "no
+ * watcher". existsSync() would fold those into false.
+ */
+function schedulerDbPresence(path) {
+  try {
+    statSync(path);
+    return { present: true, error: null };
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { present: false, error: null };
+    return { present: null, error };
+  }
 }
 
 /** True when `db` holds a running (or just-started pending) watcher run for the label. Throws on DB errors. */
@@ -44,13 +67,17 @@ export function hasActiveDeliveryWatcherRun(db, label, entry = null) {
 /**
  * Probe the scheduler DB (resolved like the scheduler: SCHEDULER_DB, then
  * SCHEDULER_HOME / the module-dir DB) for a live watcher run.
- * Returns true or false, or null when the DB exists but cannot be read:
- * callers must treat null as "unknown" and not act on the label.
+ * Returns true or false, or null when the DB cannot be looked up or read
+ * (for example a parent directory this user cannot traverse): callers must
+ * treat null as "unknown" and not act on the label.
  */
 export function probeActiveDeliveryWatcher(label, entry = null, { env = process.env, dbPath } = {}) {
   const path = dbPath || resolveSchedulerDbPath({ env });
   // No scheduler database means no watcher job can exist.
-  if (!path || path === ':memory:' || !existsSync(path)) return { active: false, dbPath: path, error: null };
+  if (!path || path === ':memory:') return { active: false, dbPath: path, error: null };
+  const presence = schedulerDbPresence(path);
+  if (presence.error) return { active: null, dbPath: path, error: presence.error };
+  if (!presence.present) return { active: false, dbPath: path, error: null };
   let db = null;
   try {
     db = new Database(path, { readonly: true, fileMustExist: true, timeout: 2000 });
