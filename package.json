@@ -141,6 +141,7 @@
     "setup.mjs",
     "setup-service-utils.mjs",
     "shell-result.js",
+    "silent-reply.js",
     "task-tracker.js",
     "team-adapter.js",
     "v02-runtime.js",
