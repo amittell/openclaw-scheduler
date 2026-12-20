@@ -736,11 +736,18 @@ export async function sendSystemEvent(text, mode = 'now', opts = {}) {
   const timeoutMs = Number.isInteger(opts?.timeoutMs) && opts.timeoutMs > 0
     ? opts.timeoutMs
     : SYSTEM_EVENT_TIMEOUT_MS;
+  // The run's abort signal (cancellation, lease loss, timeout). A run that is
+  // already aborted never starts the CLI; one aborted while the CLI runs has
+  // it killed, so a cancelled run cannot still inject main-session work.
+  const signal = opts?.signal || null;
+  if (signal?.aborted) {
+    throw new Error('system event failed: run aborted before the event was sent', { cause: signal.reason });
+  }
   try {
     const result = await new Promise((resolve, reject) => {
       execFile(
         'openclaw', ['system', 'event', '--text', text, '--mode', mode, '--json'],
-        { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+        { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) },
         (error, stdout) => (error ? reject(error) : resolve(stdout)),
       );
     });

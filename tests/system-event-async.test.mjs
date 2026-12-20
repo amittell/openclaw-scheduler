@@ -1,11 +1,12 @@
 import './isolate-environment.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { sendSystemEvent } from '../gateway.js';
+import { executeMain } from '../dispatcher-strategies.js';
 
 // Review High #4 / L5: sendSystemEvent ran `openclaw system event` through
 // execFileSync on the dispatcher thread, so a slow CLI stalled lease renewal,
@@ -112,4 +113,58 @@ test('a hung CLI is killed at the timeout and rejects', async () => {
     return true;
   });
   assert.ok(Date.now() - started < 10_000, 'the timeout bounds the call');
+});
+
+// Cancellation or lease loss aborts the run while the async CLI call may still
+// be pending; the run's abort signal must stop the CLI so a cancelled run
+// cannot still inject main-session work.
+test('an already-aborted run never starts the CLI', async () => {
+  const marker = join(root, 'injected-pre-abort.txt');
+  useStubCli(`echo injected > '${marker}'\necho '{"ok":true}'`);
+
+  const controller = new AbortController();
+  controller.abort(new Error('Run cancellation requested'));
+  await assert.rejects(sendSystemEvent('cancelled work', 'now', { signal: controller.signal }), (err) => {
+    assert.match(err.message, /^system event failed: /);
+    assert.match(err.message, /aborted/);
+    return true;
+  });
+  assert.equal(existsSync(marker), false, 'the CLI was not run for an aborted run');
+});
+
+test('aborting while the CLI runs kills it before it injects the event', async () => {
+  const marker = join(root, 'injected-mid-abort.txt');
+  useStubCli(`sleep 1\necho injected > '${marker}'\necho '{"ok":true}'`);
+
+  const controller = new AbortController();
+  const pending = sendSystemEvent('lease lost mid-call', 'now', { signal: controller.signal });
+  setTimeout(() => controller.abort(new Error('lease lost')), 150);
+  await assert.rejects(pending, (err) => {
+    assert.match(err.message, /^system event failed: /);
+    assert.equal(err.cause?.name, 'AbortError');
+    return true;
+  });
+  // Give a surviving CLI time to reach the injection step.
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal(existsSync(marker), false, 'the killed CLI never injected the event');
+});
+
+test('the fire-and-forget strategy forwards the run abort signal', async () => {
+  const controller = new AbortController();
+  const seen = [];
+  await executeMain({
+    id: 'job-ff-signal',
+    name: 'ff-signal',
+    execution_intent: 'fire-and-forget',
+    payload_message: 'Do the thing.',
+    payload_thinking: null,
+    delivery_mode: 'none',
+  }, { run: { id: 'run-ff-signal' }, abortSignal: controller.signal }, {
+    sendSystemEvent: async (prompt, mode, opts) => { seen.push({ mode, opts }); },
+    buildExecutionIntentNote: () => '',
+    log: () => {},
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].mode, 'now');
+  assert.equal(seen[0].opts?.signal, controller.signal);
 });

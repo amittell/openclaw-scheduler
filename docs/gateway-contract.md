@@ -401,6 +401,11 @@ openclaw system event --text <text> --mode <now|queue> --json
 runs through async `execFile`, so the dispatcher loop (lease renewal, run
 heartbeats, cancellation polling) keeps running while it waits.
 
+**Cancellation**: `opts.signal` (an `AbortSignal`) is forwarded to `execFile`.
+The fire-and-forget strategy passes the run's abort signal, so a run that is
+cancelled or loses its lease before the event is sent never starts the CLI,
+and one aborted while the CLI is running has the CLI killed.
+
 **Response parsing**: stdout is parsed as JSON. Any non-JSON prefix (e.g.
 openclaw doctor output) is stripped by finding the first `{` character.
 

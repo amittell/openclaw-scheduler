@@ -2917,7 +2917,7 @@ export async function executeMain(job, ctx, deps) {
   const deliveryInstruction = buildFireAndForgetDeliveryInstruction(job);
 
   const prompt = `${executionNote ? `${executionNote}\n\n` : ''}${modelNote}${deliveryInstruction}${job.payload_message}`;
-  await sendSystemEvent(prompt, 'now');
+  await sendSystemEvent(prompt, 'now', { signal: ctx.abortSignal || null });
 
   result.summary = 'System event dispatched (fire-and-forget)';
   result.content = job.payload_message;
