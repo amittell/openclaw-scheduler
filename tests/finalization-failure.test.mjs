@@ -184,6 +184,107 @@ test('a run whose error evidence cannot be recorded is quarantined, not left run
   assert.equal(deliveryRows(job.id).length, 0);
 });
 
+test('a failure releasing the key after quarantine leaves the run running, not terminal with its key claimed', async () => {
+  const job = fixture({ delivery_mode: 'announce', delivery_to: 'not-an-id' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+  let evidenceFailed = false;
+  deps.persistTerminalEvidence = () => {
+    evidenceFailed = true;
+    throw new Error('synthetic provider requires signed evidence');
+  };
+  const release = deps.releaseIdempotencyKey;
+  deps.releaseIdempotencyKey = key => {
+    // Stands in for SQLITE_BUSY while the quarantine releases the key.
+    if (evidenceFailed) throw new Error('synthetic database is locked');
+    return release(key);
+  };
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('ok', 'synthetic work finished'), deps),
+    /requires both channel and target/,
+  );
+
+  assert.equal(evidenceFailed, true);
+  assert.equal(getRun(run.id).status, 'running', 'the quarantine is rolled back so run-health recovery still sees the run');
+  assert.equal(getIdempotencyEntry(idemKey).status, 'claimed');
+  assert.equal(getJob(job.id).enabled, 1);
+  assert.equal(getDispatch(claimed.id).status, 'claimed');
+});
+
+test('fallback evidence describes the full output, not the stored excerpt', async () => {
+  const job = fixture({ delivery_mode: 'announce', delivery_to: 'not-an-id' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+  const evidenceCalls = [];
+  deps.persistTerminalEvidence = (...args) => {
+    evidenceCalls.push(args[5]);
+    return null;
+  };
+  const evidenceOutput = {
+    stdout_sha256: 'a'.repeat(64),
+    stderr_sha256: 'b'.repeat(64),
+    stdout_bytes: 70_000,
+    stderr_bytes: 12,
+  };
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('ok', 'synthetic excerpt', { evidenceOutput }), deps),
+    /requires both channel and target/,
+  );
+
+  assert.equal(getRun(run.id).status, 'error');
+  assert.equal(evidenceCalls.length, 1);
+  const options = evidenceCalls[0];
+  assert.equal(options.output, 'synthetic excerpt');
+  assert.equal(options.stdout_sha256, evidenceOutput.stdout_sha256);
+  assert.equal(options.stderr_sha256, evidenceOutput.stderr_sha256);
+  assert.equal(options.stdout_bytes, 70_000, 'the full output size, not the excerpt size');
+  assert.equal(options.stderr_bytes, 12);
+});
+
+test('fallback evidence for agent output hashes the completed output', async () => {
+  const job = fixture({ delivery_mode: 'announce', delivery_to: 'not-an-id' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+  const evidenceCalls = [];
+  deps.persistTerminalEvidence = (...args) => {
+    evidenceCalls.push(args[5]);
+    return null;
+  };
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('ok', 'agent reply text'), deps),
+    /requires both channel and target/,
+  );
+
+  assert.equal(evidenceCalls.length, 1);
+  assert.equal(evidenceCalls[0].output, 'agent reply text', 'the output is passed so its hash is not null');
+  assert.equal(evidenceCalls[0].stdout_bytes, Buffer.byteLength('agent reply text', 'utf8'));
+});
+
+test('a self-destructing watchdog whose delete rolls back stays disabled', async () => {
+  const job = fixture();
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const otherRun = createRun(job.id);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('ok', 'watchdog target finished', {
+      skipJobUpdate: true,
+      selfDestructJob: true,
+      skipDelivery: true,
+    }), deps),
+    error => error.code === 'JOB_ACTIVE_RUNS',
+  );
+
+  assert.equal(getRun(run.id).status, 'error');
+  assert.equal(getRun(otherRun.id).status, 'running');
+  const kept = getJob(job.id);
+  assert.ok(kept, 'the job is kept while another run is active');
+  assert.equal(kept.enabled, 0, 'the watchdog does not fire again');
+});
+
 test('a delete_after_run job with another active run still ends its finished run', async () => {
   const job = fixture({ delete_after_run: 1 });
   const { claimed, run, idemKey } = claimedOccurrence(job);

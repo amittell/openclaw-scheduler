@@ -1546,6 +1546,18 @@ export async function finalizeDispatch(job, ctx, result, deps) {
     const reason = String(finalizationError?.message || finalizationError || 'unknown error').slice(0, 500);
     const message = `Completion bookkeeping failed after the run finished with status ${result.status}; `
       + `recorded as error without retry, delivery or child triggers: ${reason}`;
+    const evidenceOutputOptions = {
+      output: result.content ?? null,
+      stdout_sha256: result.evidenceOutput?.stdout_sha256
+        ?? result.runFinishFields?.shell_stdout_sha256 ?? null,
+      stdout_bytes: result.evidenceOutput?.stdout_bytes
+        ?? result.runFinishFields?.shell_stdout_bytes
+        ?? (result.content == null ? null : Buffer.byteLength(String(result.content), 'utf8')),
+    };
+    const stderrSha256 = result.evidenceOutput?.stderr_sha256 ?? result.runFinishFields?.shell_stderr_sha256;
+    if (stderrSha256 != null) evidenceOutputOptions.stderr_sha256 = stderrSha256;
+    const stderrBytes = result.evidenceOutput?.stderr_bytes ?? result.runFinishFields?.shell_stderr_bytes;
+    if (stderrBytes != null) evidenceOutputOptions.stderr_bytes = stderrBytes;
     const applyFallback = (fields) => () => {
       const completion = completeRunFenced({
         runId: ctx.run.id,
@@ -1557,8 +1569,10 @@ export async function finalizeDispatch(job, ctx, result, deps) {
       });
       if (!completion.changed || completion.fenced) return completion;
       try {
+        // Describe the completed execution as the normal path does: the full
+        // output digests and sizes, not the stored excerpts.
         (deps.persistTerminalEvidence || persistTerminalEvidence)(
-          job, ctx.run.id, completion.status, fields, {}, { db: getDb() },
+          job, ctx.run.id, completion.status, fields, {}, { db: getDb(), ...evidenceOutputOptions },
         );
       } catch (cause) {
         throw Object.assign(new Error(`Terminal evidence could not be recorded: ${cause.message}`, { cause }), {
@@ -1573,8 +1587,12 @@ export async function finalizeDispatch(job, ctx, result, deps) {
         });
       }
       // A job the run asked to disable (failed credential cleanup, for
-      // example) stays disabled: the rolled-back bookkeeping did that.
-      if (result.cleanupFailed || result.disableJob) updateJob(job.id, { enabled: 0 });
+      // example) stays disabled: the rolled-back bookkeeping did that. A
+      // self-destructing watchdog whose delete rolled back is disabled too,
+      // since it skips the schedule update and would otherwise fire again.
+      if (result.cleanupFailed || result.disableJob || result.selfDestructJob) {
+        updateJob(job.id, { enabled: 0 });
+      }
       if (!completion.cancelled) {
         try {
           // A savepoint: a schedule update that throws (for example a one-shot
@@ -1617,14 +1635,21 @@ export async function finalizeDispatch(job, ctx, result, deps) {
     // signed v4 evidence provider). Fail closed as the health check would:
     // recovery_blocked, job disabled, dispatch failed.
     try {
-      const quarantine = (deps.quarantineRunRecovery || quarantineRunRecovery)(
-        ctx.run.id,
-        `${message}; ${evidenceError.message}`.slice(0, 1000),
-        { db: getDb(), dispatcherFence: fence },
-      );
+      // One transaction, so a failure releasing the key or the agent leaves
+      // the run running for the health check rather than terminal with its
+      // key still claimed.
+      const quarantine = getDb().transaction(() => {
+        const quarantined = (deps.quarantineRunRecovery || quarantineRunRecovery)(
+          ctx.run.id,
+          `${message}; ${evidenceError.message}`.slice(0, 1000),
+          { db: getDb(), dispatcherFence: fence },
+        );
+        if (!quarantined?.changed) return quarantined;
+        if (ctx.idemKey) releaseIdempotencyKey(ctx.idemKey);
+        if (!result.skipAgentCleanup && job.agent_id) setAgentStatus(job.agent_id, 'idle', null);
+        return quarantined;
+      }).immediate();
       if (!quarantine?.changed) return null;
-      if (ctx.idemKey) releaseIdempotencyKey(ctx.idemKey);
-      if (!result.skipAgentCleanup && job.agent_id) setAgentStatus(job.agent_id, 'idle', null);
       return {
         changed: true,
         run: quarantine.run,
