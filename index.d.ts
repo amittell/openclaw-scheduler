@@ -966,6 +966,8 @@ export interface DeliveryAttachmentOpts {
   maxTotalBytes?: number;
   persistFiles?: boolean;
   includeContent?: boolean;
+  /** When set, an attachment that cannot be staged is reported here and skipped instead of throwing. */
+  onSkipped?: (skipped: { ordinal: number; name: string; reason: string }) => void;
 }
 
 export interface RunTransitionResult {

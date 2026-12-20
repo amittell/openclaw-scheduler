@@ -92,7 +92,9 @@ export function claimIdempotencyKey(key, jobId, runId, expiresAt) {
     return false;
   });
 
-  return tx();
+  // IMMEDIATE: this transaction reads the key and then writes it. A deferred
+  // read-then-write can fail with SQLITE_BUSY_SNAPSHOT under concurrent writers.
+  return tx.immediate();
 }
 
 /**
