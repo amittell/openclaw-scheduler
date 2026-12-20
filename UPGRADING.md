@@ -4,15 +4,36 @@ How to update an existing OpenClaw Scheduler installation to the latest version.
 
 This guide covers both git-clone and npm-based installs. Each host is independent -- upgrade them one at a time and verify before moving on.
 
-> **Service log location.** Setup now points the service log at
+> **Service log location.** New installs log to
 > `~/.openclaw/scheduler/logs/scheduler.log` (under `SCHEDULER_HOME`, in a
-> `0700` directory) instead of the shared `/tmp/openclaw-scheduler.log`. A
-> service installed by an earlier setup keeps logging to `/tmp` until you move
-> it: re-run setup (`node setup.mjs --service-mode agent|daemon` on macOS,
-> `node setup.mjs` on Linux), or edit your unit/plist yourself after
-> `mkdir -p -m 700 ~/.openclaw/scheduler/logs`. Then restart the service and
-> `rm -f /tmp/openclaw-scheduler.log`. Until then, read the old file in the
-> commands below.
+> `0700` directory) instead of the shared `/tmp/openclaw-scheduler.log`.
+> Re-running setup does **not** change an installed service (it skips an
+> existing systemd unit or PM2 process, and only hardens an existing plist),
+> so move the log yourself:
+>
+> ```bash
+> mkdir -p -m 700 ~/.openclaw/scheduler/logs
+>
+> # systemd: in ~/.config/systemd/user/openclaw-scheduler.service set
+> #   StandardOutput=append:%h/.openclaw/scheduler/logs/scheduler.log
+> #   StandardError=append:%h/.openclaw/scheduler/logs/scheduler.log
+> systemctl --user daemon-reload && systemctl --user restart openclaw-scheduler
+>
+> # launchd: set StandardOutPath and StandardErrorPath in the plist to
+> #   /Users/<you>/.openclaw/scheduler/logs/scheduler.log
+> # then reload it (an edited plist is only read on bootstrap):
+> launchctl bootout gui/$(id -u)/ai.openclaw.scheduler
+> launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.scheduler.plist
+> # (LaunchDaemon: sudo, system/ai.openclaw.scheduler and /Library/LaunchDaemons/...)
+>
+> # PM2: pm2 delete openclaw-scheduler, then start it again with
+> #   --log ~/.openclaw/scheduler/logs/scheduler.log && pm2 save
+>
+> rm -f /tmp/openclaw-scheduler.log
+> ```
+>
+> Until you do, the service keeps writing to `/tmp/openclaw-scheduler.log`;
+> read that file in the commands below.
 
 ---
 

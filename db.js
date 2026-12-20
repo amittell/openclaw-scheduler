@@ -1,6 +1,6 @@
 // Database layer -- SQLite via better-sqlite3
 import Database from 'better-sqlite3';
-import { chmodSync, existsSync, readFileSync } from 'fs';
+import { chmodSync, closeSync, existsSync, openSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { ensureSchedulerDbParent, PRIVATE_FILE_MODE, resolveSchedulerDbPath } from './paths.js';
@@ -34,10 +34,26 @@ export function restrictDbFilePermissions(dbPath) {
   }
 }
 
+/**
+ * Create a missing database file owner-only before SQLite opens it, and
+ * tighten existing files first, so no other account can open a readable
+ * descriptor in the moment before the post-open chmod.
+ */
+function prepareDbFile(dbPath) {
+  if (dbPath === ':memory:' || process.platform === 'win32') return;
+  try {
+    closeSync(openSync(dbPath, 'wx', PRIVATE_FILE_MODE));
+  } catch (err) {
+    if (err.code !== 'EEXIST') return;
+  }
+  restrictDbFilePermissions(dbPath);
+}
+
 export function getDb() {
   if (!_db) {
     const dbPath = _dbPath || resolveSchedulerDbPath({ env: process.env });
     if (dbPath !== ':memory:') ensureSchedulerDbParent(dbPath);
+    prepareDbFile(dbPath);
     _db = new Database(dbPath);
     if (dbPath !== ':memory:') _db.pragma('journal_mode = WAL');
     restrictDbFilePermissions(dbPath);

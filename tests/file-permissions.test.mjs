@@ -94,6 +94,13 @@ test('opening the database makes it and its WAL files owner-only', posixOnly, ()
   }
   closeDb();
 
+  // A database that does not exist yet is created owner-only.
+  const freshDb = join(dbDir, 'fresh.db');
+  setDbPath(freshDb);
+  getDb().exec('CREATE TABLE IF NOT EXISTS permission_probe (id INTEGER PRIMARY KEY)');
+  assert.equal(mode(freshDb), 0o600);
+  closeDb();
+
   // Sidecar files left world-readable by an older version are tightened too.
   const stale = join(dbDir, 'stale.db');
   writeFileSync(stale, '');
