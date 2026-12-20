@@ -120,13 +120,14 @@ const REPORT_CONTEXT_BEFORE = /\b(?:no|zero|without|never|any|none|0)\s+(?:[\w-]
 // reports a value or a change ("API error rate is 0.1%", "the rate limit is
 // 100/min", "API timeout was raised to 30s"), is the subject of a report
 // sentence, not a failure notice. A bare auxiliary is not enough: "Rate limit
-// has been exceeded" and "API error has occurred" are notices.
+// has been exceeded" and "API error has occurred" are notices. "now" only
+// modifies the predicate ("is now 100/min" reports, "is now exceeded" does not).
 const REPORT_CONTEXT_AFTER = new RegExp([
   '^\\s*(?:rates?|counts?|ratios?|budgets?|metrics?|dashboards?|alerts?|spikes?|trends?|graphs?',
   '|headroom|usage|percent(?:ages?)?|levels?|thresholds?|settings?|configs?|configuration',
   '|polic(?:y|ies)|handling|retries|fell|dropped|rose|remained|stayed)\\b',
-  '|^\\s*(?:is|are|was|were|has\\s+been|have\\s+been|had\\s+been)\\s+(?:\\d',
-  '|(?:set|raised|lowered|increased|decreased|configured|changed|updated|now|at|about|around',
+  '|^\\s*(?:is|are|was|were|has\\s+been|have\\s+been|had\\s+been)\\s+(?:now\\s+)?(?:\\d',
+  '|(?:set|raised|lowered|increased|decreased|configured|changed|updated|at|about|around',
   '|under|below|above|within|fine|ok|normal|healthy|stable|unchanged|low|high|zero|none)\\b)',
 ].join(''), 'i');
 

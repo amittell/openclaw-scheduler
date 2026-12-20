@@ -27,6 +27,9 @@ test('report prose that mentions transient-error words is not a transient reply'
     'Incident resolved.\n\nPrevious log: Chat completions stream error: upstream provider timeout\n\nAll checks green.',
     'Previous log: Chat completions stream error: upstream provider timeout',
     'Rate limits have been fine all week.',
+    // "now" before a value or setting is still a report.
+    'The rate limit is now 200 requests per minute.',
+    'API timeout is now set to 45s.',
   ];
   for (const report of reports) {
     assert.equal(detectTransientReply(report), false, `not transient: ${report.slice(0, 60)}`);
@@ -39,6 +42,8 @@ test('a reply that is itself a provider error notice is still a transient reply'
     '⚠️ API rate limit reached. Please try again later.',
     'Rate limit has been exceeded. Please try again.',
     'Rate limit is exceeded. Please try again later.',
+    // "now" is only a modifier; it does not turn a notice into a report.
+    'Rate limit is now exceeded. Please try again later.',
     'API error has occurred. Please try again.',
     'Service unavailable',
     'Rate limited',
