@@ -16,11 +16,17 @@ import {
   completeLegacyDelivery,
   getMessage,
   releaseLegacyDelivery,
+  renewLegacyDelivery,
   sendMessage,
 } from '../messages.js';
 import { hasGatewayAuth } from '../gateway.js';
 import { ensureAgentInboxJobs } from '../dispatcher-maintenance.js';
-import { buildInboxConsumerJobArgs } from '../setup-service-utils.mjs';
+import {
+  buildInboxConsumerJobArgs,
+  gatewayNeedsInsecureOptIn,
+  renderLaunchdServicePlist,
+  renderSystemdUserService,
+} from '../setup-service-utils.mjs';
 import {
   drainLegacyMessages,
   drainOnce,
@@ -282,5 +288,62 @@ test('setup and dispatcher-created consumer jobs run legacy-only against the pin
   assert.equal(
     job.payload_message,
     `openclaw-inbox-consumer --agent 'ops' --to '777' --channel 'telegram' --db '${dbPath}' --legacy-only`,
+  );
+});
+
+test('a legacy lease can be renewed only by its holder', () => {
+  const message = legacyRow();
+  const claim = claimLegacyDelivery(message.id, { owner: 'consumer-a', leaseSeconds: 60 });
+  expireDeliveryClaim(message.id);
+  assert.equal(renewLegacyDelivery(message.id, 'not-the-token', { leaseSeconds: 60 }), false);
+  assert.equal(renewLegacyDelivery(message.id, claim.claimToken, { leaseSeconds: 60 }), true);
+  assert.equal(claimLegacyDelivery(message.id, { owner: 'consumer-b' }), null, 'the renewed lease blocks other consumers');
+});
+
+test('a long legacy send keeps its lease so another consumer cannot resend it', async () => {
+  const message = legacyRow();
+  let competing = 'not attempted';
+  const outcome = await drainLegacyMessages(getDb(), {
+    to: 'fallback',
+    channel: 'telegram',
+    agentId: 'main',
+    limit: 10,
+    leaseSeconds: 2,
+    interDeliveryDelayMs: 0,
+    async deliverText() {
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      competing = claimLegacyDelivery(message.id, { owner: 'consumer-b', leaseSeconds: 2 });
+    },
+  });
+  assert.equal(competing, null, 'the lease was renewed while the first send was still running');
+  assert.equal(outcome.delivered, 1);
+  assert.equal(getMessage(message.id).status, 'read');
+});
+
+test('setup persists the insecure-gateway opt-in only when it accepted a remote http URL with it', () => {
+  assert.equal(gatewayNeedsInsecureOptIn('http://192.168.1.20:18789', { OPENCLAW_GATEWAY_ALLOW_INSECURE: '1' }), true);
+  assert.equal(gatewayNeedsInsecureOptIn('http://192.168.1.20:18789', {}), false);
+  assert.equal(gatewayNeedsInsecureOptIn('http://127.0.0.1:18789', { OPENCLAW_GATEWAY_ALLOW_INSECURE: '1' }), false);
+  assert.equal(gatewayNeedsInsecureOptIn('https://gw.example', { OPENCLAW_GATEWAY_ALLOW_INSECURE: '1' }), false);
+
+  const values = {
+    workingDirectory: '/fixture/work', nodePath: '/fixture/node', indexPath: '/fixture/dispatcher.js',
+    gatewayUrl: 'http://192.168.1.20:18789', schedulerDbPath: '/fixture/scheduler.db', logPath: '/fixture/log',
+  };
+  assert.doesNotMatch(renderSystemdUserService(values), /OPENCLAW_GATEWAY_ALLOW_INSECURE/);
+  assert.match(
+    renderSystemdUserService({ ...values, allowInsecureGateway: true }),
+    /^Environment="?OPENCLAW_GATEWAY_ALLOW_INSECURE=1"?$/m,
+  );
+  const plistValues = {
+    service: { comment: 'fixture', label: 'fixture.scheduler' },
+    serviceWorkingDirectory: '/fixture/work', nodePath: '/fixture/node', indexPath: '/fixture/dispatcher.js',
+    homeDirectory: '/fixture/home', envPath: '/fixture/bin', gatewayUrl: 'http://192.168.1.20:18789',
+    schedulerDbPath: '/fixture/scheduler.db', logPath: '/fixture/log', tokenXml: '', cliXml: '', userXml: '',
+  };
+  assert.doesNotMatch(renderLaunchdServicePlist(plistValues), /OPENCLAW_GATEWAY_ALLOW_INSECURE/);
+  assert.match(
+    renderLaunchdServicePlist({ ...plistValues, allowInsecureGateway: true }),
+    /<key>OPENCLAW_GATEWAY_ALLOW_INSECURE<\/key>\n\s*<string>1<\/string>/,
   );
 });

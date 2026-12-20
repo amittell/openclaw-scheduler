@@ -525,6 +525,33 @@ export function claimLegacyDelivery(messageId, opts = {}) {
 }
 
 /**
+ * Extend a legacy delivery lease while its send is still running. Returns
+ * false when the lease no longer belongs to this token.
+ */
+export function renewLegacyDelivery(messageId, claimToken, opts = {}) {
+  const db = opts.db || getDb();
+  const id = requiredId(messageId, 'messageId');
+  const token = requiredId(claimToken, 'claimToken');
+  const leaseSeconds = opts.leaseSeconds == null ? 300 : Number(opts.leaseSeconds);
+  if (!Number.isSafeInteger(leaseSeconds) || leaseSeconds <= 0) {
+    throw new Error('leaseSeconds must be a positive integer');
+  }
+  const row = db.prepare(`
+    UPDATE messages
+    SET metadata = json_set(
+      metadata,
+      '${DELIVERY_CLAIM_PATH}.expires_at',
+      datetime('now', '+' || ? || ' seconds')
+    )
+    WHERE id = ?
+      AND status = 'pending'
+      AND (${deliveryClaimTokenSql()}) = ?
+    RETURNING id
+  `).get(leaseSeconds, id, token);
+  return Boolean(row);
+}
+
+/**
  * Finish a leased legacy delivery: mark the row read (consumed), release the
  * lease and record receipts. Returns null when the lease no longer belongs to
  * this token.

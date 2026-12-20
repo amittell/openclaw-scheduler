@@ -44,6 +44,7 @@ import {
   claimLegacyDelivery,
   completeLegacyDelivery,
   releaseLegacyDelivery,
+  renewLegacyDelivery,
 } from '../messages.js';
 import {
   claimDueDeliveries,
@@ -372,50 +373,62 @@ export async function drainLegacyMessages(db, opts) {
     const claim = claimLegacyDelivery(candidate.id, { db, owner, leaseSeconds });
     if (!claim) continue;
     attempted += 1;
-    const msg = claim.message;
-    const msgTarget = msg.delivery_to || to;
-    const msgChannel = msg.channel || channel;
-    const text = formatMessageForDelivery(msg, { brand });
-
-    if (!msgTarget || !msgChannel) {
-      const error = new Error(`Legacy message ${msg.id} has no complete external delivery route`);
-      releaseLegacyDelivery(msg.id, claim.claimToken, { db, actor: 'inbox-consumer', error: error.message });
-      deliveryErrors.push(error);
-      continue;
-    }
-
-    if (!text) {
-      completeLegacyDelivery(msg.id, claim.claimToken, {
-        db,
-        actor: 'inbox-consumer',
-        attempted: false,
-        detail: 'Suppressed (empty after sentinel strip)',
-      });
-      delivered += 1;
-      continue;
-    }
-
+    // Keep the lease alive while a long (multipart) send is in flight, so
+    // another consumer cannot reclaim the row mid-send.
+    const renewal = setInterval(() => {
+      try {
+        renewLegacyDelivery(claim.message.id, claim.claimToken, { db, leaseSeconds });
+      } catch { /* a failed renewal only shortens the lease */ }
+    }, Math.max(1000, Math.floor((leaseSeconds * 1000) / 3)));
+    renewal.unref?.();
     try {
-      if (delivered > 0 && interDeliveryDelayMs > 0) {
-        await new Promise(resolveDelay => setTimeout(resolveDelay, interDeliveryDelayMs));
+      const msg = claim.message;
+      const msgTarget = msg.delivery_to || to;
+      const msgChannel = msg.channel || channel;
+      const text = formatMessageForDelivery(msg, { brand });
+
+      if (!msgTarget || !msgChannel) {
+        const error = new Error(`Legacy message ${msg.id} has no complete external delivery route`);
+        releaseLegacyDelivery(msg.id, claim.claimToken, { db, actor: 'inbox-consumer', error: error.message });
+        deliveryErrors.push(error);
+        continue;
       }
-      await deliverText(msgChannel, msgTarget, text);
-      const completed = completeLegacyDelivery(msg.id, claim.claimToken, {
-        db,
-        actor: 'inbox-consumer',
-        detail: `Delivered to ${msgChannel}:${msgTarget}`,
-      });
-      if (!completed) {
-        throw new Error(`Legacy message ${msg.id} lost its delivery claim before completion`);
+
+      if (!text) {
+        completeLegacyDelivery(msg.id, claim.claimToken, {
+          db,
+          actor: 'inbox-consumer',
+          attempted: false,
+          detail: 'Suppressed (empty after sentinel strip)',
+        });
+        delivered += 1;
+        continue;
       }
-      delivered += 1;
-    } catch (err) {
-      releaseLegacyDelivery(msg.id, claim.claimToken, {
-        db,
-        actor: 'inbox-consumer',
-        error: err.message || 'delivery failed',
-      });
-      deliveryErrors.push(err);
+
+      try {
+        if (delivered > 0 && interDeliveryDelayMs > 0) {
+          await new Promise(resolveDelay => setTimeout(resolveDelay, interDeliveryDelayMs));
+        }
+        await deliverText(msgChannel, msgTarget, text);
+        const completed = completeLegacyDelivery(msg.id, claim.claimToken, {
+          db,
+          actor: 'inbox-consumer',
+          detail: `Delivered to ${msgChannel}:${msgTarget}`,
+        });
+        if (!completed) {
+          throw new Error(`Legacy message ${msg.id} lost its delivery claim before completion`);
+        }
+        delivered += 1;
+      } catch (err) {
+        releaseLegacyDelivery(msg.id, claim.claimToken, {
+          db,
+          actor: 'inbox-consumer',
+          error: err.message || 'delivery failed',
+        });
+        deliveryErrors.push(err);
+      }
+    } finally {
+      clearInterval(renewal);
     }
   }
 

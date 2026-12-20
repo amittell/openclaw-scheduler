@@ -39,6 +39,7 @@ import {
   createSetupCommandRunner,
   encodeLaunchdPlistValue,
   formatPosixCommand,
+  gatewayNeedsInsecureOptIn,
   renderLaunchdCliEnvironment,
   renderLaunchdServicePlist,
   renderSystemdUserService,
@@ -525,6 +526,7 @@ if (platform === 'darwin') {
           service, serviceWorkingDirectory, nodePath, indexPath,
           homeDirectory: os.homedir(), envPath, gatewayUrl, schedulerDbPath,
           logPath, tokenXml, cliXml, userXml,
+          allowInsecureGateway: gatewayNeedsInsecureOptIn(gatewayUrl),
         });
         if (service.mode === 'daemon') {
           const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-'));
@@ -627,6 +629,7 @@ if (platform === 'darwin') {
           openclawCliPath,
           schedulerDbPath,
           logPath,
+          allowInsecureGateway: gatewayNeedsInsecureOptIn(gatewayUrl),
         });
         fs.mkdirSync(unitDir, { recursive: true, mode: 0o700 });
         fs.writeFileSync(unitPath, unit, { mode: 0o600 });
