@@ -77,6 +77,8 @@ test('overload classifier matches 529 only in a status-code context', () => {
     'listen EADDRINUSE 127.0.0.1:15290',
     'tool output truncated after 1529 bytes',
     'job 529 exited with code 2',
+    'job [529] not found',
+    'task (529) failed',
     '',
     null,
   ]) {
@@ -102,11 +104,20 @@ test('send failures are not-delivered only for a definite refusal exit', () => {
   assert.equal(classifySendFailure(null), 'unknown');
 });
 
-function writeIndexStub(root, { sendExit }) {
+function writeIndexStub(root, { sendExit, completeLabelOnSend = null }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
+  // completeLabelOnSend: { labelsPath, label } -- the continuation finishes and
+  // records done while send is still waiting, then send fails anyway.
+  const completeOnSend = completeLabelOnSend ? `
+  const ledger = JSON.parse(readFileSync(${JSON.stringify(completeLabelOnSend.labelsPath)}, 'utf8'));
+  ledger[${JSON.stringify(completeLabelOnSend.label)}].status = 'done';
+  ledger[${JSON.stringify(completeLabelOnSend.label)}].error = null;
+  ledger[${JSON.stringify(completeLabelOnSend.label)}].summary = 'finished during send';
+  writeFileSync(${JSON.stringify(completeLabelOnSend.labelsPath)}, JSON.stringify(ledger));
+` : '';
   writeFileSync(stubPath, `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const sub = process.argv[2];
 appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 if (sub === 'status') {
@@ -114,7 +125,7 @@ if (sub === 'status') {
     error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
   process.exit(0);
 }
-if (sub === 'send') {
+if (sub === 'send') {${completeOnSend}
   process.stderr.write('send failed\\n');
   process.exit(${Number(sendExit)});
 }
@@ -296,6 +307,21 @@ test('watcher 529 retry: an unknown send outcome keeps the session and starts no
   const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
   assert.equal(label.status, 'running');
   assert.equal(label.sessionKey, SESSION_KEY);
+});
+
+test('watcher 529 retry: an unknown send outcome keeps a completion recorded meanwhile', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 1,
+    completeLabelOnSend: { labelsPath: fix.labelsPath, label: 'busy' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /not starting a fresh session/);
+  assert.equal(stub.calls().some((args) => args[0] === 'enqueue'), false);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'done', 'the completion is not turned back into running');
+  assert.equal(label.summary, 'finished during send');
 });
 
 test('watcher 529 retry: a refused send still falls back to a fresh session', { timeout: 60_000 }, (t) => {

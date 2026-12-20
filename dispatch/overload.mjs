@@ -10,8 +10,10 @@
 const OVERLOAD_PATTERNS = Object.freeze([
   // "status 529", "status: 529", "HTTP 529", "code=529", "error 529", "statusCode: 529"
   /\b(?:status(?:[\s_-]?code)?|http|code|error)["']?\s*[:=]?\s*529\b/i,
-  // "FailoverError (529)", "[529]"
-  /[([]529[)\]]/,
+  // "FailoverError (529)", "Error [529]": brackets alone are not a status
+  // context ("job [529] not found", "task (529) failed"), so they must follow
+  // an error/failover word.
+  /(?:error|failover)\s*[([]529[)\]]/i,
   // "529 Overloaded", "529 Too Many Requests", "529 service unavailable"
   /\b529\s+(?:overloaded|too\s+many|service|server|error)\b/i,
   /failover\s*error/i,

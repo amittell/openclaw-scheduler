@@ -584,6 +584,20 @@ function attempt529Retry(label, retryCount, errorMsg) {
  * Re-enqueue a label via dispatch enqueue --mode reuse.
  * Uses the original label's message from the gateway session.
  */
+/**
+ * Set a label back to running after a 529 continuation was (or may have been)
+ * sent. The continuation can finish and record `done` while `send` is still
+ * waiting; that completion is kept, so the done-only completion paths still
+ * see it.
+ */
+function markRetryDispatched(label) {
+  updateExistingLabel(label, (entry) => {
+    if (entry.status === 'done') return false;
+    entry.status = 'running';
+    entry.error = null;
+  });
+}
+
 function respawnSession(label) {
   try {
     // Reset the label status to 'running' so the re-enqueue can proceed
@@ -611,10 +625,7 @@ function respawnSession(label) {
     });
 
     // Reload labels after execFileSync (child may have modified labels.json)
-    updateExistingLabel(label, (entry) => {
-      entry.status = 'running';
-      entry.error = null;
-    });
+    markRetryDispatched(label);
 
     process.stderr.write(`[watcher] respawned [${label}] via send (reuse session)\n`);
     return true;
@@ -629,10 +640,7 @@ function respawnSession(label) {
     if (classifySendFailure(err) !== 'not-delivered') {
       process.stderr.write(`[watcher] send outcome for [${label}] unknown; not starting a fresh session\n`);
       try {
-        updateExistingLabel(label, (entry) => {
-          entry.status = 'running';
-          entry.error = null;
-        });
+        markRetryDispatched(label);
       } catch (markErr) {
         process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
       }
