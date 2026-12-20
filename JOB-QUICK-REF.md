@@ -269,6 +269,7 @@ fails closed for parent output larger than 65,536 UTF-8 bytes.
 | `payload_message` | string | yes | Shell command or agent prompt |
 | `payload_model` | string | no | Model override for agent tasks |
 | `payload_model_fallback` | string | no | Optional fallback model override for same-run retry after primary selection failure |
+| `payload_tools` | string[] | no | Tool names this job's agent turn requires (1-32 unique names; `null` clears). Declarative: the scheduler states the requirement in the prompt and the agent must report missing tools; not enforced at the Gateway; agent jobs only, not for handoff v4 jobs |
 | `execution_intent` | string | no | `execute`, `plan`, or `fire-and-forget` |
 | `shell_env_policy` | string | no | `minimal` for fresh jobs or explicit legacy-compatible `inherit` |
 | `auth_profile_fallback` | string | no | Optional fallback auth profile for same-run retry after primary selection failure |

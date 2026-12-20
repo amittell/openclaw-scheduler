@@ -896,6 +896,44 @@ openclaw-scheduler jobs update <id> '{"delivery_from":null}'
 
 ---
 
+## Declaring Required Tools (`payload_tools`)
+
+A scheduled agent turn runs in an isolated session whose tool availability can
+differ from the main session, and when a job's required tools change the only
+path used to be delete and re-add the job. `payload_tools` is an optional list
+of tool names the job's agent turn requires, stored on the job and updatable
+in place:
+
+```json
+{
+  "payload_tools": ["web_search", "memory_recall"]
+}
+```
+
+```bash
+openclaw-scheduler jobs add '{"payload_tools":["web_search","memory_recall"], ...}'
+openclaw-scheduler jobs update <id> '{"payload_tools":["web_search"]}'   # replace in place
+openclaw-scheduler jobs update <id> '{"payload_tools":null}'             # clear
+```
+
+Details:
+
+- Input is a non-empty array of 1-32 unique tool names (letters, digits, `.`
+  and `_`; `:` and `-` for namespaced names; up to 128 characters each).
+  Duplicates collapse. Invalid entries are rejected at write time.
+- The field is declarative: the Gateway's chat-completions dispatch contract
+  has no per-request tool grant, so the scheduler states the requirement in
+  the job's prompt as a system note, and the agent must report a missing tool
+  explicitly instead of failing silently. It does not restrict the tool set.
+- `jobs get`, `jobs list --json` and `jobs validate` show the stored canonical
+  JSON string; `schema jobs` describes the field. Agent jobs
+  (`session_target: "main"` or `"isolated"`) only; handoff v4 jobs reject it
+  with `HANDOFF_V4_PAYLOAD_TOOLS_UNSUPPORTED` because the field is outside
+  the v4 artifact binding contract. Changing it on an approval-gated job
+  rebinds the pending approval, same as any execution-contract change.
+
+---
+
 ## Silent Replies (`NO_REPLY`)
 
 OpenClaw's convention for a run with nothing to say is a final reply of only
@@ -1509,7 +1547,7 @@ openclaw-scheduler agents register <id> [name]
 ```
 id, name, enabled, schedule_kind, schedule_cron, schedule_at, schedule_tz,
 session_target, agent_id, payload_kind, payload_message,
-payload_model, payload_model_fallback, payload_thinking, execution_intent, execution_read_only,
+payload_model, payload_model_fallback, payload_thinking, payload_tools, execution_intent, execution_read_only,
 overlap_policy, run_timeout_ms, max_queued_dispatches, max_pending_approvals,
 max_trigger_fanout, output_store_limit_bytes, output_excerpt_limit_bytes,
 output_summary_limit_bytes, output_offload_threshold_bytes,
