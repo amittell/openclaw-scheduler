@@ -29,7 +29,7 @@ import {
   getApprovalForDispatch,
   getPendingApproval,
 } from '../approval.js';
-import { getMessage, markDelivered, recordMessageAttempt, sendMessage } from '../messages.js';
+import { claimInboxForRun, getMessage, markDelivered, recordMessageAttempt, sendMessage } from '../messages.js';
 import {
   checkRunHealth,
   createScheduleBookkeeping,
@@ -179,6 +179,47 @@ test('A3: a spawn hit by a busy database stays pending for the next pass', () =>
   assert.equal(getMessage(msg.id).status, 'delivered');
 });
 
+test('A3: a recurring spawn is kept after it runs unless it asks for deletion', () => {
+  sendSpawn({ name: 'Recurring default', payload_message: 'tick', schedule_cron: '*/5 * * * *' });
+  sendSpawn({ name: 'Recurring delete', payload_message: 'tick', schedule_cron: '*/5 * * * *', delete_after_run: true });
+  sendSpawn({ name: 'One-shot default', payload_message: 'once' });
+  const { deps } = spawnDeps();
+  assert.equal(processSpawnMessages(deps).spawned, 3);
+  const flag = name => getDb().prepare('SELECT delete_after_run FROM jobs WHERE name = ?').get(name).delete_after_run;
+  assert.equal(flag('Recurring default'), 0, 'a recurring spawn is not deleted after its first run');
+  assert.equal(flag('Recurring delete'), 1);
+  assert.equal(flag('One-shot default'), 1);
+});
+
+test('A3: a spawn with a non-string schedule_cron is failed, not run as a one-shot', () => {
+  const asArray = sendSpawn({ name: 'array cron', payload_message: 'x', schedule_cron: ['0 9 * * *'] });
+  const asNumber = sendSpawn({ name: 'number cron', payload_message: 'x', schedule_cron: 123 });
+  const { deps } = spawnDeps();
+  assert.deepEqual(processSpawnMessages(deps), { spawned: 0, failed: 2, deferred: 0 });
+  for (const msg of [asArray, asNumber]) {
+    const stored = getMessage(msg.id);
+    assert.equal(stored.status, 'failed');
+    assert.equal(stored.delivered_at, null);
+    assert.match(stored.last_error, /schedule_cron must be a cron expression string/);
+  }
+  assert.equal(getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name IN ('array cron', 'number cron')").get().c, 0);
+});
+
+test('A3: an agent prompt claim does not take a spawn addressed to that agent', () => {
+  const spawn = sendSpawn({ name: 'Agent-addressed spawn', payload_message: 'x' }, { to_agent: 'main' });
+  const broadcast = sendSpawn({ name: 'Broadcast spawn', payload_message: 'y' }, { to_agent: 'broadcast' });
+  const note = sendMessage({ from_agent: 'scheduler', to_agent: 'main', body: 'ordinary note' });
+
+  const claimed = claimInboxForRun('main', 'run-prompt', { limit: 5 });
+  assert.deepEqual(claimed.map(message => message.id), [note.id], 'only the ordinary message is claimed');
+  assert.equal(getMessage(spawn.id).status, 'pending');
+  assert.equal(getMessage(broadcast.id).status, 'pending');
+
+  const { deps } = spawnDeps();
+  assert.equal(processSpawnMessages(deps).spawned, 2, 'the spawn handler still creates both jobs');
+  assert.equal(getMessage(spawn.id).status, 'delivered');
+});
+
 // -- review A5: approval backlog cancel advances the occurrence -------------
 
 function approvalDeps() {
@@ -245,8 +286,56 @@ test('A5: an at-job dispatch cancelled by the approval backlog limit is recorded
   assert.equal(getDispatch(dispatch.id).status, 'cancelled');
   const after = getJob(job.id);
   assert.equal(after.last_status, 'skipped');
-  assert.equal(after.enabled, 0);
+  assert.equal(after.enabled, 1, 'the at-job is not disabled while an approval is pending');
+  assert.equal(countPendingApprovalsForJob(job.id), 1, 'the pending approval is kept');
+  assert.ok(!getDueAtJobs().some(due => due.id === job.id), 'the skipped occurrence is consumed');
+});
+
+test('A5: a delete_after_run at-job at the approval backlog keeps its pending approval run', async () => {
+  const scheduleAt = sqliteNow(-60_000);
+  const job = shellJob('approval-backlog-at-delete', {
+    approval_required: 1,
+    max_pending_approvals: 1,
+    delete_after_run: 1,
+    schedule_kind: 'at',
+    schedule_at: scheduleAt,
+    schedule_cron: AT_JOB_CRON_SENTINEL,
+  });
+  const approvalRun = createRun(job.id, { status: 'awaiting_approval', evidence_required: false });
+  createApproval(job.id, approvalRun.id, null);
+  const dispatch = enqueueDispatch(job.id, {
+    id: scheduledDispatchId(job.id, 'at', scheduleAt),
+    kind: 'at',
+    scheduled_for: scheduleAt,
+  });
+
+  // Deleting the job here would throw JOB_ACTIVE_RUNS (the approval run is active).
+  assert.equal(await prepareDispatch(getJob(job.id), { dispatchRecord: dispatch }, approvalDeps()), null);
+  assert.equal(getDispatch(dispatch.id).status, 'cancelled');
+  assert.ok(getJob(job.id), 'the at-job is kept');
+  assert.equal(getRun(approvalRun.id).status, 'awaiting_approval');
+  assert.equal(countPendingApprovalsForJob(job.id), 1);
   assert.ok(!getDueAtJobs().some(due => due.id === job.id));
+});
+
+test('A5: a backlog cancel whose bookkeeping throws leaves the dispatch claimed', async () => {
+  const staleDue = '2000-01-01 00:00:00';
+  let job = shellJob('approval-backlog-atomic', { approval_required: 1, max_pending_approvals: 1 });
+  job = updateJob(job.id, { next_run_at: staleDue });
+  createApproval(job.id, null, null);
+  const dispatch = enqueueDispatch(job.id, {
+    id: scheduledDispatchId(job.id, 'schedule', staleDue),
+    kind: 'schedule',
+    scheduled_for: staleDue,
+  });
+  const deps = {
+    ...approvalDeps(),
+    advanceNextRun: () => { throw new Error('synthetic schedule failure'); },
+  };
+
+  await assert.rejects(prepareDispatch(getJob(job.id), { dispatchRecord: dispatch }, deps), /synthetic schedule failure/);
+  assert.equal(getDispatch(dispatch.id).status, 'claimed', 'the cancel rolled back with the bookkeeping');
+  assert.equal(getJob(job.id).next_run_at, staleDue);
 });
 
 // -- review A6: agent-facing idempotency key --------------------------------
@@ -262,6 +351,14 @@ test('A6: retries and replays show the agent the original occurrence key', () =>
   assert.equal(resolveAgentIdempotencyKey(getRun(replay.id), getRun), 'occurrence-key');
   // The ledger key itself stays fresh.
   assert.equal(getRun(replay.id).idempotency_key, 'replay-ledger-2');
+});
+
+test('A6: a long replay chain still resolves to the original occurrence key', () => {
+  const runs = { r0: { id: 'r0', idempotency_key: 'occurrence-key', retry_of: null } };
+  for (let i = 1; i <= 60; i += 1) {
+    runs[`r${i}`] = { id: `r${i}`, idempotency_key: `ledger-${i}`, retry_of: `r${i - 1}` };
+  }
+  assert.equal(resolveAgentIdempotencyKey(runs.r60, id => runs[id]), 'occurrence-key');
 });
 
 test('A6: the agent key falls back safely on missing or cyclic lineage', () => {

@@ -1290,7 +1290,7 @@ A running agent can create new jobs on the fly by sending a `spawn` message:
 }
 ```
 
-The dispatcher picks the message up on its next message pass (`SCHEDULER_MESSAGE_DELIVERY_MS`). Without `schedule_cron`, the spawned job is a one-shot `at` job due immediately, and it is deleted after it runs unless the body sets `"delete_after_run": false`. With `schedule_cron`, it is a recurring root job that also runs once immediately. A spawned job is a standalone job, not a child of the sender. If the request cannot become a job (bad JSON, no `payload_message`, or a spec that fails job validation), the message is marked `failed` and the reason is stored in its `last_error`.
+The dispatcher picks the message up on its next message pass (`SCHEDULER_MESSAGE_DELIVERY_MS`). Without `schedule_cron`, the spawned job is a one-shot `at` job due immediately, and it is deleted after it runs unless the body sets `"delete_after_run": false`. With `schedule_cron` (a cron expression string), it is a recurring root job that also runs once immediately, and it is kept after it runs unless the body sets `"delete_after_run": true`. A spawned job is a standalone job, not a child of the sender. If the request cannot become a job (bad JSON, no `payload_message`, a `schedule_cron` that is not a string, or a spec that fails job validation), the message is marked `failed` and the reason is stored in its `last_error`.
 
 ### Visualizing Chains
 

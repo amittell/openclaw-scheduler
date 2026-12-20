@@ -138,9 +138,10 @@ export function guardTimerCallback(name, fn, log) {
  * at-least-once replay gets a fresh ledger key so it can claim the ledger
  * again, but the agent must see the key of the original occurrence, or it
  * can never recognise that it already handled this execution. Walk the
- * retry_of chain back to the oldest run that has a key.
+ * whole retry_of chain back to the oldest run that has a key; crash replay
+ * chains have no length limit, and the `seen` set stops a cycle.
  */
-export function resolveAgentIdempotencyKey(run, getRunById, maxDepth = 50) {
+export function resolveAgentIdempotencyKey(run, getRunById, maxDepth = Infinity) {
   if (!run?.idempotency_key) return null;
   let key = run.idempotency_key;
   let current = run;

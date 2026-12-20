@@ -328,8 +328,9 @@ function isTransientSqliteError(err) {
  * Turn pending `spawn` messages into jobs. A spawn without `schedule_cron`
  * becomes a one-shot `at` job due now (deleted after it runs, by default);
  * a spawn with `schedule_cron` becomes a recurring root cron job that also
- * fires once now. A request that cannot become a job is marked `failed` with
- * the reason in `last_error`, never `delivered`.
+ * fires once now (kept unless `delete_after_run` is true). A request that
+ * cannot become a job is marked `failed` with the reason in `last_error`,
+ * never `delivered`.
  */
 export function processSpawnMessages({
   log,
@@ -402,7 +403,20 @@ export function processSpawnMessages({
       deliveryMode = 'none';
     }
 
+    // An omitted schedule (absent, null or blank) means a one-shot job. A
+    // schedule of any other type is malformed: reject it rather than run the
+    // payload immediately as a one-shot.
+    if (spec.schedule_cron != null && typeof spec.schedule_cron !== 'string') {
+      const reason = 'Spawn request rejected: schedule_cron must be a cron expression string';
+      log('error', reason, { msgId: msg.id, fromAgent: msg.from_agent });
+      markFailed(msg, reason);
+      result.failed += 1;
+      continue;
+    }
     const recurring = typeof spec.schedule_cron === 'string' && spec.schedule_cron.trim() !== '';
+    // One-shot spawns are deleted after they run unless the body says
+    // otherwise; a recurring spawn is kept unless the body asks for deletion.
+    const deleteAfterRun = recurring ? spec.delete_after_run === true : spec.delete_after_run !== false;
     const runAt = sqliteNow(-1000);
     try {
       // Job creation and the message ack share one transaction, so a crash
@@ -424,7 +438,7 @@ export function processSpawnMessages({
           delivery_to: spec.delivery_to,
           delivery_opt_out_reason: spec.delivery_opt_out_reason
             || (deliveryMode === 'none' ? 'spawned-child' : null),
-          delete_after_run: spec.delete_after_run !== false ? 1 : 0,
+          delete_after_run: deleteAfterRun ? 1 : 0,
           enabled: true,
           run_timeout_ms: spec.run_timeout_ms || 300_000,
           origin: spec.origin || 'system',
