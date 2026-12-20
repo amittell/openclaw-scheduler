@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import { basename } from 'path';
+import { shouldStripInheritedEnvironmentKey } from './governance.js';
 
 export const DEFAULT_MAX_BUFFER = 64 * 1024 * 1024;
 
@@ -42,13 +43,21 @@ function copyDefinedEnv(source, target, predicate = () => true) {
   }
 }
 
-export function buildShellEnvironment(env = null, policy = 'inherit') {
+/**
+ * Build the child environment for a shell command.
+ *
+ * `inherit` copies the dispatcher environment minus the secrets governance
+ * strips (gateway token, OPENCLAW_/SCHEDULER_/DISPATCH_/COORD_ keys, GH_TOKEN,
+ * cloud keys). `env` is laid on top, so a caller (governance) can still pass
+ * deliberately materialized credentials. The default is `minimal`.
+ */
+export function buildShellEnvironment(env = null, policy = 'minimal') {
   if (!['minimal', 'inherit'].includes(policy)) {
     throw new Error('envPolicy must be one of: minimal, inherit');
   }
   const result = {};
   if (policy === 'inherit') {
-    copyDefinedEnv(process.env, result);
+    copyDefinedEnv(process.env, result, key => !shouldStripInheritedEnvironmentKey(key));
   } else {
     copyDefinedEnv(
       process.env,
@@ -355,7 +364,7 @@ export function runShellCommand(cmd, timeoutMs = 300_000, env = null, options = 
     try {
       child = spawn(shell, shellArgs(shell, cmd), {
         cwd: options.cwd,
-        env: buildShellEnvironment(env, options.envPolicy || 'inherit'),
+        env: buildShellEnvironment(env, options.envPolicy || 'minimal'),
         detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: [stdin === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
