@@ -322,8 +322,11 @@ const NON_AGENT_SPAWN_RECIPIENTS = new Set(['scheduler', 'broadcast']);
 // that sets one is rejected rather than run without that safeguard.
 const UNSUPPORTED_SPAWN_DECLARATION_PREFIXES = [
   'approval_', 'contract_', 'identity', 'authorization', 'evidence', 'execution_', 'verify_',
+  'handoff_',
 ];
-const UNSUPPORTED_SPAWN_DECLARATIONS = new Set(['child_credential_policy', 'shell_env_policy']);
+const UNSUPPORTED_SPAWN_DECLARATIONS = new Set([
+  'child_credential_policy', 'shell_env_policy', 'effective_task_hash',
+]);
 
 function unsupportedSpawnDeclarations(spec) {
   return Object.keys(spec).filter(key => (

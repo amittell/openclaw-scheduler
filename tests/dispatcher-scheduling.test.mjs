@@ -209,16 +209,22 @@ test('A3: a spawn that declares a security setting it cannot carry is failed, no
   const approval = sendSpawn({ name: 'needs approval', payload_message: 'x', session_target: 'shell', approval_required: true });
   const network = sendSpawn({ name: 'no network', payload_message: 'x', contract_network: 'none' });
   const paths = sendSpawn({ name: 'path limited', payload_message: 'x', contract_allowed_paths: '["/tmp"]' });
+  const handoff = sendSpawn({ name: 'handoff v4', payload_message: 'x', handoff_version: 4 });
   const plain = sendSpawn({ name: 'plain spawn', payload_message: 'x', approval_required: false });
   const { deps } = spawnDeps();
-  assert.deepEqual(processSpawnMessages(deps), { spawned: 1, failed: 3, deferred: 0 });
-  for (const [msg, field] of [[approval, 'approval_required'], [network, 'contract_network'], [paths, 'contract_allowed_paths']]) {
+  assert.deepEqual(processSpawnMessages(deps), { spawned: 1, failed: 4, deferred: 0 });
+  for (const [msg, field] of [
+    [approval, 'approval_required'],
+    [network, 'contract_network'],
+    [paths, 'contract_allowed_paths'],
+    [handoff, 'handoff_version'],
+  ]) {
     const stored = getMessage(msg.id);
     assert.equal(stored.status, 'failed');
     assert.match(stored.last_error, new RegExp(`spawn does not support ${field}`));
   }
   assert.equal(
-    getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name IN ('needs approval', 'no network', 'path limited')").get().c,
+    getDb().prepare("SELECT COUNT(*) AS c FROM jobs WHERE name IN ('needs approval', 'no network', 'path limited', 'handoff v4')").get().c,
     0,
     'no job runs without the safeguard it asked for',
   );
