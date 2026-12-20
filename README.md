@@ -719,12 +719,14 @@ Scheduler tick (every 10s)
 advances only when a run finishes, and then to the next cron fire after the
 current time. Occurrences that fall due while the job's run is still active do
 not start extra runs and are not caught up afterwards: a 10-minute run of a
-`*/1 * * * *` job produces one run, not ten. `overlap_policy` therefore never
-applies to a job's own cron occurrences. It decides what happens when another
-dispatch of the same job arrives while a run is active (a manual `jobs run`, a
-workflow-chain trigger, or a retry): `skip` drops it, `allow` starts a
-concurrent run, and `queue` defers it until the active run completes (up to
-`max_queued_dispatches`).
+`*/1 * * * *` job produces one run, not ten. `overlap_policy` therefore does
+not apply between a job's cron run and its own later occurrences. It decides
+what happens when a dispatch of the job arrives while another run of the same
+job is active: a manual `jobs run`, a workflow-chain trigger, a retry, or a
+scheduled cron dispatch that falls due while a manual or triggered run is still
+active. `skip` drops that dispatch (a skipped cron dispatch advances
+`next_run_at`), `allow` starts a concurrent run, and `queue` defers it until
+the active run completes (up to `max_queued_dispatches`).
 
 ### Main Session Jobs
 
