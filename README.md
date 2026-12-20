@@ -1447,7 +1447,10 @@ staged copy is owner-only (`0600`). A snapshot, rollup or restore that fails
 it at `error` level. Backups are switched off automatically only when `mc`
 itself is missing (exit code 3). `restore` refuses to run while a dispatcher
 holds its lease on the database; stop the service, restore, then start it.
-The current database is kept as `scheduler.db.pre-restore.<timestamp>`.
+The current database is kept as `scheduler.db.pre-restore.<timestamp>`. If the
+current database is too damaged for its lease to be read, stop the service and
+run `node backup.js restore --force`; the damaged files are then archived
+as they are.
 
 **Configuration via environment:**
 

@@ -2,7 +2,7 @@ import './isolate-environment.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -35,14 +35,14 @@ function fakeMcDir(name, script) {
   return dir;
 }
 
-function runBackup(args, { path, staging = join(tempRoot, 'staging') } = {}) {
+function runBackup(args, { path, staging = join(tempRoot, 'staging'), db = schedulerDb } = {}) {
   return spawnSync(process.execPath, [backupScript, ...args], {
     encoding: 'utf8',
     timeout: 60_000,
     env: {
       ...process.env,
       PATH: path,
-      SCHEDULER_DB: schedulerDb,
+      SCHEDULER_DB: db,
       SCHEDULER_BACKUP_STAGING_DIR: staging,
     },
   });
@@ -159,4 +159,87 @@ test('restore refuses while the dispatcher lease is held and never touches the D
     readdirSync(tempRoot).some(name => name.startsWith('scheduler.db.pre-restore.')),
     false,
   );
+});
+
+function markerDb(path, value, { leases = false, jobs = false } = {}) {
+  const db = new Database(path);
+  db.pragma('journal_mode = WAL');
+  db.exec('CREATE TABLE marker (v TEXT)');
+  db.prepare('INSERT INTO marker (v) VALUES (?)').run(value);
+  if (jobs) db.exec("CREATE TABLE jobs (id TEXT); INSERT INTO jobs VALUES ('a'), ('b')");
+  if (leases) {
+    db.exec(`CREATE TABLE dispatcher_leases (
+      name TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL,
+      acquired_at TEXT NOT NULL, renewed_at TEXT NOT NULL, expires_at TEXT NOT NULL
+    )`);
+  }
+  db.close();
+}
+
+function readMarker(path) {
+  const db = new Database(path, { readonly: true, fileMustExist: true });
+  try { return db.prepare('SELECT v FROM marker').get().v; } finally { db.close(); }
+}
+
+// A stub MinIO bucket holding one rollup, plus a stub sqlite3 for the
+// download check, so restore runs end to end without network or binaries.
+function servingBin(name, fixture, callLog) {
+  const dir = fakeMcDir(name, [
+    `echo "$@" >> '${callLog}'`,
+    'case "$1" in',
+    '  ls)',
+    '    case "$2" in',
+    `      */rollups/) echo '{"key":"2026-12-19/"}' ;;`,
+    `      */rollups/2026-12-19/) echo '{"key":"10.db"}' ;;`,
+    '      *) exit 1 ;;',
+    '    esac ;;',
+    `  cp) /bin/cp '${fixture}' "$3" ;;`,
+    '  *) exit 1 ;;',
+    'esac',
+  ].join('\n'));
+  const sqlite = join(dir, 'sqlite3');
+  writeFileSync(sqlite, '#!/bin/sh\necho 2\n');
+  chmodSync(sqlite, 0o755);
+  return dir;
+}
+
+test('restore swaps in the backup owner-only and keeps a pre-restore copy', posixOnly, () => {
+  const target = join(tempRoot, 'restore-target.db');
+  const fixture = join(tempRoot, 'restore-fixture.db');
+  markerDb(target, 'before restore', { leases: true });
+  markerDb(fixture, 'from backup', { jobs: true });
+  const callLog = join(tempRoot, 'restore-ok-calls.log');
+
+  const run = runBackup(['restore'], { path: servingBin('bin-restore-ok', fixture, callLog), db: target });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(readMarker(target), 'from backup');
+  assert.equal(statSync(target).mode & 0o777, 0o600);
+  assert.equal(existsSync(`${target}.restore-tmp`), false);
+  const preRestore = readdirSync(tempRoot).filter(name => name.startsWith('restore-target.db.pre-restore.'));
+  assert.equal(preRestore.length, 1, preRestore.join(','));
+  assert.equal(readMarker(join(tempRoot, preRestore[0])), 'before restore');
+  assert.equal(statSync(join(tempRoot, preRestore[0])).mode & 0o777, 0o600);
+});
+
+test('restore over a damaged database needs --force and then keeps the raw files', posixOnly, () => {
+  const target = join(tempRoot, 'damaged.db');
+  const damaged = Buffer.from('this is not a sqlite database\n'.repeat(200));
+  writeFileSync(target, damaged);
+  const fixture = join(tempRoot, 'damaged-fixture.db');
+  markerDb(fixture, 'from backup', { jobs: true });
+
+  const refusedLog = join(tempRoot, 'damaged-refused-calls.log');
+  const refused = runBackup(['restore'], { path: servingBin('bin-damaged-refused', fixture, refusedLog), db: target });
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /Cannot read the dispatcher lease .*restore --force/);
+  assert.equal(existsSync(refusedLog), false, 'nothing is listed or downloaded without --force');
+  assert.deepEqual(readFileSync(target), damaged);
+
+  const forcedLog = join(tempRoot, 'damaged-forced-calls.log');
+  const forced = runBackup(['restore', '--force'], { path: servingBin('bin-damaged-forced', fixture, forcedLog), db: target });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.equal(readMarker(target), 'from backup');
+  const preRestore = readdirSync(tempRoot).filter(name => /^damaged\.db\.pre-restore\.\d+$/.test(name));
+  assert.equal(preRestore.length, 1);
+  assert.deepEqual(readFileSync(join(tempRoot, preRestore[0])), damaged, 'the damaged file is archived as-is');
 });

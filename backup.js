@@ -23,7 +23,8 @@
  * Usage:
  *   node backup.js snapshot     # Ship current DB
  *   node backup.js rollup       # Hourly rollup + prune old snapshots
- *   node backup.js restore      # Restore from latest
+ *   node backup.js restore      # Restore from latest (refuses while the dispatcher runs)
+ *   node backup.js restore --force  # Restore over a damaged DB whose lease cannot be read
  *   node backup.js status       # Show backup stats
  */
 
@@ -36,7 +37,12 @@ import { join } from 'path';
 import { homedir } from 'os';
 import { closeDb, setDbPath } from './db.js';
 import { resolveBackupStagingDir, resolveSchedulerDbPath } from './paths.js';
-import { acquireDispatcherLease, getDispatcherLease, releaseDispatcherLease } from './runtime-lease.js';
+import {
+  acquireDispatcherLease,
+  getDispatcherLease,
+  releaseDispatcherLease,
+  renewDispatcherLease,
+} from './runtime-lease.js';
 
 const DB_PATH = resolveSchedulerDbPath({ env: process.env });
 const STAGING_DIR = resolveBackupStagingDir(process.env);
@@ -160,6 +166,12 @@ function ensureStagingDir() {
   }
 }
 
+// Per-invocation staging names: a manual backup and the dispatcher's can
+// overlap, and neither may delete or overwrite the other's staged file.
+function stagingName(kind) {
+  return `scheduler-${kind}-${process.pid}-${Date.now()}.db`;
+}
+
 function requireDb() {
   if (!existsSync(DB_PATH)) throw new BackupError(`DB not found: ${DB_PATH}`, 'DB_NOT_FOUND');
 }
@@ -187,7 +199,7 @@ function snapshot() {
   const d = now();
   const dateStr = d.toISOString().slice(0, 10);
   const timeStr = `${String(d.getUTCHours()).padStart(2, '0')}-${String(d.getUTCMinutes()).padStart(2, '0')}`;
-  return shipSnapshot('scheduler-snapshot.db', mcPath(`snapshots/${dateStr}/${timeStr}.db`), 'snapshot');
+  return shipSnapshot(stagingName('snapshot'), mcPath(`snapshots/${dateStr}/${timeStr}.db`), 'snapshot');
 }
 
 // -- Rollup (hourly) -----------------------------------------
@@ -196,7 +208,7 @@ function rollup() {
   const dateStr = d.toISOString().slice(0, 10);
   const hourStr = String(d.getUTCHours()).padStart(2, '0');
   // Throws before pruning when the upload fails, so the only copies are kept.
-  const result = shipSnapshot('scheduler-rollup.db', mcPath(`rollups/${dateStr}/${hourStr}.db`), 'rollup');
+  const result = shipSnapshot(stagingName('rollup'), mcPath(`rollups/${dateStr}/${hourStr}.db`), 'rollup');
   pruneSnapshots();
   pruneRollups();
   return result;
@@ -255,7 +267,7 @@ function pruneRollups() {
  * dispatcher holds the lease. Returns a release function, or null when the DB
  * predates the lease table.
  */
-export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000 } = {}) {
+export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000, force = false } = {}) {
   setDbPath(dbPath);
   const ownerId = `backup-restore:${process.pid}:${Date.now()}`;
   let lease;
@@ -264,7 +276,19 @@ export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000 } = 
   } catch (err) {
     closeDb();
     if (/no such table/i.test(err.message)) return null;
-    throw err;
+    // A damaged database is exactly when a restore is needed, but then the
+    // lease cannot be read. Require the operator to confirm the service is
+    // stopped instead of guessing.
+    if (force) {
+      log('warn', `Cannot read the dispatcher lease (${err.message}); continuing because --force was given`);
+      return null;
+    }
+    throw new BackupError(
+      `Cannot read the dispatcher lease (${err.message}). If the database is damaged, stop the scheduler `
+      + 'service and re-run: node backup.js restore --force',
+      'LEASE_CHECK_FAILED',
+      { cause: err },
+    );
   }
   if (!lease) {
     const holder = getDispatcherLease(DISPATCHER_LEASE_NAME);
@@ -276,9 +300,16 @@ export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000 } = 
     );
   }
   return {
-    // Close the connection but keep the lease, so no dispatcher can start
+    // Re-check and extend the lease right before the destructive steps, then
+    // close the connection but keep the lease, so no dispatcher can start
     // before the file is swapped (the restored file replaces the lease row).
-    close() { closeDb(); },
+    confirmAndClose() {
+      const renewed = renewDispatcherLease(DISPATCHER_LEASE_NAME, ownerId, lease.fencing_token, ttlMs);
+      closeDb();
+      if (!renewed) {
+        throw new BackupError('Restore lost the dispatcher lease before replacing the DB; nothing was replaced', 'LEASE_LOST');
+      }
+    },
     // Give the lease back after a restore that did not replace the DB.
     release() {
       try {
@@ -290,14 +321,14 @@ export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000 } = 
   };
 }
 
-function restore() {
+function restore({ force = false } = {}) {
   // Refuse before touching anything while a dispatcher is running against
   // this DB; replacing the file under it corrupts or loses data.
-  const lease = existsSync(DB_PATH) ? holdDispatcherLeaseForRestore(DB_PATH) : null;
+  const lease = existsSync(DB_PATH) ? holdDispatcherLeaseForRestore(DB_PATH, { force }) : null;
   let replaced = false;
   try {
     return restoreLatest({
-      beforeReplace: () => lease?.close(),
+      beforeReplace: () => lease?.confirmAndClose(),
       afterReplace: () => { replaced = true; },
     });
   } finally {
@@ -367,6 +398,7 @@ function restoreLatest({ beforeReplace, afterReplace } = {}) {
   if (dlResult === null) {
     throw new BackupError('Download failed', 'RESTORE_DOWNLOAD_FAILED');
   }
+  if (process.platform !== 'win32') chmodSync(downloadPath, 0o600);
 
   // Verify the downloaded DB
   if (!hasSqlite3()) {
@@ -380,17 +412,35 @@ function restoreLatest({ beforeReplace, afterReplace } = {}) {
   // Keep a consistent copy of the current DB (dispatcher is stopped: we hold its lease)
   if (existsSync(DB_PATH)) {
     const backupPath = `${DB_PATH}.pre-restore.${Date.now()}`;
-    createConsistentSnapshot(DB_PATH, backupPath);
+    try {
+      createConsistentSnapshot(DB_PATH, backupPath);
+    } catch (err) {
+      // A damaged DB cannot be vacuumed. The dispatcher is stopped (lease
+      // held, or --force), so keep the raw files instead of blocking recovery.
+      log('warn', `${err.message}; keeping a raw copy of the current files instead`);
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (!existsSync(`${DB_PATH}${suffix}`)) continue;
+        copyFileSync(`${DB_PATH}${suffix}`, `${backupPath}${suffix}`);
+        if (process.platform !== 'win32') chmodSync(`${backupPath}${suffix}`, 0o600);
+      }
+    }
     log('info', `Current DB backed up to ${backupPath}`);
   }
 
-  beforeReplace?.();
-
-  // Replace atomically, then drop the old WAL/SHM so they are not replayed
-  // onto the restored file.
+  // Stage the replacement next to the DB first (the download is already
+  // 0600, so the copy is created owner-only), then re-check the lease, drop
+  // the old WAL/SHM so they are not replayed onto the restored file, and
+  // swap atomically. Everything committed before this point is in the
+  // pre-restore copy above.
   const replacement = `${DB_PATH}.restore-tmp`;
   copyFileSync(downloadPath, replacement);
   if (process.platform !== 'win32') chmodSync(replacement, 0o600);
+  try {
+    beforeReplace?.();
+  } catch (err) {
+    try { unlinkSync(replacement); } catch {}
+    throw err;
+  }
   try { unlinkSync(`${DB_PATH}-wal`); } catch {}
   try { unlinkSync(`${DB_PATH}-shm`); } catch {}
   renameSync(replacement, DB_PATH);
@@ -452,7 +502,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     switch (command) {
       case 'snapshot': snapshot(); break;
       case 'rollup': rollup(); break;
-      case 'restore': restore(); break;
+      case 'restore': restore({ force: process.argv.includes('--force') }); break;
       case 'status': status(); break;
       case 'prune': pruneSnapshots(); pruneRollups(); break;
       default:
