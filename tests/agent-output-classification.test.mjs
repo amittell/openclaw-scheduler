@@ -1,10 +1,15 @@
 import './isolate-environment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { executeAgent } from '../dispatcher-strategies.js';
 import { detectTransientError, detectTransientReply, matchesSentinel } from '../dispatcher-utils.js';
-import { formatMessageForDelivery } from '../scripts/inbox-consumer.mjs';
+import { drainDeliveryOutbox, formatMessageForDelivery } from '../scripts/inbox-consumer.mjs';
+import { closeDb, getDb, initDb, setDbPath } from '../db.js';
+import { enqueueMultipartDelivery } from '../delivery-outbox.js';
 
 // Review M5 / dispatcher-core finding 4: a completed agent turn whose report
 // mentions "API error" or "rate limit" was classified as a transient failure,
@@ -170,3 +175,82 @@ test('delivery formatting keeps the failed-shell header and cleans the output un
     '[2026-12-19 07:00:02] WARN exchange API returned 503',
   ].join('\n'));
 });
+
+const formattedBody = (body, opts) => {
+  const formatted = formatMessageForDelivery({ body, subject: 'settle', created_at: null }, opts);
+  return formatted.slice(formatted.indexOf('\n\n') + 2);
+};
+
+test('delivery formatting cleans a multipart shell body behind its part prefix', () => {
+  assert.equal(formattedBody([
+    '[1/2] stdout:',
+    '[2026-12-19 07:00:00] INFO === Auto-Settle starting ===',
+    'Settled 3 bets',
+  ].join('\n')), '[1/2] Settled 3 bets');
+  assert.equal(formattedBody([
+    '[1/2] \u26a0\ufe0f Shell job failed: nightly settle',
+    '',
+    'stdout:',
+    '[2026-12-19 07:00:00] INFO === Auto-Settle starting ===',
+    'Settlement aborted',
+  ].join('\n')), '[1/2] \u26a0\ufe0f Shell job failed: nightly settle\n\nSettlement aborted');
+
+  const laterPart = [
+    '[2/2] [2026-12-19 07:00:01] INFO still settling',
+    'Balance: 42',
+    '[2026-12-19 07:00:02] DEBUG raw response elided',
+  ].join('\n');
+  assert.equal(formattedBody(laterPart), laterPart, 'a later part alone is not known to be shell output');
+  assert.equal(formattedBody(laterPart, { shellOutput: true }), '[2/2] Balance: 42');
+});
+
+test('the inbox consumer cleans every part of a multipart shell delivery and no part of an agent report', async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'scheduler-multipart-clean-'));
+  t.after(() => {
+    closeDb();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  setDbPath(join(tempDir, 'scheduler.db'));
+  await initDb();
+
+  const lines = [];
+  for (let i = 0; i < 120; i += 1) {
+    lines.push(`[2026-12-19 07:00:00] INFO settling market ${i}`);
+    lines.push(`result line ${i}`);
+  }
+  const shell = enqueueMultipartDelivery({
+    channel: 'telegram',
+    target: 'chat-shell-multipart',
+    body: `stdout:\n${lines.join('\n')}`,
+    idempotencyKey: 'multipart-shell-clean',
+  });
+  const report = enqueueMultipartDelivery({
+    channel: 'telegram',
+    target: 'chat-agent-multipart',
+    body: lines.join('\n'),
+    idempotencyKey: 'multipart-agent-report',
+  });
+  assert.ok(shell.partCount > 1);
+  assert.ok(report.partCount > 1);
+
+  const calls = [];
+  const outcome = await drainDeliveryOutbox(getDb(), {
+    limit: 20,
+    brand: 'Scheduler',
+    interDeliveryDelayMs: 0,
+    async deliverText(channel, target, text) { calls.push({ target, text }); },
+  });
+  assert.equal(outcome.delivered, shell.partCount + report.partCount);
+
+  const shellTexts = calls.filter(call => call.target === 'chat-shell-multipart').map(call => call.text);
+  assert.equal(shellTexts.length, shell.partCount);
+  for (const text of shellTexts) {
+    assert.doesNotMatch(text, /\] INFO /, 'no part keeps timestamped INFO noise');
+  }
+  assert.match(shellTexts.join('\n'), /result line 119/);
+
+  const reportTexts = calls.filter(call => call.target === 'chat-agent-multipart').map(call => call.text);
+  assert.equal(reportTexts.length, report.partCount);
+  assert.ok(reportTexts.every(text => /\] INFO /.test(text)), 'an unlabelled report is left as written');
+});
+
