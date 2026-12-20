@@ -61,12 +61,12 @@ export interface JobSpec {
   /**
    * Declarative tool grants for the job's agent turn. Input: non-empty array
    * of tool names (1-32 unique entries, up to 128 characters each) or null
-   * to clear; duplicates collapse. Persisted as a canonical JSON string, so
-   * persisted records read back the JSON string (null when unset). The
-   * scheduler declares the requirement to the agent in its prompt; it is not
-   * enforced at the Gateway. Agent jobs only; not supported for handoff v4.
+   * to clear; duplicates collapse. A string is NOT accepted as input; see
+   * JobRecord for the persisted canonical JSON string. The scheduler declares
+   * the requirement to the agent in its prompt; it is not enforced at the
+   * Gateway. Agent jobs only; not supported for handoff v4.
    */
-  payload_tools?: string[] | string | null;
+  payload_tools?: string[] | null;
   payload_scope?: 'own' | 'global';
   execution_intent?: 'execute' | 'plan' | 'fire-and-forget';
   execution_read_only?: number | boolean;
@@ -223,6 +223,8 @@ export interface JobRecord extends JobSpec {
   ttl_hours: number | null;
   auth_profile: string | null;
   delivery_opt_out_reason: string | null;
+  /** Persisted form of the tool grant: canonical JSON string when set, null when unset. */
+  payload_tools?: string | null;
 
   // Scheduling state (denormalized)
   next_run_at?: string | null;
