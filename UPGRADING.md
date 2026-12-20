@@ -202,12 +202,20 @@ The first start adds the nullable column `jobs.payload_tools`. Existing jobs
 read `NULL` and dispatch exactly as before; `jobs update` changes the grant
 in place, so a job never has to be deleted and re-added to change its
 declared tools. The schema version stays 31, so a rollback to an older
-release still opens the database; that release ignores the column. On
-rollback, approvals created while a job declared tools can hash differently
-than the older binding code expects and may be rejected as binding
-mismatches; the safe rollback order is to clear `payload_tools` (set it to
-`null` with `jobs update`) before rolling back, or re-approve any pending
-approval after the rollback.
+release still opens the database; that release ignores the column for
+dispatch. Approvals are the exception. The older release's approval-binding
+code hashes every column on a job row, so after a rollback it includes
+`payload_tools: null` for every job, while this release leaves a NULL
+`payload_tools` out of the hash. Every approval that is still pending at
+rollback time, for any job that is not a handoff v4 job, then fails as a
+binding mismatch, whether or not the job ever declared tools, and clearing
+`payload_tools` before the rollback does not prevent it. Approving such a
+request, or dispatching one that was already approved, cancels it with "Job
+execution contract changed", so that occurrence does not run. After rolling
+back, approve the job's next occurrence or start it again with
+`openclaw-scheduler jobs run <id>`. The same applies in reverse: an approval
+created on the older release after a rollback, while the column exists, is
+cancelled the same way on the next upgrade.
 
 ---
 
