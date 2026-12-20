@@ -314,7 +314,7 @@ export function enqueueDelivery(opts = {}) {
   const id = opts.id || randomUUID();
   const channel = requiredString(opts.channel, 'channel');
   const target = requiredString(opts.target ?? opts.delivery_to, 'target');
-  const body = requiredString(opts.body, 'body', { allowEmpty: true });
+  let body = requiredString(opts.body, 'body', { allowEmpty: true });
   const attachments = opts.attachments || [];
   if (!body.trim() && (!Array.isArray(attachments) || attachments.length === 0)) {
     throw new Error('body or at least one attachment is required');
@@ -374,6 +374,7 @@ export function enqueueDelivery(opts = {}) {
     completion_scope: completionScope,
   };
   const outerTransaction = db.inTransaction;
+  const skippedAttachments = [];
   const staged = stageDeliveryAttachments(id, attachments, {
     artifactsDir: opts.artifactsDir,
     dbPath: opts.dbPath || db.name,
@@ -381,7 +382,16 @@ export function enqueueDelivery(opts = {}) {
     maxCount: opts.maxAttachmentCount,
     maxTotalBytes: opts.maxTotalAttachmentBytes,
     persistFiles: false,
+    ...(opts.skipInvalidAttachments ? { onSkipped: skipped => skippedAttachments.push(skipped) } : {}),
   });
+  if (skippedAttachments.length > 0) {
+    // Deliver the text with a note rather than failing the whole delivery.
+    const notes = skippedAttachments
+      .map(skipped => `attachment ${skipped.name} skipped: ${skipped.reason}`)
+      .join('\n');
+    body = body.trim() ? `${body.trimEnd()}\n\n${notes}` : notes;
+    requested.body = body;
+  }
   let artifactsPersisted = false;
 
   try {

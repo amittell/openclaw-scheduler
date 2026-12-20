@@ -146,6 +146,7 @@ import {
   classifyPreExecutionAbort,
 } from './run-completion.js';
 import { drainDeliveryOutbox } from './scripts/inbox-consumer.mjs';
+import { buildPayloadToolsNote } from './payload-tools.js';
 
 // -- Idempotency Key Wrappers --------------------------------
 const generateIdempotencyKey = _genIdemKey;
@@ -926,6 +927,8 @@ function buildJobPrompt(job, run) {
       '[END SYSTEM NOTE]',
     );
   }
+  const payloadToolsNote = buildPayloadToolsNote(job);
+  if (payloadToolsNote) parts.push(`\n${payloadToolsNote}`);
 
   // Flush preamble for pre_compaction_flush jobs
   if (job.job_class === 'pre_compaction_flush') {

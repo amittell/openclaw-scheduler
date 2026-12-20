@@ -125,8 +125,8 @@ Queue:
   queue prune                        Prune old messages now
 
 Messages:
-  messages send --from <label> [--to <agent>] [--kind <kind>] [--channel <channel>] [--delivery-to <target>] --body "<text>"
-                                     Send a checkpoint/status message (kind defaults to 'status', to defaults to 'main'; channel/delivery-to override inbox-consumer defaults)
+  messages send --from <label> [--to <agent>] [--kind <kind>] [--channel <channel>] [--delivery-to <target>] (--body "<text>" | --body-file <path|->)
+                                     Send a checkpoint/status message (kind defaults to 'status', to defaults to 'main'; channel/delivery-to override inbox-consumer defaults; --body-file - reads the body from stdin)
   msg send <from> <to> <body>        Send a message (positional form)
   msg inbox <agent-id> [limit]       Get inbox (unread)
   msg team-inbox <team-id> [limit] [member-id] [task-id]  Get team mailbox
@@ -1001,11 +1001,26 @@ switch (command) {
         const mFrom = mFlags.from;
         const mTo   = mFlags.to   || 'main';
         const mKind = mFlags.kind || 'status';
-        const mBody = mFlags.body;
         const mChannel = mFlags.channel || null;
         const mDeliveryTo = mFlags['delivery-to'] || null;
-        if (!mFrom || !mBody) {
-          fail('Usage: messages send --from <label> [--to <agent>] [--kind <kind>] [--channel <channel>] [--delivery-to <target>] --body "<text>"');
+        const mUsage = 'Usage: messages send --from <label> [--to <agent>] [--kind <kind>] [--channel <channel>] [--delivery-to <target>] (--body "<text>" | --body-file <path|->)';
+        if (mFlags.body != null && mFlags['body-file'] != null) {
+          fail(`--body and --body-file are mutually exclusive. ${mUsage}`);
+        }
+        let mBody = mFlags.body;
+        if (typeof mFlags['body-file'] === 'string') {
+          // --body-file - reads stdin, so a body with quotes, $(...) or
+          // backticks reaches the queue verbatim instead of passing through a
+          // shell-quoted argument (review L6).
+          try {
+            mBody = readFileSync(mFlags['body-file'] === '-' ? 0 : mFlags['body-file'], 'utf8')
+              .replace(/\r?\n$/, '');
+          } catch (err) {
+            fail(`Could not read --body-file: ${err.message}`);
+          }
+        }
+        if (!mFrom || typeof mBody !== 'string' || !mBody.trim()) {
+          fail(mUsage);
         }
         const msg = sendMessage({
           from_agent: mFrom,

@@ -14,6 +14,7 @@ import { assertContainedPath, assertValidAgentId, assertValidSessionKey } from '
 import { resolveDispatchStateDir } from './dispatch/paths.mjs';
 import { normalizeAgentSelection } from './agent-selection.js';
 import { DELIVERY_FROM_MAX_LENGTH } from './delivery-from.js';
+import { normalizePayloadTools } from './payload-tools.js';
 import {
   assertValidHandoffArtifact,
   getHandoffArtifact,
@@ -414,6 +415,11 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
       normalized[key] = normalized[key] ? 1 : 0;
     }
   }
+  // payload_tools is accepted as an array of tool names and persisted as the
+  // canonical JSON string (null clears it), like the v0.2 TEXT JSON fields.
+  if ('payload_tools' in normalized) {
+    normalized.payload_tools = normalizePayloadTools(normalized.payload_tools);
+  }
   for (const key of [
     'delivery_channel',
     'delivery_to',
@@ -514,15 +520,15 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
     // the v4 contract carries it. The field stays at its current value for v4
     // jobs and 'llm' is refused with a descriptive error.
     //
-    // v32: the gate fires ONLY when the caller explicitly set 'llm' (raw input
-    // presence), never on the code default. Since v32 the default for non-v4
-    // jobs is 'llm' (unset means summarize), so basing the gate on the
-    // defaulted/merged value would reject every v4 create or update that does
-    // not mention the field. A v4 job that never sets the field keeps its
+    // Since 0.6.11 (no schema bump) the gate fires ONLY when the caller
+    // explicitly set 'llm' (raw input presence), never on the code default.
+    // Since 0.6.11 the default for non-v4 jobs is 'llm' (unset means
+    // summarize), so basing the gate on the defaulted/merged value would
+    // reject every v4 create or update that does not mention the field. A v4 job that never sets the field keeps its
     // stored 'none' (no summarization, no error); a v4 create or update that
     // explicitly passes 'llm' is still refused.
     //
-    // v32 (PR #91 finding): an explicit null is also refused for v4 jobs. A
+    // PR #91 finding: an explicit null is also refused for v4 jobs. A
     // null update is accepted and persisted as NULL, and the delivery-time
     // fallback treats a missing delivery_summary as 'llm'; without this gate
     // a v4 job could be flipped into summarization through that fallback,
@@ -547,6 +553,18 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
       throw Object.assign(
         new Error('delivery_from is not supported for handoff v4 jobs: the field is outside the v4 artifact binding contract'),
         { code: 'HANDOFF_V4_DELIVERY_FROM_UNSUPPORTED' },
+      );
+    }
+    // payload_tools is outside the v4 bound field set for the same reason as
+    // delivery_from above: a plain update must not change the execution
+    // contract behind the immutable artifact. Clearing it (null) is allowed;
+    // the note builder also ignores the field for v4 jobs.
+    const settingPayloadTools = 'payload_tools' in normalized
+      || Number(currentJob?.handoff_version || 0) !== 4;
+    if (settingPayloadTools && merged.payload_tools != null) {
+      throw Object.assign(
+        new Error('payload_tools is not supported for handoff v4 jobs: the field is outside the v4 artifact binding contract'),
+        { code: 'HANDOFF_V4_PAYLOAD_TOOLS_UNSUPPORTED' },
       );
     }
   } else if (
@@ -646,6 +664,12 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
   assertEnum('delivery_summary', merged.delivery_summary || 'none', VALID_DELIVERY_SUMMARY);
   if (mode === 'create' || 'delivery_from' in normalized) {
     assertDeliveryFrom(merged.delivery_from);
+  }
+  // Tool grants are an agent-turn declaration; a shell job has no tool surface
+  // to declare them for. This also fires when an update flips an agent job
+  // with a stored declaration to session_target 'shell'.
+  if (merged.payload_tools != null && (merged.session_target || 'isolated') === 'shell') {
+    throw new Error("payload_tools is only supported for agent jobs (session_target 'main' or 'isolated')");
   }
 
   // INSERT-only: enforce delivery_to for all non-exempt jobs.
@@ -1431,6 +1455,7 @@ export function createJob(opts) {
       id, name, enabled, schedule_kind, schedule_at, schedule_cron, schedule_tz,
       session_target, agent_id, payload_kind, payload_message,
       payload_model, payload_model_fallback, payload_thinking, payload_timeout_seconds,
+      payload_tools,
       execution_intent, execution_read_only, shell_env_policy,
       overlap_policy, run_timeout_ms, max_queued_dispatches, max_pending_approvals, max_trigger_fanout,
       delivery_mode, delivery_channel, delivery_to, delivery_summary, delivery_from,
@@ -1496,7 +1521,8 @@ export function createJob(opts) {
       ?, ?, ?,
       ?, ?,
       ?,
-      ?, ?, ?
+      ?, ?, ?,
+      ?
     )
   `);
 
@@ -1516,6 +1542,7 @@ export function createJob(opts) {
     normalized.payload_model_fallback || null,
     normalized.payload_thinking || null,
     normalized.payload_timeout_seconds ?? 120,
+    normalized.payload_tools ?? null,
     normalized.execution_intent || 'execute',
     normalized.execution_read_only ? 1 : 0,
     normalized.shell_env_policy || 'minimal',
@@ -1527,7 +1554,7 @@ export function createJob(opts) {
     normalized.delivery_mode || 'announce',
     normalized.delivery_channel || null,
     normalized.delivery_to || null,
-    // v32: summarize long delivery bodies by default. The default lives at
+    // Since 0.6.11 (no schema bump): summarize long delivery bodies by default. The default lives at
     // write time (this INSERT), not as a DB migration: a non-v4 job that never
     // sets delivery_summary stores 'llm', while pre-existing rows that stored
     // 'none' under the old default keep it — a stored 'none' is always the
@@ -1677,6 +1704,7 @@ export function updateJob(id, patch) {
     'name', 'enabled', 'schedule_kind', 'schedule_at', 'schedule_cron', 'schedule_tz',
     'session_target', 'agent_id', 'payload_kind', 'payload_message',
     'payload_model', 'payload_model_fallback', 'payload_thinking', 'payload_timeout_seconds',
+    'payload_tools',
     'execution_intent', 'execution_read_only', 'shell_env_policy',
     'overlap_policy', 'run_timeout_ms', 'max_queued_dispatches', 'max_pending_approvals', 'max_trigger_fanout',
     'delivery_mode', 'delivery_channel', 'delivery_to',
