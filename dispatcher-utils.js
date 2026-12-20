@@ -1,3 +1,8 @@
+// The scheduler gateway client's error envelope around OpenClaw core's
+// provider-failover strings (see the comment at its use in
+// TRANSIENT_ERROR_PATTERNS below).
+const GATEWAY_ERROR_ENVELOPE_PATTERN = /\bchat\s+completions\s+(?:stream\s+error|failed(?:\s*\(\d{3}\))?)[\s:]*.*\bupstream\s+provider\s+(?:timeout|error|overloaded)\b/i;
+
 const TRANSIENT_ERROR_PATTERNS = [
   /\btemporarily overloaded\b/i,
   /\bservice\s+(?:is\s+)?unavailable\b/i,
@@ -38,7 +43,7 @@ const TRANSIENT_ERROR_PATTERNS = [
   // unflagged; verified 0 false-positives across all 1,740 historical ok-run
   // summaries in the prod scheduler DB, and it matches all three distinct prod
   // error strings recorded on 2026-09-09 (stream + 408 + 504 envelopes).
-  /\bchat\s+completions\s+(?:stream\s+error|failed(?:\s*\(\d{3}\))?)[\s:]*.*\bupstream\s+provider\s+(?:timeout|error|overloaded)\b/i,
+  GATEWAY_ERROR_ENVELOPE_PATTERN,
 ];
 
 const DRAIN_PATTERNS = [
@@ -97,6 +102,60 @@ export function detectTransientError(content) {
   // without being actual errors -- checking more would cause false positives.
   const testStr = trimmed.length > 500 ? trimmed.slice(0, 500) : trimmed;
   return TRANSIENT_ERROR_PATTERNS.some(pattern => pattern.test(testStr));
+}
+
+// A completed agent turn is classified as a transient failure only when its
+// reply is the gateway's own error envelope or, as a whole, a short provider
+// error notice (OpenClaw can return "The AI service is temporarily
+// overloaded..." as the reply text of a failed turn). Report prose that merely
+// mentions these words ("API error rate is 0.1%", "no rate limits hit") is the
+// agent's real answer and must stay `ok`: classifying it as an error re-ran
+// the job, sent a soft-failure delivery and bumped consecutive_errors.
+// Thrown transport errors keep going through detectTransientError().
+const REPLY_NOTICE_MAX_CHARS = 300;
+// A transient phrase preceded by a negation/quantifier ("no rate limits",
+// "zero API errors") reports on the absence of a failure.
+const REPORT_CONTEXT_BEFORE = /\b(?:no|zero|without|never|any|none|0)\s+(?:[\w-]+\s+){0,2}$/i;
+// A transient phrase followed by a metric or setting noun, or by a verb that
+// reports a value or a change ("API error rate is 0.1%", "the rate limit is
+// 100/min", "API timeout was raised to 30s"), is the subject of a report
+// sentence, not a failure notice. A bare auxiliary is not enough: "Rate limit
+// has been exceeded" and "API error has occurred" are notices. "now" only
+// modifies the predicate ("is now 100/min" reports, "is now exceeded" does not).
+const REPORT_CONTEXT_AFTER = new RegExp([
+  '^\\s*(?:rates?|counts?|ratios?|budgets?|metrics?|dashboards?|alerts?|spikes?|trends?|graphs?',
+  '|headroom|usage|percent(?:ages?)?|levels?|thresholds?|settings?|configs?|configuration',
+  '|polic(?:y|ies)|handling|retries|fell|dropped|rose|remained|stayed)\\b',
+  '|^\\s*(?:is|are|was|were|has\\s+been|have\\s+been|had\\s+been)\\s+(?:now\\s+)?(?:\\d',
+  '|(?:set|raised|lowered|increased|decreased|configured|changed|updated|at|about|around',
+  '|under|below|above|within|fine|ok|normal|healthy|stable|unchanged|low|high|zero|none)\\b)',
+].join(''), 'i');
+
+function hasNoticeMatch(text, pattern) {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  for (const match of text.matchAll(re)) {
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + match[0].length);
+    if (REPORT_CONTEXT_BEFORE.test(before) || REPORT_CONTEXT_AFTER.test(after)) continue;
+    return true;
+  }
+  return false;
+}
+
+export function detectTransientReply(content) {
+  if (content == null) return false;
+  const trimmed = String(content).trim();
+  if (!trimmed) return false;
+  // The gateway envelope counts when it opens the reply; quoted inside a
+  // report ("Previous log: Chat completions stream error: ...") it does not.
+  if (/^\W*chat\s+completions\b/i.test(trimmed)
+    && GATEWAY_ERROR_ENVELOPE_PATTERN.test(trimmed.slice(0, 500))) return true;
+  // A provider error notice is one short paragraph. Anything longer, or with
+  // paragraph breaks, is a report written by the agent.
+  if (trimmed.length > REPLY_NOTICE_MAX_CHARS || /\n\s*\n/.test(trimmed)) return false;
+  return TRANSIENT_ERROR_PATTERNS.some(pattern => pattern !== GATEWAY_ERROR_ENVELOPE_PATTERN
+    && hasNoticeMatch(trimmed, pattern));
 }
 
 export function getBackoffMs(n) {

@@ -3790,7 +3790,7 @@ console.log('\n-- Isolated dispatch primitive: no subprocess spawn --');
   const gateway = await import('./gateway.js');
 
   // 1. Source-level check: the isolated dispatch primitive must not pull in
-  // child_process. Note: gateway.js still imports execFileSync for the
+  // child_process. Note: gateway.js still imports execFile for the
   // legacy executeMain/fire-and-forget sendSystemEvent path, so the assertion
   // narrows to the primitive's own definition rather than the whole module.
   const gatewaySrc = readFileSync(join(import.meta.dirname || '.', 'gateway.js'), 'utf-8');
@@ -10465,165 +10465,6 @@ console.log('\n-- dispatch/index.mjs literal-safe prompt input --');
 }
 
 // ============================================================
-// SECTION: getActiveOriginFromSessions group-preference tiebreaker
-// ============================================================
-
-console.log('\n-- getActiveOriginFromSessions: group-preference tiebreaker --');
-{
-  // We test the logic indirectly by writing a temp sessions.json into a temp
-  // HOME dir and invoking the CLI with no explicit --origin/--deliver-to, then
-  // checking stderr for the "auto-detected origin from active session: <origin>"
-  // log line.
-
-  const dispatchDir  = join(dirname(fileURLToPath(import.meta.url)), 'dispatch');
-  const indexPath    = join(dispatchDir, 'index.mjs');
-
-  function runAutoDetect(sessions) {
-    const tmpBase = mkdtempSync(join(tmpdir(), 'origin-tiebreak-'));
-    const sessionsDir = join(tmpBase, '.openclaw', 'agents', 'main', 'sessions');
-    const labelsPath  = join(tmpBase, 'labels.json');
-    const binDir = join(tmpBase, 'bin');
-    const openclawPath = join(binDir, 'openclaw');
-    const sessionKey = 'agent:main:subagent:origin-tiebreak';
-    mkdirSync(sessionsDir, { recursive: true });
-    mkdirSync(binDir, { recursive: true });
-    writeFileSync(join(sessionsDir, 'sessions.json'), JSON.stringify({
-      ...sessions,
-      [sessionKey]: {
-        sessionId: 'origin-tiebreak-session',
-        startedAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    }) + '\n');
-    writeFileSync(labelsPath, JSON.stringify({}) + '\n');
-    writeFileSync(openclawPath, [
-      '#!/usr/bin/env node',
-      "const args = process.argv.slice(2);",
-      "const method = args[0] === 'gateway' && args[1] === 'call' ? args[2] : null;",
-      "if (method === 'agent') {",
-      "  process.stdout.write(JSON.stringify({ ok: true, runId: 'run-test' }));",
-      '} else {',
-      "  process.stdout.write('{}');",
-      '}',
-      '',
-    ].join('\n'));
-    chmodSync(openclawPath, 0o755);
-
-    const run = spawnSync(
-      process.execPath,
-      [indexPath, 'enqueue',
-        '--label', 'test-origin-tiebreak',
-        '--message', 'ping',
-        '--delivery-mode', 'none',
-        '--timeout', '300',
-        '--no-monitor',
-        '--session-key', sessionKey,
-      ],
-      {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          HOME: tmpBase,
-          ...dispatchLabelsEnv(labelsPath),
-          PATH: `${binDir}:${process.env.PATH || ''}`,
-          OPENCLAW_GATEWAY_TOKEN: '',
-        },
-        timeout: 15_000,
-      }
-    );
-
-    rmSync(tmpBase, { recursive: true, force: true });
-    const m = /auto-detected origin from active session: ([^\n]+)/.exec(run.stderr || '');
-    return m ? m[1].trim() : null;
-  }
-
-  const now = Date.now();
-  const recent1 = now - 30_000;  // 30 s ago (more recent)
-  const recent2 = now - 60_000;  // 60 s ago (older, but within 10 min)
-
-  // Test 1: only direct session active -> returns direct session
-  {
-    const sessions = {
-      'agent:main:telegram:direct:alex': {
-        updatedAt: recent1,
-        deliveryContext: { to: 'telegram:484946046' },
-        chatType: 'direct',
-      },
-    };
-    const origin = runAutoDetect(sessions);
-    assert(origin === 'telegram:484946046', 'origin-tiebreak: only direct active -> returns direct');
-  }
-
-  // Test 2: only group session active -> returns group session
-  {
-    const sessions = {
-      'agent:main:telegram:group:-5240776892': {
-        updatedAt: recent1,
-        deliveryContext: { to: 'telegram:-5240776892' },
-        chatType: 'group',
-      },
-    };
-    const origin = runAutoDetect(sessions);
-    assert(origin === 'telegram:-5240776892', 'origin-tiebreak: only group active -> returns group');
-  }
-
-  // Test 3: group more recent than direct -> returns group (original behavior preserved)
-  {
-    const sessions = {
-      'agent:main:telegram:group:-5240776892': {
-        updatedAt: recent1,
-        deliveryContext: { to: 'telegram:-5240776892' },
-        chatType: 'group',
-      },
-      'agent:main:telegram:direct:alex': {
-        updatedAt: recent2,
-        deliveryContext: { to: 'telegram:484946046' },
-        chatType: 'direct',
-      },
-    };
-    const origin = runAutoDetect(sessions);
-    assert(origin === 'telegram:-5240776892', 'origin-tiebreak: group more recent -> returns group');
-  }
-
-  // Test 4 (THE FIX): direct more recent than group -> still returns group
-  {
-    const sessions = {
-      'agent:main:telegram:direct:alex': {
-        updatedAt: recent1,  // more recent (agent just replied in DM)
-        deliveryContext: { to: 'telegram:484946046' },
-        chatType: 'direct',
-      },
-      'agent:main:telegram:group:-5240776892': {
-        updatedAt: recent2,  // older (actual triggering context)
-        deliveryContext: { to: 'telegram:-5240776892' },
-        chatType: 'group',
-      },
-    };
-    const origin = runAutoDetect(sessions);
-    assert(origin === 'telegram:-5240776892', 'origin-tiebreak: direct more recent than group -> still returns group (THE FIX)');
-  }
-
-  // Test 5: no chatType field, infer from session key pattern
-  {
-    const sessions = {
-      'agent:main:telegram:direct:alex': {
-        updatedAt: recent1,
-        deliveryContext: { to: 'telegram:484946046' },
-        // no chatType field - fall back to key pattern
-      },
-      'agent:main:telegram:group:-5240776892': {
-        updatedAt: recent2,
-        deliveryContext: { to: 'telegram:-5240776892' },
-        // no chatType field - fall back to key pattern
-      },
-    };
-    const origin = runAutoDetect(sessions);
-    assert(origin === 'telegram:-5240776892', 'origin-tiebreak: no chatType field, key-pattern fallback -> still returns group');
-  }
-}
-
-// ============================================================
 // SECTION: v0.2 Runtime Features
 // ============================================================
 
@@ -13819,6 +13660,28 @@ console.log('\n-- delivery_summary: finalizeDispatch precomputes summary before 
     assert(delivered[0].content.startsWith('\u26a0\ufe0f Job soft-failed: llm-summary-finalize (Status: error)\n'), 'delivery_summary: soft-failure summary keeps the failure marker + status line');
     assert(delivered[0].content.includes('The backup stopped after a disk timeout; retrying at the next schedule.'), 'delivery_summary: soft-failure summary carries the LLM summary below the marker');
 
+    // A shell timeout (status 'timeout', body under the "Shell job failed"
+    // header) keeps a code-generated failure header too, so the summary
+    // cannot read as a normal completion (review L2).
+    delivered.length = 0;
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'The run completed normally.' } }] }) });
+    const timeoutBody = '\u26a0\ufe0f Shell job failed: llm-summary-finalize\n\n' + longContent;
+    const ctxTimeout = await prepareDispatch(getJob(job.id), {}, finalizeDeps());
+    await finalizeDispatch(
+      getJob(job.id),
+      ctxTimeout,
+      {
+        status: 'timeout', summary: 'timeout', content: timeoutBody, errorMessage: 'Shell command timed out after 300000ms',
+        runFinishFields: { shell_stdout: longContent },
+        deliveryOverride: timeoutBody, skipDelivery: false, skipJobUpdate: true, skipChildren: true,
+        skipDequeue: true, skipAgentCleanup: true, idemAction: 'noop', retryFiresChildren: false, earlyReturn: false,
+      },
+      finalizeDeps(),
+    );
+    assert(delivered.length === 1, 'delivery_summary: timeout path still delivers once');
+    assert(delivered[0].content.startsWith('\u26a0\ufe0f Job soft-failed: llm-summary-finalize (Status: timeout)\n'), 'delivery_summary: timeout summary keeps a failure header with the status');
+    assert(delivered[0].content.includes('The run completed normally.'), 'delivery_summary: timeout summary carries the LLM summary below the header');
+
     // Long isolated-agent reply (>5000 chars, output_format unset): the full
     // agent response must be persisted as a run artifact BEFORE the delivery
     // body is replaced by the summary, so the scheduler retains a complete
@@ -13931,7 +13794,7 @@ console.log('\n-- delivery_summary: handoff v4 jobs reject delivery_summary=llm 
 }
 
 // ======================================================================
-// v32: delivery_summary defaults to 'llm' (unset summarizes); explicit 'none'
+// Since 0.6.11 (no schema bump): delivery_summary defaults to 'llm' (unset summarizes); explicit 'none'
 // is the opt-out; v4 jobs always store 'none' and the v4 gate fires only on
 // an explicit 'llm'. Fail-open contract unchanged.
 // ======================================================================

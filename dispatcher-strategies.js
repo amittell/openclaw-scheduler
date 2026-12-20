@@ -3,7 +3,7 @@
 // and finalizeDispatch processes it uniformly.
 
 import { fileURLToPath } from 'url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   assertValidAgentId,
   assertValidSessionKey,
@@ -30,10 +30,11 @@ import {
   prepareArtifactBoundEvidence,
   persistPreparedArtifactBoundEvidence,
 } from './evidence-runtime.js';
-import { detectTransientError } from './dispatcher-utils.js';
+import { detectTransientError, detectTransientReply } from './dispatcher-utils.js';
 import { persistTerminalEvidence, quarantineRunRecovery } from './runs.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
+import { buildPayloadToolsNote } from './payload-tools.js';
 
 /**
  * DispatchResult shape (returned by every strategy):
@@ -304,6 +305,7 @@ function buildFireAndForgetDeliveryInstruction(job) {
 
   const schedulerCliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
   const fromLabel = `scheduler-fire-and-forget:${job.id || job.name || 'job'}`;
+  const heredocDelimiter = `SCHEDULER_BODY_${randomBytes(8).toString('hex')}`;
   const baseCmd = [
     'node',
     shellSingleQuote(schedulerCliPath),
@@ -318,8 +320,17 @@ function buildFireAndForgetDeliveryInstruction(job) {
   return [
     '\n[SYSTEM NOTE -- delivery]',
     'When you have completed this task, queue the result through the scheduler post office.',
-    `Final result: ${baseCmd} --kind result --body "<final result>"`,
-    `Progress update: ${baseCmd} --kind status --body "<brief progress update>"`,
+    // The body goes through stdin in a quoted heredoc: inside a double-quoted
+    // argument, $(...) or backticks in the result text would be expanded by
+    // the agent's shell (review L6). The delimiter is random per prompt so a
+    // result line cannot end the heredoc early.
+    'Pass the text on stdin with a quoted heredoc exactly as shown, so the shell does not expand anything in it:',
+    `Final result: ${baseCmd} --kind result --body-file - <<'${heredocDelimiter}'`,
+    '<final result>',
+    heredocDelimiter,
+    `Progress update: ${baseCmd} --kind status --body-file - <<'${heredocDelimiter}'`,
+    '<brief progress update>',
+    heredocDelimiter,
     'Do NOT use the message tool, sessions_send, or any direct chat delivery.',
     'The inbox consumer will deliver queued messages durably to the configured target.',
     'Keep queued updates concise and actionable.',
@@ -1248,7 +1259,9 @@ export async function finalizeDispatch(job, ctx, result, deps) {
   }
   if (summary) {
     // Preserve the status line that would otherwise be replaced by the summary.
-    const failureContext = rawBody.startsWith('\u26a0\ufe0f Job soft-failed') || result.status === 'error';
+    // Any non-ok status (error, timeout, ...) keeps a code-generated header so
+    // model prose cannot present a failed run as a normal completion (review L2).
+    const failureContext = rawBody.startsWith('\u26a0\ufe0f Job soft-failed') || result.status !== 'ok';
     result.deliveryOverride = failureContext
       ? `\u26a0\ufe0f Job soft-failed: ${job.name} (Status: ${result.status})\n${summary}`
       : summary;
@@ -3069,11 +3082,13 @@ export async function executeMain(job, ctx, deps) {
   const modelNote = job.payload_thinking
     ? `[SYSTEM NOTE -- model policy]\nPrefer reasoning depth: ${job.payload_thinking}.\n[END SYSTEM NOTE]\n\n`
     : '';
+  const payloadToolsNote = buildPayloadToolsNote(job);
+  const toolsNote = payloadToolsNote ? `${payloadToolsNote}\n\n` : '';
 
   const deliveryInstruction = buildFireAndForgetDeliveryInstruction(job);
 
-  const prompt = `${executionNote ? `${executionNote}\n\n` : ''}${modelNote}${deliveryInstruction}${job.payload_message}`;
-  await sendSystemEvent(prompt, 'now');
+  const prompt = `${executionNote ? `${executionNote}\n\n` : ''}${modelNote}${toolsNote}${deliveryInstruction}${job.payload_message}`;
+  await sendSystemEvent(prompt, 'now', { signal: ctx.abortSignal || null });
 
   result.summary = 'System event dispatched (fire-and-forget)';
   result.content = job.payload_message;
@@ -3088,8 +3103,132 @@ export async function executeMain(job, ctx, deps) {
 
 // -- Strategy: Shell -----------------------------------------
 
+// Completion delivery watchers are created by scheduleDeliveryWatcherJob() in
+// dispatch/index.mjs as `<brand>-deliver:<label>[:handoff:<ts>]` shell jobs
+// that run dispatch/watcher.mjs. The brand is variable (the agent's configured
+// name, the agent id for any non-main agent, config.name, or "dispatch") and
+// may itself contain colons or spaces, so a brand allow-list misses most of
+// them. Recognise the job structurally instead: a `-deliver:` name segment AND
+// a payload whose command actually executes the watcher script (a mention of
+// the file name in an argument, e.g. `echo watcher.mjs`, does not count).
+// Every watcher row already in a scheduler DB carries both, so no migration is
+// needed. The legacy deliver-watcher.sh wrapper is accepted for old rows.
+const COMPLETION_WATCHER_NAME_RE = /.-deliver:./;
+const COMPLETION_WATCHER_SCRIPT_RE = /(?:^|[/\\])(?:watcher\.mjs|deliver-watcher\.sh)$/;
+const COMPLETION_WATCHER_SHELL_RE = /(?:^|[/\\])(?:bash|sh|zsh|dash|ksh)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const COMPLETION_WATCHER_NODE_RE = /(?:^|[/\\])(?:node|nodejs|bun)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+// Split the leading simple command of a shell string into words, honouring
+// single quotes, double quotes and backslash escapes. Stops at the first
+// unquoted control or redirection operator, which is enough to find the
+// command word and its first arguments.
+function leadingShellWords(command) {
+  const words = [];
+  let word = '';
+  let inWord = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return words;
+      word += command.slice(i + 1, end);
+      inWord = true;
+      i = end;
+    } else if (ch === '"') {
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === '\\' && j + 1 < command.length) j++;
+        word += command[j];
+      }
+      if (j >= command.length) return words;
+      inWord = true;
+      i = j;
+    } else if (ch === '\\') {
+      if (i + 1 < command.length) word += command[++i];
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = '';
+      inWord = false;
+    } else if (';&|<>()`'.includes(ch)) {
+      break;
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  return words;
+}
+
+// Interpreter options that take their value as the next word, and options
+// that make the interpreter do something other than run the script operand
+// (syntax check, eval/print, command string, stdin, interactive, npm script).
+const NODE_VALUE_OPTIONS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists', '--input-type',
+  '--title', '--inspect-port', '--debug-port', '--watch-path',
+  '--redirect-warnings', '--unhandled-rejections', '--icu-data-dir',
+  '--openssl-config', '--diagnostic-dir', '--report-dir', '--report-directory',
+  '--report-filename', '--cpu-prof-dir', '--cpu-prof-name', '--heap-prof-dir',
+  '--heap-prof-name',
+]);
+const NODE_NON_SCRIPT_OPTIONS = new Set([
+  '-c', '--check', '-e', '--eval', '-p', '--print', '-i', '--interactive', '--run',
+]);
+const SHELL_VALUE_LONG_OPTIONS = new Set(['--rcfile', '--init-file']);
+
+// Index of the script operand of `<interpreter> [options] <script> ...`, or -1
+// when the options mean the interpreter will not execute a script file.
+function interpreterScriptIndex(words, start, isShell) {
+  let j = start;
+  while (j < words.length) {
+    const word = words[j];
+    if (word === '--') return j + 1 < words.length ? j + 1 : -1;
+    if (word.length < 2 || !/^[-+]/.test(word)) return j;
+    if (isShell) {
+      if (word.startsWith('--')) {
+        j += SHELL_VALUE_LONG_OPTIONS.has(word) ? 2 : 1;
+        continue;
+      }
+      const flags = word.slice(1);
+      // -c: command string, -s: commands from stdin, -n: syntax check only.
+      if (word[0] === '-' && /[csn]/.test(flags)) return -1;
+      // -o/+o <option>, -O/+O <shopt> take the next word.
+      j += /[oO]$/.test(flags) ? 2 : 1;
+      continue;
+    }
+    if (word[0] === '+') return j;
+    const name = word.includes('=') ? word.slice(0, word.indexOf('=')) : word;
+    if (NODE_NON_SCRIPT_OPTIONS.has(name)) return -1;
+    // Combined short flags such as -pe.
+    if (!word.startsWith('--') && word.length > 2 && /[cepi]/.test(word.slice(1))) return -1;
+    j += !word.includes('=') && NODE_VALUE_OPTIONS.has(word) ? 2 : 1;
+  }
+  return -1;
+}
+
+function runsCompletionWatcherScript(command) {
+  const words = leadingShellWords(String(command || ''));
+  let i = 0;
+  while (i < words.length && SHELL_ENV_ASSIGNMENT_RE.test(words[i])) i++;
+  const commandWord = words[i];
+  if (!commandWord) return false;
+  if (COMPLETION_WATCHER_SCRIPT_RE.test(commandWord)) return true;
+  const isShell = COMPLETION_WATCHER_SHELL_RE.test(commandWord);
+  const scriptIndex = interpreterScriptIndex(words, i + 1, isShell);
+  if (scriptIndex < 0 || !COMPLETION_WATCHER_SCRIPT_RE.test(words[scriptIndex])) return false;
+  if (isShell || COMPLETION_WATCHER_NODE_RE.test(commandWord)) return true;
+  // The interpreter is configurable (OPENCLAW_NODE_PATH and friends), so its
+  // name proves nothing. A custom interpreter counts when the script is given
+  // the watcher's own required --label flag, as every generated watcher is.
+  return words.slice(scriptIndex + 1).some(w => w === '--label' || w.startsWith('--label='));
+}
+
 function isCompletionDeliveryWatcherJob(job) {
-  return /^(?:dispatch|chilisaus)-deliver:/.test(String(job?.name || ''));
+  return COMPLETION_WATCHER_NAME_RE.test(String(job?.name || ''))
+    && runsCompletionWatcherScript(job?.payload_message);
 }
 
 function isCompletionWatcherPendingTick(shellResult) {
@@ -3411,7 +3550,7 @@ export async function executeAgent(job, ctx, deps) {
     // runner when callers (e.g. tests) wire only the older name -- both helpers
     // share the same HTTP-only contract, no subprocess spawn.
     runIsolatedAgentTurn,
-    updateContextSummary, matchesSentinel, detectTransientError,
+    updateContextSummary, matchesSentinel,
     sqliteNow, log, summarizeGovernance = () => null,
     isRunCancellationRequested,
   } = deps;
@@ -3552,7 +3691,9 @@ export async function executeAgent(job, ctx, deps) {
   const isNoFlush = matchesSentinel(trimmed, 'NO_FLUSH');
   const isIdempotentSkip = matchesSentinel(trimmed, 'IDEMPOTENT_SKIP');
   const isTaskFailed = matchesSentinel(trimmed, 'TASK_FAILED');
-  const isTransientError = detectTransientError(content);
+  // Classify only a reply that is itself a gateway/provider error notice, not
+  // report prose that mentions "rate limit" or "API error" (review M5).
+  const isTransientError = detectTransientReply(content);
 
   if (isNoFlush) log('info', `Flush: nothing to flush for ${job.name}`);
   if (isIdempotentSkip) log('info', `Idempotent skip (agent): ${job.name}`);

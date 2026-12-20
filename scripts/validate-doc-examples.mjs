@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'fs';
 import { dirname, resolve } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const documents = [
@@ -160,6 +160,42 @@ for (const file of documents) {
       }
     }
   }
+}
+
+// Statements of the current schema version must match the code. Each pattern
+// must match at least once so a reworded line can't silently drop the check.
+// scheduler-schema.js has no imports, so this stays dependency-free.
+const currentSchemaStatements = [
+  ['README.md', /\*\*Schema:\*\* version (\d+)/g],
+  ['README.md', /\*\*Schema version:\*\* (\d+)/g],
+  ['README.md', /The current package uses schema version (\d+)/g],
+  ['README.md', /# Complete schema \(v(\d+)\)/g],
+  ['README.md', /# Single migration for existing DBs through v(\d+)/g],
+  ['CONTEXT.md', /schema version (\d+) in local SQLite/g],
+  ['QUICK-START.md', /`doctor` verifies schema version (\d+)/g],
+  ['AGENTS.md', /verify schema (\d+) and live diagnostics/g],
+  ['skills/durable-scheduler/SKILL.md', /`doctor` validates schema version (\d+)/g],
+  ['schema.sql', /Fresh installs seed all versions 1-(\d+)/g],
+  ['schema.sql', /brought up to v(\d+) by migrate-consolidate\.js/g],
+];
+const { SCHEDULER_SCHEMA_VERSION } = await import(pathToFileURL(resolve(root, 'scheduler-schema.js')).href);
+for (const [file, pattern] of currentSchemaStatements) {
+  const text = readFileSync(resolve(root, file), 'utf8');
+  const matches = [...text.matchAll(pattern)];
+  if (matches.length === 0) {
+    error(file, `expected a current schema version statement matching ${pattern}`);
+  }
+  for (const match of matches) {
+    if (Number(match[1]) !== SCHEDULER_SCHEMA_VERSION) {
+      error(file, `states schema version ${match[1]} but SCHEDULER_SCHEMA_VERSION is ${SCHEDULER_SCHEMA_VERSION}: "${match[0]}"`);
+    }
+  }
+}
+const seededVersions = [...readFileSync(resolve(root, 'schema.sql'), 'utf8')
+  .matchAll(/INSERT OR IGNORE INTO schema_migrations \(version\) VALUES \((\d+)\)/g)]
+  .map(match => Number(match[1]));
+if (Math.max(...seededVersions) !== SCHEDULER_SCHEMA_VERSION) {
+  error('schema.sql', `seeds schema_migrations up to ${Math.max(...seededVersions)} but SCHEDULER_SCHEMA_VERSION is ${SCHEDULER_SCHEMA_VERSION}`);
 }
 
 if (errors.length > 0) {
