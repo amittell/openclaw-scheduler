@@ -2944,7 +2944,8 @@ export async function executeMain(job, ctx, deps) {
 // needed. The legacy deliver-watcher.sh wrapper is accepted for old rows.
 const COMPLETION_WATCHER_NAME_RE = /.-deliver:./;
 const COMPLETION_WATCHER_SCRIPT_RE = /(?:^|[/\\])(?:watcher\.mjs|deliver-watcher\.sh)$/;
-const COMPLETION_WATCHER_INTERPRETER_RE = /(?:^|[/\\])(?:node|nodejs|bun|bash|sh|zsh|dash)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const COMPLETION_WATCHER_SHELL_RE = /(?:^|[/\\])(?:bash|sh|zsh|dash|ksh)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const COMPLETION_WATCHER_NODE_RE = /(?:^|[/\\])(?:node|nodejs|bun)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
 const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 // Split the leading simple command of a shell string into words, honouring
@@ -2990,6 +2991,53 @@ function leadingShellWords(command) {
   return words;
 }
 
+// Interpreter options that take their value as the next word, and options
+// that make the interpreter do something other than run the script operand
+// (syntax check, eval/print, command string, stdin, interactive, npm script).
+const NODE_VALUE_OPTIONS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists', '--input-type',
+  '--title', '--inspect-port', '--debug-port', '--watch-path',
+  '--redirect-warnings', '--unhandled-rejections', '--icu-data-dir',
+  '--openssl-config', '--diagnostic-dir', '--report-dir', '--report-directory',
+  '--report-filename', '--cpu-prof-dir', '--cpu-prof-name', '--heap-prof-dir',
+  '--heap-prof-name',
+]);
+const NODE_NON_SCRIPT_OPTIONS = new Set([
+  '-c', '--check', '-e', '--eval', '-p', '--print', '-i', '--interactive', '--run',
+]);
+const SHELL_VALUE_LONG_OPTIONS = new Set(['--rcfile', '--init-file']);
+
+// Index of the script operand of `<interpreter> [options] <script> ...`, or -1
+// when the options mean the interpreter will not execute a script file.
+function interpreterScriptIndex(words, start, isShell) {
+  let j = start;
+  while (j < words.length) {
+    const word = words[j];
+    if (word === '--') return j + 1 < words.length ? j + 1 : -1;
+    if (word.length < 2 || !/^[-+]/.test(word)) return j;
+    if (isShell) {
+      if (word.startsWith('--')) {
+        j += SHELL_VALUE_LONG_OPTIONS.has(word) ? 2 : 1;
+        continue;
+      }
+      const flags = word.slice(1);
+      // -c: command string, -s: commands from stdin, -n: syntax check only.
+      if (word[0] === '-' && /[csn]/.test(flags)) return -1;
+      // -o/+o <option>, -O/+O <shopt> take the next word.
+      j += /[oO]$/.test(flags) ? 2 : 1;
+      continue;
+    }
+    if (word[0] === '+') return j;
+    const name = word.includes('=') ? word.slice(0, word.indexOf('=')) : word;
+    if (NODE_NON_SCRIPT_OPTIONS.has(name)) return -1;
+    // Combined short flags such as -pe.
+    if (!word.startsWith('--') && word.length > 2 && /[cepi]/.test(word.slice(1))) return -1;
+    j += !word.includes('=') && NODE_VALUE_OPTIONS.has(word) ? 2 : 1;
+  }
+  return -1;
+}
+
 function runsCompletionWatcherScript(command) {
   const words = leadingShellWords(String(command || ''));
   let i = 0;
@@ -2997,11 +3045,14 @@ function runsCompletionWatcherScript(command) {
   const commandWord = words[i];
   if (!commandWord) return false;
   if (COMPLETION_WATCHER_SCRIPT_RE.test(commandWord)) return true;
-  if (!COMPLETION_WATCHER_INTERPRETER_RE.test(commandWord)) return false;
-  // `<node|bash> [interpreter options] <script> ...`
-  let j = i + 1;
-  while (j < words.length && words[j].startsWith('-')) j++;
-  return j < words.length && COMPLETION_WATCHER_SCRIPT_RE.test(words[j]);
+  const isShell = COMPLETION_WATCHER_SHELL_RE.test(commandWord);
+  const scriptIndex = interpreterScriptIndex(words, i + 1, isShell);
+  if (scriptIndex < 0 || !COMPLETION_WATCHER_SCRIPT_RE.test(words[scriptIndex])) return false;
+  if (isShell || COMPLETION_WATCHER_NODE_RE.test(commandWord)) return true;
+  // The interpreter is configurable (OPENCLAW_NODE_PATH and friends), so its
+  // name proves nothing. A custom interpreter counts when the script is given
+  // the watcher's own required --label flag, as every generated watcher is.
+  return words.slice(scriptIndex + 1).some(w => w === '--label' || w.startsWith('--label='));
 }
 
 function isCompletionDeliveryWatcherJob(job) {

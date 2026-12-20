@@ -24,12 +24,12 @@ async function memoryDb() {
 }
 
 // Same shape as the command scheduleDeliveryWatcherJob() writes.
-function watcherCommand(label) {
+function watcherCommand(label, nodePath = '/usr/local/bin/node') {
   return "DISPATCH_CONFIG_DIR='/opt/openclaw/dispatch' "
     + "DISPATCH_STATE_DIR='/home/u/.openclaw/dispatch' "
     + "DISPATCH_LABELS_PATH='/home/u/.openclaw/dispatch/labels.json' "
     + "DISPATCH_INDEX_PATH='/opt/openclaw/dispatch/index.mjs' "
-    + "'/usr/local/bin/node' '/opt/openclaw/dispatch/watcher.mjs' "
+    + `'${nodePath}' '/opt/openclaw/dispatch/watcher.mjs' `
     + `--label '${label}' --timeout 420 --poll-interval 20 --idle-threshold 300 --once`;
 }
 
@@ -156,10 +156,31 @@ test('the watcher script is recognised however it is launched', async () => {
     // Legacy wrapper, run directly or through bash.
     '/opt/openclaw/dispatch/deliver-watcher.sh lbl',
     'bash /opt/openclaw/dispatch/deliver-watcher.sh lbl',
+    'bash -e -o pipefail /opt/openclaw/dispatch/deliver-watcher.sh lbl',
+    // Interpreter options that take a value before the script.
+    'node --require ./bootstrap.cjs /opt/openclaw/dispatch/watcher.mjs --once',
+    'node --import=./register.mjs -r ./bootstrap.cjs -- /opt/openclaw/dispatch/watcher.mjs --label lbl --once',
   ];
   for (const command of launches) {
     const job = watcherLikeJob('coder-deliver:lbl', command);
     const result = await pendingTick(job);
     assert.equal(result.status, 'skipped', `${command} is a completion watcher`);
+  }
+});
+
+test('a watcher run by a configured Node path is recognised whatever the binary is called', async () => {
+  await memoryDb();
+  // scheduleDeliveryWatcherJob() takes the interpreter from OPENCLAW_NODE_PATH,
+  // OPENCLAW_NODE or NODE_BINARY verbatim, so its basename proves nothing.
+  const nodePaths = ['/opt/bin/node-current', '/opt/tools/js-runtime', 'C:\\tools\\runtime.exe'];
+  for (const nodePath of nodePaths) {
+    for (const name of ['dispatch-deliver:lbl', 'coder-deliver:lbl']) {
+      const job = watcherLikeJob(name, watcherCommand('lbl', nodePath));
+      const result = await pendingTick(job);
+      assert.equal(result.status, 'skipped', `${name} run by ${nodePath} is a completion watcher`);
+
+      bookkeeping().updateJobAfterRun(job, result.status);
+      assert.ok(getJob(job.id), `delete_after_run keeps ${name} run by ${nodePath} while it is pending`);
+    }
   }
 });
