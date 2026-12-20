@@ -53,12 +53,22 @@ function readBundledSchema() {
 
 function applySchemaText(db, schema, label) {
   try {
-    // BEGIN IMMEDIATE: take the write lock before the first statement reads.
-    // A deferred transaction that starts by reading cannot wait for another
-    // writer when it upgrades to a write; it fails at once with "database is
-    // locked", which is what a second process starting at the same time hit.
-    db.transaction(() => db.exec(schema)).immediate();
+    db.transaction(() => db.exec(schema))();
   } catch (err) {
+    throw dbInitError(label, err);
+  }
+}
+
+// Apply the schema under BEGIN IMMEDIATE, which takes the write lock before
+// the first statement reads (the inner transaction becomes a savepoint). A
+// deferred transaction that starts by reading cannot wait for another writer
+// when it upgrades to a write; it fails at once with "database is locked",
+// which is what a second process starting at the same time hit.
+function applySchemaWithWriteLock(db, schema, label) {
+  try {
+    db.transaction(() => applySchemaText(db, schema, label)).immediate();
+  } catch (err) {
+    if (err?.code === 'DB_INIT_FAILED') throw err;
     throw dbInitError(label, err);
   }
 }
@@ -66,7 +76,7 @@ function applySchemaText(db, schema, label) {
 /** Apply the package-owned schema file through the fixed module-relative path. */
 export function applyBundledSchema(label = 'schema apply') {
   const db = getDb();
-  applySchemaText(db, readBundledSchema(), label);
+  applySchemaWithWriteLock(db, readBundledSchema(), label);
   return db;
 }
 
@@ -96,7 +106,7 @@ export async function initDb() {
     throw dbInitError('consolidation migration', err);
   }
   const applySchema = (label) => {
-    applySchemaText(db, schema, label);
+    applySchemaWithWriteLock(db, schema, label);
   };
   const runConsolidate = () => {
     try {
