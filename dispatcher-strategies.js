@@ -2935,8 +2935,132 @@ export async function executeMain(job, ctx, deps) {
 
 // -- Strategy: Shell -----------------------------------------
 
+// Completion delivery watchers are created by scheduleDeliveryWatcherJob() in
+// dispatch/index.mjs as `<brand>-deliver:<label>[:handoff:<ts>]` shell jobs
+// that run dispatch/watcher.mjs. The brand is variable (the agent's configured
+// name, the agent id for any non-main agent, config.name, or "dispatch") and
+// may itself contain colons or spaces, so a brand allow-list misses most of
+// them. Recognise the job structurally instead: a `-deliver:` name segment AND
+// a payload whose command actually executes the watcher script (a mention of
+// the file name in an argument, e.g. `echo watcher.mjs`, does not count).
+// Every watcher row already in a scheduler DB carries both, so no migration is
+// needed. The legacy deliver-watcher.sh wrapper is accepted for old rows.
+const COMPLETION_WATCHER_NAME_RE = /.-deliver:./;
+const COMPLETION_WATCHER_SCRIPT_RE = /(?:^|[/\\])(?:watcher\.mjs|deliver-watcher\.sh)$/;
+const COMPLETION_WATCHER_SHELL_RE = /(?:^|[/\\])(?:bash|sh|zsh|dash|ksh)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const COMPLETION_WATCHER_NODE_RE = /(?:^|[/\\])(?:node|nodejs|bun)(?:[-_@]?v?\d[\w.]*)?(?:\.exe)?$/i;
+const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+// Split the leading simple command of a shell string into words, honouring
+// single quotes, double quotes and backslash escapes. Stops at the first
+// unquoted control or redirection operator, which is enough to find the
+// command word and its first arguments.
+function leadingShellWords(command) {
+  const words = [];
+  let word = '';
+  let inWord = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return words;
+      word += command.slice(i + 1, end);
+      inWord = true;
+      i = end;
+    } else if (ch === '"') {
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === '\\' && j + 1 < command.length) j++;
+        word += command[j];
+      }
+      if (j >= command.length) return words;
+      inWord = true;
+      i = j;
+    } else if (ch === '\\') {
+      if (i + 1 < command.length) word += command[++i];
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = '';
+      inWord = false;
+    } else if (';&|<>()`'.includes(ch)) {
+      break;
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  return words;
+}
+
+// Interpreter options that take their value as the next word, and options
+// that make the interpreter do something other than run the script operand
+// (syntax check, eval/print, command string, stdin, interactive, npm script).
+const NODE_VALUE_OPTIONS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists', '--input-type',
+  '--title', '--inspect-port', '--debug-port', '--watch-path',
+  '--redirect-warnings', '--unhandled-rejections', '--icu-data-dir',
+  '--openssl-config', '--diagnostic-dir', '--report-dir', '--report-directory',
+  '--report-filename', '--cpu-prof-dir', '--cpu-prof-name', '--heap-prof-dir',
+  '--heap-prof-name',
+]);
+const NODE_NON_SCRIPT_OPTIONS = new Set([
+  '-c', '--check', '-e', '--eval', '-p', '--print', '-i', '--interactive', '--run',
+]);
+const SHELL_VALUE_LONG_OPTIONS = new Set(['--rcfile', '--init-file']);
+
+// Index of the script operand of `<interpreter> [options] <script> ...`, or -1
+// when the options mean the interpreter will not execute a script file.
+function interpreterScriptIndex(words, start, isShell) {
+  let j = start;
+  while (j < words.length) {
+    const word = words[j];
+    if (word === '--') return j + 1 < words.length ? j + 1 : -1;
+    if (word.length < 2 || !/^[-+]/.test(word)) return j;
+    if (isShell) {
+      if (word.startsWith('--')) {
+        j += SHELL_VALUE_LONG_OPTIONS.has(word) ? 2 : 1;
+        continue;
+      }
+      const flags = word.slice(1);
+      // -c: command string, -s: commands from stdin, -n: syntax check only.
+      if (word[0] === '-' && /[csn]/.test(flags)) return -1;
+      // -o/+o <option>, -O/+O <shopt> take the next word.
+      j += /[oO]$/.test(flags) ? 2 : 1;
+      continue;
+    }
+    if (word[0] === '+') return j;
+    const name = word.includes('=') ? word.slice(0, word.indexOf('=')) : word;
+    if (NODE_NON_SCRIPT_OPTIONS.has(name)) return -1;
+    // Combined short flags such as -pe.
+    if (!word.startsWith('--') && word.length > 2 && /[cepi]/.test(word.slice(1))) return -1;
+    j += !word.includes('=') && NODE_VALUE_OPTIONS.has(word) ? 2 : 1;
+  }
+  return -1;
+}
+
+function runsCompletionWatcherScript(command) {
+  const words = leadingShellWords(String(command || ''));
+  let i = 0;
+  while (i < words.length && SHELL_ENV_ASSIGNMENT_RE.test(words[i])) i++;
+  const commandWord = words[i];
+  if (!commandWord) return false;
+  if (COMPLETION_WATCHER_SCRIPT_RE.test(commandWord)) return true;
+  const isShell = COMPLETION_WATCHER_SHELL_RE.test(commandWord);
+  const scriptIndex = interpreterScriptIndex(words, i + 1, isShell);
+  if (scriptIndex < 0 || !COMPLETION_WATCHER_SCRIPT_RE.test(words[scriptIndex])) return false;
+  if (isShell || COMPLETION_WATCHER_NODE_RE.test(commandWord)) return true;
+  // The interpreter is configurable (OPENCLAW_NODE_PATH and friends), so its
+  // name proves nothing. A custom interpreter counts when the script is given
+  // the watcher's own required --label flag, as every generated watcher is.
+  return words.slice(scriptIndex + 1).some(w => w === '--label' || w.startsWith('--label='));
+}
+
 function isCompletionDeliveryWatcherJob(job) {
-  return /^(?:dispatch|chilisaus)-deliver:/.test(String(job?.name || ''));
+  return COMPLETION_WATCHER_NAME_RE.test(String(job?.name || ''))
+    && runsCompletionWatcherScript(job?.payload_message);
 }
 
 function isCompletionWatcherPendingTick(shellResult) {
