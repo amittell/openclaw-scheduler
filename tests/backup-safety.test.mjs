@@ -161,7 +161,7 @@ test('restore refuses while the dispatcher lease is held and never touches the D
   );
 });
 
-function markerDb(path, value, { leases = false, jobs = false } = {}) {
+function markerDb(path, value, { leases = false, jobs = false, activeLeaseOwner = null } = {}) {
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
   db.exec('CREATE TABLE marker (v TEXT)');
@@ -172,6 +172,10 @@ function markerDb(path, value, { leases = false, jobs = false } = {}) {
       name TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL,
       acquired_at TEXT NOT NULL, renewed_at TEXT NOT NULL, expires_at TEXT NOT NULL
     )`);
+    if (activeLeaseOwner) {
+      db.prepare(`INSERT INTO dispatcher_leases VALUES (?, ?, 1, datetime('now'), datetime('now'), datetime('now', '+10 minutes'))`)
+        .run(DISPATCHER_LEASE_NAME, activeLeaseOwner);
+    }
   }
   db.close();
 }
@@ -183,7 +187,7 @@ function readMarker(path) {
 
 // A stub MinIO bucket holding one rollup, plus a stub sqlite3 for the
 // download check, so restore runs end to end without network or binaries.
-function servingBin(name, fixture, callLog) {
+function servingBin(name, fixture, callLog, { afterDownload = '' } = {}) {
   const dir = fakeMcDir(name, [
     `echo "$@" >> '${callLog}'`,
     'case "$1" in',
@@ -193,7 +197,7 @@ function servingBin(name, fixture, callLog) {
     `      */rollups/2026-12-19/) echo '{"key":"10.db"}' ;;`,
     '      *) exit 1 ;;',
     '    esac ;;',
-    `  cp) /bin/cp '${fixture}' "$3" ;;`,
+    `  cp) /bin/cp '${fixture}' "$3"${afterDownload ? ` && ${afterDownload}` : ''} ;;`,
     '  *) exit 1 ;;',
     'esac',
   ].join('\n'));
@@ -242,4 +246,82 @@ test('restore over a damaged database needs --force and then keeps the raw files
   const preRestore = readdirSync(tempRoot).filter(name => /^damaged\.db\.pre-restore\.\d+$/.test(name));
   assert.equal(preRestore.length, 1);
   assert.deepEqual(readFileSync(join(tempRoot, preRestore[0])), damaged, 'the damaged file is archived as-is');
+});
+
+test('restore refuses to drop a WAL that another open connection keeps it from checkpointing', posixOnly, () => {
+  const target = join(tempRoot, 'busy-target.db');
+  const fixture = join(tempRoot, 'busy-fixture.db');
+  markerDb(target, 'before restore', { leases: true });
+  markerDb(fixture, 'from backup', { jobs: true });
+
+  // An open read transaction blocks wal_checkpoint(TRUNCATE), so the WAL
+  // (holding the restore lease and anything else committed) cannot be emptied.
+  const reader = new Database(target);
+  let run;
+  try {
+    reader.exec('BEGIN');
+    assert.equal(reader.prepare('SELECT v FROM marker').get().v, 'before restore');
+    run = runBackup(['restore'], {
+      path: servingBin('bin-restore-busy', fixture, join(tempRoot, 'restore-busy-calls.log')),
+      db: target,
+    });
+  } finally {
+    reader.exec('COMMIT');
+    reader.close();
+  }
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /WAL could not be checkpointed; nothing was replaced/);
+  assert.equal(readMarker(target), 'before restore');
+  assert.equal(existsSync(`${target}.restore-tmp`), false);
+  const db = new Database(target, { readonly: true, fileMustExist: true });
+  try {
+    const row = db.prepare(`
+      SELECT owner_id, julianday(expires_at) > julianday('now') AS active FROM dispatcher_leases WHERE name = ?
+    `).get(DISPATCHER_LEASE_NAME);
+    assert.match(row.owner_id, /^backup-restore:/);
+    assert.equal(row.active, 0, 'the restore gives its lease back');
+  } finally {
+    db.close();
+  }
+});
+
+test('restore into a missing DB refuses when a database appears before the swap', posixOnly, () => {
+  const target = join(tempRoot, 'appeared.db');
+  const fixture = join(tempRoot, 'appeared-fixture.db');
+  const live = join(tempRoot, 'appeared-live.db');
+  markerDb(fixture, 'from backup', { jobs: true });
+  markerDb(live, 'created meanwhile', { leases: true });
+
+  // The stub download also creates the DB, as a dispatcher starting during
+  // the download would.
+  const run = runBackup(['restore'], {
+    path: servingBin('bin-restore-appeared', fixture, join(tempRoot, 'appeared-calls.log'), {
+      afterDownload: `/bin/cp '${live}' '${target}'`,
+    }),
+    db: target,
+  });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /A database was created at .* while the restore ran/);
+  assert.equal(readMarker(target), 'created meanwhile');
+  assert.equal(existsSync(`${target}.restore-tmp`), false);
+});
+
+test('restore over a DB without a lease table refuses when a dispatcher takes the lease meanwhile', posixOnly, () => {
+  const target = join(tempRoot, 'legacy-target.db');
+  const fixture = join(tempRoot, 'legacy-fixture.db');
+  const migrated = join(tempRoot, 'legacy-migrated.db');
+  markerDb(target, 'legacy before restore');
+  markerDb(fixture, 'from backup', { jobs: true });
+  markerDb(migrated, 'migrated by a dispatcher', { leases: true, activeLeaseOwner: 'dispatcher:fixture-host:2' });
+
+  const run = runBackup(['restore'], {
+    path: servingBin('bin-restore-legacy', fixture, join(tempRoot, 'legacy-calls.log'), {
+      afterDownload: `/bin/cp '${migrated}' '${target}'`,
+    }),
+    db: target,
+  });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /lease was taken by dispatcher:fixture-host:2 during the restore/);
+  assert.equal(readMarker(target), 'migrated by a dispatcher');
+  assert.equal(existsSync(`${target}.restore-tmp`), false);
 });

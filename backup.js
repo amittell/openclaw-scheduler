@@ -35,7 +35,7 @@ import {
 } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
-import { closeDb, setDbPath } from './db.js';
+import { closeDb, getDb, setDbPath } from './db.js';
 import { resolveBackupStagingDir, resolveSchedulerDbPath } from './paths.js';
 import {
   acquireDispatcherLease,
@@ -264,8 +264,9 @@ function pruneRollups() {
 /**
  * Take the dispatcher's singleton lease so a running dispatcher is detected
  * and a starting one waits while the DB file is replaced. Throws when a live
- * dispatcher holds the lease. Returns a release function, or null when the DB
- * predates the lease table.
+ * dispatcher holds the lease. Returns { confirmAndClose, release }, or null
+ * when the DB predates the lease table (or, with force, cannot be read); the
+ * restore then re-checks with assertNoDispatcherStarted before the swap.
  */
 export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000, force = false } = {}) {
   setDbPath(dbPath);
@@ -303,12 +304,16 @@ export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000, for
     // Re-check and extend the lease right before the destructive steps, then
     // close the connection but keep the lease, so no dispatcher can start
     // before the file is swapped (the restored file replaces the lease row).
+    // The WAL must be fully checkpointed first: the lease row and any other
+    // commit then live in the main file, so removing the WAL loses nothing.
     confirmAndClose() {
       const renewed = renewDispatcherLease(DISPATCHER_LEASE_NAME, ownerId, lease.fencing_token, ttlMs);
+      const checkpointed = renewed && checkpointForReplace();
       closeDb();
       if (!renewed) {
         throw new BackupError('Restore lost the dispatcher lease before replacing the DB; nothing was replaced', 'LEASE_LOST');
       }
+      if (!checkpointed) throw walBusyError();
     },
     // Give the lease back after a restore that did not replace the DB.
     release() {
@@ -321,14 +326,85 @@ export function holdDispatcherLeaseForRestore(dbPath, { ttlMs = 15 * 60_000, for
   };
 }
 
+/** Checkpoint the open DB's WAL completely; false when a reader blocks it. */
+function checkpointForReplace() {
+  try {
+    const [result] = getDb().pragma('wal_checkpoint(TRUNCATE)');
+    return Boolean(result) && result.busy === 0;
+  } catch {
+    return false;
+  }
+}
+
+function walBusyError() {
+  return new BackupError(
+    'Another process still has the database open, so its WAL could not be checkpointed; nothing was replaced. '
+    + 'Stop every scheduler process and retry.',
+    'DB_BUSY',
+  );
+}
+
+/**
+ * Without a lease to hold (no DB when the restore started, or one that
+ * predates the lease table), check right before the swap that no dispatcher
+ * started while the backup was downloaded and verified.
+ */
+export function assertNoDispatcherStarted(dbPath, { dbExisted, force = false } = {}) {
+  if (!dbExisted) {
+    if (existsSync(dbPath)) {
+      throw new BackupError(
+        `A database was created at ${dbPath} while the restore ran (is the scheduler running?); nothing was replaced. `
+        + 'Stop the scheduler service and retry.',
+        'DISPATCHER_RUNNING',
+      );
+    }
+    return;
+  }
+  setDbPath(dbPath);
+  let holder = null;
+  let checkpointed = false;
+  let readable = true;
+  try {
+    try {
+      holder = getDispatcherLease(DISPATCHER_LEASE_NAME);
+    } catch (err) {
+      if (!/no such table/i.test(err.message)) {
+        readable = false;
+        // --force: the operator confirmed the service is stopped and the DB is damaged.
+        if (!force) {
+          throw new BackupError(
+            `Cannot re-check the dispatcher lease (${err.message}); nothing was replaced`,
+            'LEASE_CHECK_FAILED',
+            { cause: err },
+          );
+        }
+      }
+    }
+    if (readable && !holder?.active) checkpointed = checkpointForReplace();
+  } finally {
+    closeDb();
+  }
+  if (holder?.active) {
+    throw new BackupError(
+      `Refusing to replace the DB: the dispatcher lease was taken by ${holder.owner_id} during the restore; `
+      + 'nothing was replaced. Stop the scheduler service first.',
+      'DISPATCHER_RUNNING',
+    );
+  }
+  if (readable && !checkpointed) throw walBusyError();
+}
+
 function restore({ force = false } = {}) {
   // Refuse before touching anything while a dispatcher is running against
   // this DB; replacing the file under it corrupts or loses data.
-  const lease = existsSync(DB_PATH) ? holdDispatcherLeaseForRestore(DB_PATH, { force }) : null;
+  const dbExisted = existsSync(DB_PATH);
+  const lease = dbExisted ? holdDispatcherLeaseForRestore(DB_PATH, { force }) : null;
   let replaced = false;
   try {
     return restoreLatest({
-      beforeReplace: () => lease?.confirmAndClose(),
+      beforeReplace: () => (lease
+        ? lease.confirmAndClose()
+        : assertNoDispatcherStarted(DB_PATH, { dbExisted, force })),
       afterReplace: () => { replaced = true; },
     });
   } finally {
@@ -433,6 +509,8 @@ function restoreLatest({ beforeReplace, afterReplace } = {}) {
   // swap atomically. Everything committed before this point is in the
   // pre-restore copy above.
   const replacement = `${DB_PATH}.restore-tmp`;
+  // A leftover from an earlier failed run would keep its old mode.
+  try { unlinkSync(replacement); } catch {}
   copyFileSync(downloadPath, replacement);
   if (process.platform !== 'win32') chmodSync(replacement, 0o600);
   try {
