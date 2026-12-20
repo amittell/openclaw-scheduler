@@ -78,25 +78,50 @@ function timeAgo(dateStr) {
 const DELIVERY_SENTINELS = ['HEARTBEAT_OK', 'NO_FLUSH', 'IDEMPOTENT_SKIP'];
 
 /**
- * Strip common shell output noise from delivery content:
- * - "stdout:\n" prefix added by the shell strategy
- * - Timestamped INFO log lines like "[2026-03-31 00:21:03] INFO ..."
- * Keep lines that look like actual results.
+ * Strip common shell output noise from a shell job's delivery content:
+ * - the "stdout:"/"stderr:" block label the shell strategy puts first
+ * - timestamped INFO/DEBUG log lines like "[2026-03-31 00:21:03] INFO ..."
+ *
+ * Only bodies that start with that block label are shell output; agent
+ * reports and other bodies pass through untouched. Blank lines are kept
+ * (runs of three or more collapse to one empty line) and WARN lines are kept,
+ * since they are often what the job meant to report (review L4).
+ *
+ * A long Telegram body is split into parts that start with "[i/n] ". The
+ * prefix is set aside before the label check, and a later part, which has no
+ * label of its own, is cleaned when the caller says part 1 was shell output.
  */
-function cleanShellOutput(text) {
-  let cleaned = text;
-  // Strip leading "stdout:" or "stderr:" prefix
-  cleaned = cleaned.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
-  // Remove timestamped log lines (keep everything else)
-  const lines = cleaned.split('\n');
-  const meaningful = lines.filter(line => {
-    const trimmed = line.trim();
-    if (!trimmed) return false;
-    // Skip lines like "[2026-03-31 00:21:03] INFO === Auto-Settle starting ==="
-    if (/^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(INFO|DEBUG|WARN)\s/.test(trimmed)) return false;
-    return true;
-  });
-  return meaningful.join('\n').trim();
+const SHELL_BLOCK_LABEL_RE = /^(?:stdout|stderr):\s*/i;
+const SHELL_LOG_NOISE_RE = /^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(?:INFO|DEBUG)\s/;
+// A failed announce-always shell job's body starts with the scheduler's own
+// failure header above the labelled output; keep the header, clean the rest.
+const SHELL_FAILURE_HEADER_RE = /^\u26a0\ufe0f Shell job failed: [^\n]*\n\n/;
+// The part prefix splitDeliveryBody() puts on each part of a multipart delivery.
+const DELIVERY_PART_PREFIX_RE = /^\[\d+\/\d+\] /;
+
+function splitShellBody(text) {
+  const partPrefix = text.match(DELIVERY_PART_PREFIX_RE)?.[0] || '';
+  const rest = text.slice(partPrefix.length);
+  const header = rest.match(SHELL_FAILURE_HEADER_RE)?.[0] || '';
+  return { partPrefix, header, output: rest.slice(header.length) };
+}
+
+/** Whether a delivery body (or the first part of one) is labelled shell output. */
+export function isShellOutputBody(text) {
+  return SHELL_BLOCK_LABEL_RE.test(splitShellBody(String(text ?? '')).output);
+}
+
+function cleanShellOutput(text, { shellOutput = false } = {}) {
+  const { partPrefix, header, output } = splitShellBody(text);
+  if (!shellOutput && !SHELL_BLOCK_LABEL_RE.test(output)) return text;
+  const cleaned = output.replace(/^stdout:\s*/i, '').replace(/^stderr:\s*/i, '');
+  const body = cleaned
+    .split('\n')
+    .filter(line => !SHELL_LOG_NOISE_RE.test(line.trim()))
+    .join('\n')
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n');
+  const result = `${header}${body}`.trim();
+  return result ? `${partPrefix}${result}` : '';
 }
 
 /**
@@ -106,7 +131,7 @@ function cleanShellOutput(text) {
  * Env config:
  *   INBOX_BRAND: display name for the header (default: "Scheduler")
  */
-export function formatMessageForDelivery(msg, { brand = 'Scheduler' } = {}) {
+export function formatMessageForDelivery(msg, { brand = 'Scheduler', shellOutput = false } = {}) {
   let body = (msg.body || '').trim();
 
   // Strip sentinel tokens from the end of the body
@@ -117,7 +142,7 @@ export function formatMessageForDelivery(msg, { brand = 'Scheduler' } = {}) {
   }
 
   // Clean shell output noise
-  body = cleanShellOutput(body);
+  body = cleanShellOutput(body, { shellOutput });
 
   if (!body) return null;
 
@@ -261,6 +286,19 @@ function startDeliveryClaimHeartbeat(delivery, opts = {}) {
   };
 }
 
+// Only part 1 of a multipart delivery carries the shell block label, so a
+// later part is cleaned as shell output when its group's part 1 is.
+function laterPartOfShellOutput(db, delivery) {
+  if (!(delivery?.part_index > 1) || !delivery.delivery_group_id) return false;
+  const first = db.prepare(`
+    SELECT body FROM delivery_outbox
+    WHERE delivery_group_id = ? AND part_index = 1
+    ORDER BY rowid ASC
+    LIMIT 1
+  `).get(delivery.delivery_group_id);
+  return isShellOutputBody(first?.body);
+}
+
 export async function drainDeliveryOutbox(db, opts) {
   const {
     limit,
@@ -296,7 +334,7 @@ export async function drainDeliveryOutbox(db, opts) {
         body: delivery.body,
         subject: delivery.job_name || 'Notification',
         created_at: delivery.created_at,
-      }, { brand });
+      }, { brand, shellOutput: laterPartOfShellOutput(db, delivery) });
       if (text) await deliverText(delivery.channel, delivery.target, text, { agentId: delivery.job_agent_id ?? undefined });
       heartbeat.assertOwned();
 
