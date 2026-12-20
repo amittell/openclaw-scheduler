@@ -887,8 +887,14 @@ function runConsolidation(db) {
       if (msg.includes('duplicate column name') || msg.includes('no such table')) continue;
       if (msg.includes('non-constant default') && sql.endsWith(NON_CONSTANT_DEFAULT_SUFFIX)) {
         // The table has rows. Add the column without a default; the backfill
-        // transaction below fills it and installs the insert trigger.
-        db.exec(sql.slice(0, -NON_CONSTANT_DEFAULT_SUFFIX.length));
+        // transaction below fills it and installs the insert trigger. Another
+        // process migrating at the same time may have added the column after
+        // our first attempt failed, so a duplicate here is not an error.
+        try {
+          db.exec(sql.slice(0, -NON_CONSTANT_DEFAULT_SUFFIX.length));
+        } catch (fallbackErr) {
+          if (!(fallbackErr.message || '').includes('duplicate column name')) throw fallbackErr;
+        }
         continue;
       }
       throw err;

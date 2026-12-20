@@ -155,6 +155,42 @@ test('legacy tables without rows keep the CURRENT_TIMESTAMP column default (revi
   );
 });
 
+test('a concurrent migrator adding the timestamp column first does not fail the fallback (review M1)', async () => {
+  const dbPath = createLegacyDb('legacy-concurrent-fallback', { withRows: true });
+  closeDb();
+  setDbPath(dbPath);
+  const db = getDb();
+  // Simulate the race: each DEFAULT CURRENT_TIMESTAMP add is refused for the
+  // non-constant default, and another process adds the same column (without
+  // a default) before this one runs its fallback ALTER.
+  const originalExec = db.exec;
+  const raced = [];
+  db.exec = function execWithRace(sql) {
+    if (typeof sql === 'string' && /^ALTER TABLE \w+ ADD COLUMN \w+ TEXT DEFAULT CURRENT_TIMESTAMP$/.test(sql)) {
+      originalExec.call(this, sql.slice(0, -' DEFAULT CURRENT_TIMESTAMP'.length));
+      raced.push(sql);
+      throw new Error('Cannot add a column with non-constant default');
+    }
+    return originalExec.call(this, sql);
+  };
+  try {
+    // Before the fix the fallback ALTER threw "duplicate column name".
+    migrateConsolidate();
+  } finally {
+    db.exec = originalExec;
+  }
+  assert.ok(raced.length >= LEGACY_TIMESTAMP_COLUMNS.length, 'every legacy timestamp column went through the race');
+  for (const [table, column] of LEGACY_TIMESTAMP_COLUMNS) {
+    assert.ok(columnInfo(db, table, column), `${table}.${column} exists`);
+    const nulls = db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${column} IS NULL`).get().count;
+    assert.equal(nulls, 0, `existing ${table} rows have ${column} backfilled`);
+  }
+  assert.equal(
+    db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version,
+    SCHEDULER_SCHEMA_VERSION,
+  );
+});
+
 test('consolidation waits for another process that holds the write lock (review M2)', async () => {
   const dbPath = createLegacyDb('legacy-locked', { withRows: false });
   const lockedMarker = join(tmpRoot, 'legacy-locked.ready');
