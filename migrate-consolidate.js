@@ -126,8 +126,9 @@ function nextRunFromCron(cronExpr, tz) {
 // on startup, so the first start after an upgrade can run it in several
 // processes at once. While one of them holds the write lock for a long
 // backfill, the others wait this long for it (instead of the connection's
-// usual 5 s) and then find the work already done.
-const MIGRATION_BUSY_TIMEOUT_MS = 60_000;
+// usual 5 s) and then find the work already done. initDb() in db.js keeps
+// the same timeout through the schema re-apply that follows.
+export const MIGRATION_BUSY_TIMEOUT_MS = 60_000;
 
 export default function migrateConsolidate() {
   const db = getDb();
@@ -190,11 +191,19 @@ function runConsolidation(db) {
       .some((foreignKey) => foreignKey.from === 'source_run_id');
   const trackerColumns = columnsFor('task_tracker');
   const trackerAgentColumns = columnsFor('task_tracker_agents');
-  const completionDebtColumns = columnsFor('completion_debts');
-  const completionDebtSql = hasTable('completion_debts')
-    ? db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'completion_debts'").get()?.sql || ''
-    : '';
-  const completionDebtHasTableUnique = /UNIQUE\s*\(\s*task_label\s*,\s*delivery_scope\s*\)/i.test(completionDebtSql);
+  const completionDebtShape = () => {
+    const sql = hasTable('completion_debts')
+      ? db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'completion_debts'").get()?.sql || ''
+      : '';
+    return {
+      columns: columnsFor('completion_debts'),
+      hasTableUnique: /UNIQUE\s*\(\s*task_label\s*,\s*delivery_scope\s*\)/i.test(sql),
+    };
+  };
+  const {
+    columns: completionDebtColumns,
+    hasTableUnique: completionDebtHasTableUnique,
+  } = completionDebtShape();
   const outboxColumns = columnsFor('delivery_outbox');
   const evidenceColumns = columnsFor('evidence_records');
   const evidenceHasForeignKeys = hasTable('evidence_records')
@@ -514,6 +523,17 @@ function runConsolidation(db) {
     const where = whereMatch ? whereMatch[1] : null;
     return where !== null && normalizeWhereClause(where) === normalizeWhereClause(spec.where);
   };
+  // A legacy timestamp column added without a default (see
+  // LEGACY_TIMESTAMP_COLUMNS) needs the insert trigger the backfill
+  // transaction installs. The fallback ALTER commits on its own, so a run
+  // interrupted before that transaction leaves the column without either;
+  // this keeps such a database from passing as already up to date.
+  const legacyTimestampColumnsHaveDefaults = () => LEGACY_TIMESTAMP_COLUMNS.every(([table, column]) => {
+    const info = columnInfoFor(table).find((entry) => entry.name === column);
+    return !info
+      || info.dflt_value !== null
+      || hasTrigger(`trg_legacy_${table}_${column}_default`);
+  });
   const recordedVersionCount = hasTable('schema_migrations')
     ? db.prepare(`
         SELECT COUNT(DISTINCT version) AS count
@@ -558,6 +578,7 @@ function runConsolidation(db) {
     && schemaNoOpIndexes.every(hasIndex)
     && schemaNoOpTriggers.every(hasTrigger)
     && criticalUniqueIndexes.every(criticalIndexMatches)
+    && legacyTimestampColumnsHaveDefaults()
     && requiredPartialIndexes.every(partialIndexMatches)
     && legacyAtIsoCount === 0
     && legacyPayloadMismatchCount === 0
@@ -1154,9 +1175,13 @@ function runConsolidation(db) {
   // task_label primary key could not represent overlapping or re-dispatched
   // runs with the same human label, so rebuild the table with a surrogate key
   // and a composite uniqueness constraint.
+  // The shape is read again here, under this transaction's write lock: a
+  // migrator that waited for another one must not repeat a rebuild that has
+  // already been committed (the legacy rebuild assigns new random ids).
+  const completionDebtsNow = completionDebtShape();
   if (
     hasTable('completion_debts')
-    && (!completionDebtColumns.has('id') || !completionDebtColumns.has('delivery_scope'))
+    && (!completionDebtsNow.columns.has('id') || !completionDebtsNow.columns.has('delivery_scope'))
   ) {
     db.exec(`
       DROP TABLE IF EXISTS completion_debts_v28;
@@ -1224,7 +1249,7 @@ function runConsolidation(db) {
       DROP TABLE completion_debts;
       ALTER TABLE completion_debts_v28 RENAME TO completion_debts;
     `);
-  } else if (hasTable('completion_debts') && completionDebtHasTableUnique) {
+  } else if (hasTable('completion_debts') && completionDebtsNow.hasTableUnique) {
     // Early v28 candidates declared both a table-level UNIQUE constraint and
     // the named unique index repaired below. Rebuild once so each write updates
     // only the named index while preserving every debt row verbatim.

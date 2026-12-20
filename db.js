@@ -53,7 +53,11 @@ function readBundledSchema() {
 
 function applySchemaText(db, schema, label) {
   try {
-    db.transaction(() => db.exec(schema))();
+    // BEGIN IMMEDIATE: take the write lock before the first statement reads.
+    // A deferred transaction that starts by reading cannot wait for another
+    // writer when it upgrades to a write; it fails at once with "database is
+    // locked", which is what a second process starting at the same time hit.
+    db.transaction(() => db.exec(schema)).immediate();
   } catch (err) {
     throw dbInitError(label, err);
   }
@@ -85,13 +89,18 @@ export async function initDb() {
   } catch (err) {
     throw dbInitError('database inspect', err);
   }
+  let consolidation;
+  try {
+    consolidation = await import('./migrate-consolidate.js');
+  } catch (err) {
+    throw dbInitError('consolidation migration', err);
+  }
   const applySchema = (label) => {
     applySchemaText(db, schema, label);
   };
-  const runConsolidate = async () => {
+  const runConsolidate = () => {
     try {
-      const { default: consolidate } = await import('./migrate-consolidate.js');
-      const applied = consolidate();
+      const applied = consolidation.default();
       if (applied) {
         process.stderr.write(`${new Date().toISOString()} [db] Consolidation migration applied\n`);
       }
@@ -101,23 +110,31 @@ export async function initDb() {
     }
   };
 
-  if (hasUserTables) {
-    // Existing installs: normalize via migration first so schema re-apply doesn't
-    // trip over legacy partial tables/indexes.
-    const migrated = await runConsolidate();
-    if (migrated) applySchema('schema apply');
+  // Several processes can run this at once on the first start after an
+  // upgrade. Keep the consolidation's longer busy timeout through the schema
+  // (re-)apply too, so a process that has finished consolidating waits for
+  // one that is still migrating instead of failing with "database is locked".
+  const previousBusyTimeout = Number(db.pragma('busy_timeout', { simple: true })) || 0;
+  db.pragma(`busy_timeout = ${Math.max(previousBusyTimeout, consolidation.MIGRATION_BUSY_TIMEOUT_MS)}`);
+  try {
+    if (hasUserTables) {
+      // Existing installs: normalize via migration first so schema re-apply doesn't
+      // trip over legacy partial tables/indexes.
+      if (runConsolidate()) applySchema('schema apply');
+      return db;
+    }
+
+    // Net-new installs: create the baseline schema, then run consolidation in case
+    // a package upgrade adds idempotent backfills the base schema doesn't need.
+    applySchema('initial schema apply');
+
+    // Re-apply schema so indexes/table defs are fully aligned after consolidation.
+    if (runConsolidate()) applySchema('schema re-apply');
+
     return db;
+  } finally {
+    db.pragma(`busy_timeout = ${previousBusyTimeout}`);
   }
-
-  // Net-new installs: create the baseline schema, then run consolidation in case
-  // a package upgrade adds idempotent backfills the base schema doesn't need.
-  applySchema('initial schema apply');
-  const migrated = await runConsolidate();
-
-  // Re-apply schema so indexes/table defs are fully aligned after consolidation.
-  if (migrated) applySchema('schema re-apply');
-
-  return db;
 }
 
 /**

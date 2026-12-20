@@ -1,14 +1,15 @@
 import './isolate-environment.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import Database from 'better-sqlite3';
 
-import { closeDb, getDb, initDb, setDbPath } from '../db.js';
+import { applyBundledSchema, closeDb, getDb, initDb, setDbPath } from '../db.js';
 import migrateConsolidate from '../migrate-consolidate.js';
 import { sendMessage } from '../messages.js';
 import { SCHEDULER_SCHEMA_VERSION } from '../scheduler-schema.js';
@@ -91,6 +92,39 @@ async function openDb(dbPath) {
   setDbPath(dbPath);
   await initDb();
   return getDb();
+}
+
+// Starts another process that takes the database's write lock (BEGIN
+// IMMEDIATE plus an uncommitted write) and holds it for holdMs. Resolves once
+// the lock is held; `exit` resolves with the holder's exit code.
+async function holdWriteLock(dbPath, name, holdMs) {
+  const lockedMarker = join(tmpRoot, `${name}.ready`);
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+    import Database from 'better-sqlite3';
+    import { writeFileSync } from 'node:fs';
+    const db = new Database(process.env.LOCK_DB_PATH);
+    db.exec('BEGIN IMMEDIATE');
+    db.exec("CREATE TABLE other_process_probe (id TEXT); INSERT INTO other_process_probe (id) VALUES ('written')");
+    writeFileSync(process.env.LOCK_READY_PATH, 'locked');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.LOCK_HOLD_MS));
+    db.exec('COMMIT');
+    db.close();
+  `], {
+    cwd: root,
+    env: { ...process.env, LOCK_DB_PATH: dbPath, LOCK_READY_PATH: lockedMarker, LOCK_HOLD_MS: String(holdMs) },
+    stdio: ['ignore', 'ignore', 'pipe'],
+    windowsHide: true,
+  });
+  const lock = { stderr: '' };
+  holder.stderr.on('data', chunk => { lock.stderr += chunk; });
+  lock.exit = new Promise(resolveExit => holder.on('exit', code => resolveExit(code)));
+
+  const deadline = Date.now() + 15_000;
+  while (!existsSync(lockedMarker)) {
+    assert.ok(Date.now() < deadline, `lock holder did not start: ${lock.stderr}`);
+    await delay(20);
+  }
+  return lock;
 }
 
 function columnInfo(db, table, column) {
@@ -193,40 +227,14 @@ test('a concurrent migrator adding the timestamp column first does not fail the 
 
 test('consolidation waits for another process that holds the write lock (review M2)', async () => {
   const dbPath = createLegacyDb('legacy-locked', { withRows: false });
-  const lockedMarker = join(tmpRoot, 'legacy-locked.ready');
   // Longer than the connection's usual 5 s busy timeout, which is what a
   // second process migrating at the same time used to fail on.
-  const holdMs = 7000;
-  const holder = spawn(process.execPath, ['--input-type=module', '-e', `
-    import Database from 'better-sqlite3';
-    import { writeFileSync } from 'node:fs';
-    const db = new Database(process.env.LOCK_DB_PATH);
-    db.exec('BEGIN IMMEDIATE');
-    db.exec("CREATE TABLE other_process_probe (id TEXT); INSERT INTO other_process_probe (id) VALUES ('written')");
-    writeFileSync(process.env.LOCK_READY_PATH, 'locked');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.LOCK_HOLD_MS));
-    db.exec('COMMIT');
-    db.close();
-  `], {
-    cwd: root,
-    env: { ...process.env, LOCK_DB_PATH: dbPath, LOCK_READY_PATH: lockedMarker, LOCK_HOLD_MS: String(holdMs) },
-    stdio: ['ignore', 'ignore', 'pipe'],
-    windowsHide: true,
-  });
-  let holderStderr = '';
-  holder.stderr.on('data', chunk => { holderStderr += chunk; });
-  const holderExit = new Promise(resolveExit => holder.on('exit', code => resolveExit(code)));
-
-  const deadline = Date.now() + 15_000;
-  while (!existsSync(lockedMarker)) {
-    assert.ok(Date.now() < deadline, `lock holder did not start: ${holderStderr}`);
-    await delay(20);
-  }
+  const lock = await holdWriteLock(dbPath, 'legacy-locked', 7000);
 
   const startedAt = Date.now();
   const db = await openDb(dbPath);
   const waitedMs = Date.now() - startedAt;
-  assert.equal(await holderExit, 0, holderStderr);
+  assert.equal(await lock.exit, 0, lock.stderr);
   assert.ok(waitedMs >= 1000, `consolidation ran while the other process held the lock (${waitedMs} ms)`);
   assert.equal(
     db.prepare('SELECT COUNT(*) AS count FROM other_process_probe').get().count,
@@ -266,4 +274,169 @@ test('consolidation records and refuses versions from SCHEDULER_SCHEMA_VERSION (
     err => err.code === 'SCHEMA_VERSION_UNSUPPORTED'
       && err.message.includes(`newer than supported version ${SCHEDULER_SCHEMA_VERSION}`),
   );
+});
+
+test('schema apply waits for another process that holds the write lock (review M2)', async () => {
+  const dbPath = join(tmpRoot, 'schema-apply-locked.db');
+  await openDb(dbPath);
+  // Shorter than the usual 5 s busy timeout. Before the fix the schema apply
+  // ran in a deferred transaction, read first, and then failed at once with
+  // "database is locked" when it tried to write.
+  const lock = await holdWriteLock(dbPath, 'schema-apply-locked', 1500);
+
+  const startedAt = Date.now();
+  applyBundledSchema('locked schema apply');
+  const waitedMs = Date.now() - startedAt;
+  assert.equal(await lock.exit, 0, lock.stderr);
+  assert.ok(waitedMs >= 500, `the schema apply waited for the other process (${waitedMs} ms)`);
+  assert.equal(
+    getDb().prepare('SELECT COUNT(*) AS count FROM other_process_probe').get().count,
+    1,
+    'the other process committed its write',
+  );
+});
+
+test('initDb keeps the migration busy timeout through the schema re-apply (review M2)', async () => {
+  const dbPath = createLegacyDb('legacy-reapply-timeout', { withRows: false });
+  const schemaText = readFileSync(join(root, 'schema.sql'), 'utf8');
+  closeDb();
+  setDbPath(dbPath);
+  const db = getDb();
+  const originalExec = db.exec;
+  const schemaApplyTimeouts = [];
+  db.exec = function execWithTimeoutProbe(sql) {
+    if (sql === schemaText) schemaApplyTimeouts.push(this.pragma('busy_timeout', { simple: true }));
+    return originalExec.call(this, sql);
+  };
+  try {
+    await initDb();
+  } finally {
+    db.exec = originalExec;
+  }
+  assert.ok(schemaApplyTimeouts.length > 0, 'the schema was re-applied after consolidation');
+  // Before the fix the re-apply ran after consolidation had already restored
+  // the usual 5 s, so a process still migrating could make it fail.
+  for (const timeout of schemaApplyTimeouts) {
+    assert.ok(timeout >= 60_000, `schema re-apply ran with busy_timeout ${timeout}`);
+  }
+  assert.equal(db.pragma('busy_timeout', { simple: true }), 5000, 'the usual busy timeout is restored');
+});
+
+test('a migrator that waited for another one does not rebuild completion_debts again (review M2)', async () => {
+  const dbPath = createLegacyDb('legacy-completion-debts', { withRows: false });
+  const seed = new Database(dbPath);
+  try {
+    // Pre-v28 completion debts: keyed by task_label, no id or delivery_scope.
+    seed.exec(`
+      CREATE TABLE completion_debts (
+        task_label              TEXT PRIMARY KEY,
+        session_key             TEXT,
+        source                  TEXT NOT NULL DEFAULT 'dispatch',
+        status                  TEXT NOT NULL DEFAULT 'tracking',
+        open_reason             TEXT,
+        close_reason            TEXT,
+        opened_at               TEXT,
+        closed_at               TEXT,
+        last_checkin_at         TEXT,
+        last_progress_at        TEXT,
+        last_visible_update_at  TEXT,
+        final_reported_at       TEXT,
+        last_reminder_at        TEXT,
+        reminder_count          INTEGER NOT NULL DEFAULT 0,
+        awaiting_user           INTEGER NOT NULL DEFAULT 0,
+        no_reply                INTEGER NOT NULL DEFAULT 0,
+        metadata                TEXT,
+        created_at              TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at              TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO completion_debts (task_label, session_key) VALUES ('legacy-task', 'session-1');
+    `);
+  } finally {
+    seed.close();
+  }
+
+  closeDb();
+  setDbPath(dbPath);
+  const db = getDb();
+  // This process has inspected the schema and is about to migrate when
+  // another process migrates the whole database first (as if this one had
+  // been waiting for its write lock).
+  const originalExec = db.exec;
+  let otherMigrator = null;
+  let idsAfterOtherMigrator = null;
+  db.exec = function execAfterOtherMigrator(sql) {
+    if (!otherMigrator) {
+      otherMigrator = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        const { closeDb, setDbPath } = await import(process.env.DB_MODULE_URL);
+        const { default: migrateConsolidate } = await import(process.env.CONSOLIDATE_MODULE_URL);
+        setDbPath(process.env.MIGRATE_DB_PATH);
+        if (!migrateConsolidate()) throw new Error('the other migrator found nothing to do');
+        closeDb();
+      `], {
+        cwd: root,
+        env: {
+          ...process.env,
+          DB_MODULE_URL: pathToFileURL(join(root, 'db.js')).href,
+          CONSOLIDATE_MODULE_URL: pathToFileURL(join(root, 'migrate-consolidate.js')).href,
+          MIGRATE_DB_PATH: dbPath,
+        },
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      idsAfterOtherMigrator = db.prepare('SELECT id, delivery_scope FROM completion_debts ORDER BY task_label').all();
+    }
+    return originalExec.call(this, sql);
+  };
+  try {
+    migrateConsolidate();
+  } finally {
+    db.exec = originalExec;
+  }
+
+  assert.equal(otherMigrator?.status, 0, otherMigrator?.stderr);
+  assert.equal(idsAfterOtherMigrator.length, 1, 'the other migrator rebuilt completion_debts');
+  assert.match(idsAfterOtherMigrator[0].id, /^[0-9a-f]{32}$/);
+  // Before the fix this process repeated the legacy rebuild from its earlier
+  // reading of the schema and gave the debt a new random id.
+  assert.deepEqual(
+    db.prepare('SELECT id, delivery_scope FROM completion_debts ORDER BY task_label').all(),
+    idsAfterOtherMigrator,
+    'the completion debt keeps the id the first migration gave it',
+  );
+});
+
+test('an upgrade interrupted after the fallback ALTER is repaired on the next start (review M1)', async () => {
+  const dbPath = createLegacyDb('legacy-interrupted-fallback', { withRows: true });
+  const db = await openDb(dbPath);
+  assert.equal(migrateConsolidate(), false, 'the upgraded database is a consolidation no-op');
+
+  // A start that added the columns without a default (the fallback ALTER
+  // commits on its own) and stopped before the backfill transaction
+  // committed: no insert triggers, timestamps still NULL.
+  for (const [table, column] of LEGACY_TIMESTAMP_COLUMNS) {
+    db.exec(`DROP TRIGGER trg_legacy_${table}_${column}_default`);
+  }
+  db.exec('UPDATE messages SET created_at = NULL');
+
+  // Before the fix the no-op check passed and the repair never ran again.
+  assert.equal(migrateConsolidate(), true, 'consolidation runs again to finish the repair');
+  for (const [table, column] of LEGACY_TIMESTAMP_COLUMNS) {
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+        .get(`trg_legacy_${table}_${column}_default`).count,
+      1,
+      `${table}.${column} has its insert trigger again`,
+    );
+  }
+  assert.equal(
+    db.prepare('SELECT COUNT(*) AS count FROM messages WHERE created_at IS NULL').get().count,
+    0,
+    'existing messages are stamped again',
+  );
+  const message = sendMessage({ from_agent: 'a', to_agent: 'b', body: 'after the repair' });
+  assert.ok(
+    db.prepare('SELECT created_at FROM messages WHERE id = ?').get(message.id).created_at,
+    'a message inserted after the repair has created_at',
+  );
+  assert.equal(migrateConsolidate(), false, 'the repaired database is a no-op again');
 });
