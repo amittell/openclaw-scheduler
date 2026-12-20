@@ -156,6 +156,34 @@ test('a job the failed run asked to disable stays disabled after the fallback', 
   assert.equal(retryRows(job.id).length, 0);
 });
 
+test('a run whose error evidence cannot be recorded is quarantined, not left running', async () => {
+  const job = fixture({ delivery_mode: 'announce', delivery_to: 'not-an-id' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+  let evidenceAttempts = 0;
+  // Stands in for a declared evidence provider that cannot produce evidence
+  // for the fallback's error status (a signed v4 provider, for example).
+  deps.persistTerminalEvidence = () => {
+    evidenceAttempts += 1;
+    throw new Error('synthetic provider requires signed evidence');
+  };
+
+  await assert.rejects(
+    finalizeDispatch(job, ctx, result('ok', 'synthetic work finished'), deps),
+    /requires both channel and target/,
+  );
+
+  assert.equal(evidenceAttempts, 1, 'the evidence failure is not retried with other fields');
+  const quarantined = getRun(run.id);
+  assert.equal(quarantined.status, 'recovery_blocked', 'the run is not left running');
+  assert.match(quarantined.error_message, /Terminal evidence could not be recorded: synthetic provider/);
+  assert.equal(getJob(job.id).enabled, 0, 'the job waits for an operator');
+  assert.equal(getDispatch(claimed.id).status, 'failed', 'the dispatch is not left claimed');
+  assert.equal(getIdempotencyEntry(idemKey).status, 'released');
+  assert.equal(retryRows(job.id).length, 0);
+  assert.equal(deliveryRows(job.id).length, 0);
+});
+
 test('a delete_after_run job with another active run still ends its finished run', async () => {
   const job = fixture({ delete_after_run: 1 });
   const { claimed, run, idemKey } = claimedOccurrence(job);
@@ -199,4 +227,23 @@ test('a missing [IMAGE:] file is skipped with a note and the run completes ok', 
     .prepare('SELECT name FROM delivery_attachments WHERE outbox_id = ? ORDER BY ordinal ASC')
     .all(deliveries[0].id);
   assert.deepEqual(attachments.map(row => row.name), ['present-chart.png'], 'the readable attachment is kept');
+});
+
+test('an [IMAGE:] path below a regular file is skipped without its path in the note', async () => {
+  const notADirectory = join(tempRoot, 'report.txt');
+  writeFileSync(notADirectory, 'synthetic text');
+  const job = fixture({ delivery_mode: 'announce', delivery_channel: 'telegram', delivery_to: '123456' });
+  const { claimed, run, idemKey } = claimedOccurrence(job);
+  const { deps, ctx } = setup(job, run, claimed, idemKey);
+
+  await finalizeDispatch(job, ctx, result('ok', 'daily report text', {
+    imageAttachments: [join(notADirectory, 'chart.png')],
+  }), deps);
+
+  assert.equal(getRun(run.id).status, 'ok');
+  const deliveries = deliveryRows(job.id);
+  assert.equal(deliveries.length, 1);
+  // lstat fails with ENOTDIR, whose message holds the full quoted path.
+  assert.equal(deliveries[0].body, 'daily report text\n\nattachment chart.png skipped: file not found');
+  assert.ok(!deliveries[0].body.includes(tempRoot), 'the source path is not in the delivered text');
 });
