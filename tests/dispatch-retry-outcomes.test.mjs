@@ -459,7 +459,7 @@ test('gateway token and error log follow a relocated OpenClaw state dir', (t) =>
   );
 });
 
-function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttemptAtMs = null } = {}) {
+function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttemptAtMs = null, storeRow = null } = {}) {
   const root = makeRoot(t, 'lane');
   const stateDir = join(root, 'openclaw-state');
   const dispatchState = join(root, 'dispatch-state');
@@ -468,8 +468,12 @@ function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttempt
   mkdirSync(join(stateDir, 'logs'), { recursive: true });
   mkdirSync(dispatchState, { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  // The session is not in the local store; the gateway does not list it either.
-  writeFileSync(join(stateDir, 'agents', 'main', 'sessions', 'sessions.json'), '{}');
+  const spawnedAtMs = Date.now() - 20 * 60_000;
+  // By default the session is not in the local store; the gateway does not list it either.
+  writeFileSync(
+    join(stateDir, 'agents', 'main', 'sessions', 'sessions.json'),
+    JSON.stringify(storeRow ? { [SESSION_KEY]: storeRow(spawnedAtMs) } : {}),
+  );
   writeFileSync(join(binDir, 'openclaw'), [
     '#!/usr/bin/env node',
     "process.stdout.write(JSON.stringify({ ok: true, sessions: [] }));",
@@ -477,7 +481,6 @@ function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttempt
   ].join('\n'));
   chmodSync(join(binDir, 'openclaw'), 0o755);
   writeFileSync(join(root, 'config.json'), JSON.stringify({ name: 'retry-test' }));
-  const spawnedAtMs = Date.now() - 20 * 60_000;
   writeFileSync(join(dispatchState, 'labels.json'), JSON.stringify({
     reused: {
       sessionKey: SESSION_KEY,
@@ -500,8 +503,8 @@ function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttempt
   return { root, stateDir, dispatchState, binDir };
 }
 
-function runStatus(fix) {
-  const result = spawnSync(process.execPath, [INDEX_PATH, 'status', '--label', 'reused'], {
+function runStatus(fix, args = ['status', '--label', 'reused']) {
+  const result = spawnSync(process.execPath, [INDEX_PATH, ...args], {
     encoding: 'utf8',
     timeout: 45_000,
     env: {
@@ -562,4 +565,37 @@ test('a retry attempt recorded before this run spawned does not narrow the bound
   const status = runStatus(fix);
   assert.equal(status.status, 'error');
   assert.match(status.error, /529/);
+});
+
+// -- 529 continuation: the retried attempt's terminal store row ------------
+
+// The retried attempt ended `failed` in the session store before the retry was
+// sent; the continuation's send outcome was unknown, so the label is running.
+function staleFailedRowFixture(t, rowUpdatedAtMs) {
+  return statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      status: 'failed',
+      abortedLastRun: true,
+      updatedAt: new Date(rowUpdatedAtMs(spawnedAtMs)).toISOString(),
+    }),
+  });
+}
+
+test('a failed store row from before the current retry attempt keeps the continuation monitored', { timeout: 60_000 }, (t) => {
+  const fix = staleFailedRowFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000);
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+  assert.equal(status.error, null);
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 0, JSON.stringify(sync));
+});
+
+test('a failed store row written after the current retry attempt still interrupts the label', { timeout: 60_000 }, (t) => {
+  const fix = staleFailedRowFixture(t, () => Date.now() - 5_000);
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 1, JSON.stringify(sync));
+  assert.equal(sync.details[0].to, 'interrupted');
+  const status = runStatus(fix);
+  assert.equal(status.status, 'interrupted', JSON.stringify(status));
 });

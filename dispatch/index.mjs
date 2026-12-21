@@ -1391,7 +1391,8 @@ function checkSessionTurnAborted(labelEntry, sessionsStore) {
  *                                                Pass false to get a distinct "spawn likely failed"
  *                                                reason instead of "session not found in sessions store".
  * @param {number}      [spawnedAtMs=0]  - Timestamp (ms) when the session was spawned (0 = unknown)
- * @param {number}      [retryAttemptAtMs=0] - When the current 529 retry was sent (0 = none)
+ * @param {number}      [retryAttemptAtMs=0] - When the current 529 retry was sent (0 = none);
+ *                                                a terminal store status older than it is ignored
  * @returns {{ shouldResolve: boolean, reason: string, lastActivity: number|null, is529?: boolean, errorMsg?: string }}
  */
 function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0, retryAttemptAtMs = 0) {
@@ -1471,10 +1472,14 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
   const updatedAtMs = toTimestampMs(entry.updatedAt);
   const lastActivityAtMs = toTimestampMs(entry.lastActivityAt);
   const jsonlMtimeMs = getSessionJsonlMtimeMs(agent, entry.sessionId);
-  const activityTimes = [updatedAtMs, lastActivityAtMs, jsonlMtimeMs].filter(t => typeof t === 'number');
+  // A terminal status recorded before the current 529 retry belongs to the
+  // retried attempt: ignore it, and count the retry send as the latest activity.
+  const staleTerminal = isStaleTerminalSessionEntry(entry, retryAttemptAtMs);
+  const activityTimes = [updatedAtMs, lastActivityAtMs, jsonlMtimeMs, staleTerminal ? retryAttemptAtMs : null]
+    .filter(t => typeof t === 'number');
   const lastActivity = activityTimes.length ? Math.max(...activityTimes) : null;
   const silenceMs = lastActivity === null ? Infinity : Date.now() - lastActivity;
-  const sessionStatus = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
+  const sessionStatus = (staleTerminal || typeof entry.status !== 'string') ? '' : entry.status.trim().toLowerCase();
 
   if (isTerminalAbnormalSessionStatus(sessionStatus)) {
     const terminalReason = entry.abortedLastRun === true
@@ -1629,10 +1634,25 @@ function isTerminalAbnormalSessionStatus(status) {
   return TERMINAL_ABNORMAL_SESSION_STATUSES.has(status);
 }
 
-function hasTerminalSessionStoreStatus(sessionEntry) {
+/**
+ * A terminal session-store row last updated before the current 529 retry
+ * attempt (see laneErrorRetryBoundMs) is the retried attempt's end state, not
+ * the continuation's. A row without a usable updatedAt is not treated as stale.
+ */
+function isStaleTerminalSessionEntry(sessionEntry, retryAttemptAtMs = 0) {
+  if (!Number.isFinite(retryAttemptAtMs) || retryAttemptAtMs <= 0) return false;
   const sessionStatus =
     typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '';
-  return TERMINAL_SESSION_STATUSES.has(sessionStatus);
+  if (!TERMINAL_SESSION_STATUSES.has(sessionStatus)) return false;
+  const updatedAtMs = toTimestampMs(sessionEntry.updatedAt);
+  return updatedAtMs !== null && updatedAtMs < retryAttemptAtMs;
+}
+
+function hasTerminalSessionStoreStatus(sessionEntry, retryAttemptAtMs = 0) {
+  const sessionStatus =
+    typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '';
+  return TERMINAL_SESSION_STATUSES.has(sessionStatus)
+    && !isStaleTerminalSessionEntry(sessionEntry, retryAttemptAtMs);
 }
 
 // -- Watchdog Helpers -----------------------------------------
@@ -3257,9 +3277,10 @@ function cmdStatus(flags) {
         const sessionEntry = sessionsStore?.[entry.sessionKey];
 
         let check;
-        if (hasTerminalSessionStoreStatus(sessionEntry)) {
+        if (hasTerminalSessionStoreStatus(sessionEntry, laneErrorRetryBoundMs(entry))) {
           // A gateway-recorded terminal status should win immediately, even if
-          // the watcher heartbeat is still fresh from just before the abort.
+          // the watcher heartbeat is still fresh from just before the abort
+          // (unless it predates the current 529 retry attempt).
           check = checkSessionDone(entry.sessionKey, sessionsStore, idleThresholdMs, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
         } else if (ageMs < STARTUP_GRACE_MS) {
           // Within startup grace -- never auto-resolve
@@ -3632,7 +3653,7 @@ function cmdSync(flags) {
     const hardCeilingMsSync = syncPolicy.hardCeilingMs;
     const sessionEntry = syncStore?.[entry.sessionKey];
 
-    if (hasTerminalSessionStoreStatus(sessionEntry)) {
+    if (hasTerminalSessionStoreStatus(sessionEntry, laneErrorRetryBoundMs(entry))) {
       const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
       if (!check.shouldResolve) continue;
       const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
