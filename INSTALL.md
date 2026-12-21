@@ -175,7 +175,8 @@ openclaw-scheduler migrate --json
 The default importer reads supported live data through `openclaw cron list --json`
 and `openclaw cron get <id> --json`. Cron expressions and `at` timestamps remain
 exact. An `every` interval that five-field cron cannot represent exactly is
-rejected unless you explicitly pass `--allow-inexact-every`.
+rejected unless you explicitly pass `--allow-inexact-every`; intervals longer
+than 24 hours are always rejected.
 
 For a pre-SQLite export only:
 

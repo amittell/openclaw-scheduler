@@ -27,7 +27,6 @@ No scheduler DB dependency. No dispatcher tick delay. Sessions start instantly.
 | `session-store.mjs` | Read-only SQLite-first session/transcript compatibility layer |
 | `config.example.json` | Example config |
 | `chilisaus.config.example.json` | Chilisaus branding config example |
-| `test-done-postoffice.mjs` | Done handler test |
 | `~/.openclaw/scheduler/dispatch/labels.json` | Durable label→session ledger |
 | `README.md` | This file |
 
