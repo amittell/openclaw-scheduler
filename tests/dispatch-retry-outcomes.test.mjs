@@ -9,6 +9,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   utimesSync,
@@ -887,21 +889,25 @@ function statusFixture(t, logLineAtMs, {
   return { root, stateDir, dispatchState, binDir };
 }
 
+function statusEnv(fix) {
+  return {
+    ...process.env,
+    HOME: join(fix.root, 'home'),
+    OPENCLAW_STATE_DIR: fix.stateDir,
+    PATH: `${fix.binDir}:${process.env.PATH || ''}`,
+    DISPATCH_CONFIG_DIR: fix.root,
+    DISPATCH_STATE_DIR: fix.dispatchState,
+    DISPATCH_LABELS_PATH: join(fix.dispatchState, 'labels.json'),
+    SCHEDULER_DB: join(fix.root, 'scheduler.db'),
+    OPENCLAW_GATEWAY_TOKEN: '',
+  };
+}
+
 function runStatus(fix, args = ['status', '--label', 'reused']) {
   const result = spawnSync(process.execPath, [INDEX_PATH, ...args], {
     encoding: 'utf8',
     timeout: 45_000,
-    env: {
-      ...process.env,
-      HOME: join(fix.root, 'home'),
-      OPENCLAW_STATE_DIR: fix.stateDir,
-      PATH: `${fix.binDir}:${process.env.PATH || ''}`,
-      DISPATCH_CONFIG_DIR: fix.root,
-      DISPATCH_STATE_DIR: fix.dispatchState,
-      DISPATCH_LABELS_PATH: join(fix.dispatchState, 'labels.json'),
-      SCHEDULER_DB: join(fix.root, 'scheduler.db'),
-      OPENCLAW_GATEWAY_TOKEN: '',
-    },
+    env: statusEnv(fix),
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
@@ -1932,3 +1938,132 @@ test('false spawn-failure recovery ignores store rows from before the retry atte
   assert.equal(runStatus(fresh).status, 'done');
 });
 
+// -- a delayed status, sync or stuck poll does not land on a claimed retry ---
+
+// True once process `pid` has the labels lock database open: it has read the
+// label row and is waiting for the lock to write. Only Linux exposes this
+// (/proc); elsewhere null, and the caller waits a fixed time instead.
+function holdsLockOpen(pid, lockPath) {
+  const fdDir = `/proc/${pid}/fd`;
+  if (!existsSync('/proc/self/fd')) return null;
+  try {
+    return readdirSync(fdDir).some((fd) => {
+      try {
+        return readlinkSync(join(fdDir, fd)) === lockPath;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+// Run a status, sync or stuck poll that reads the running label row and then
+// has to wait for the labels lock to write what it observed; `meanwhile`
+// rewrites the row (as another poll and a retry claim would) before the poll
+// gets the lock.
+async function runDelayedPoll(fix, args, meanwhile) {
+  const labelsPath = join(fix.dispatchState, 'labels.json');
+  const lockFile = `${resolve(labelsPath)}.lock.sqlite3`;
+  const lock = new Database(lockFile);
+  lock.exec('BEGIN IMMEDIATE');
+  const lockPath = realpathSync(lockFile);
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    lock.exec('ROLLBACK');
+    lock.close();
+  };
+  try {
+    const child = spawn(process.execPath, [INDEX_PATH, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: statusEnv(fix),
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolveExit) => child.once('exit', (code) => resolveExit(code)));
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`the poll exited without waiting to write: ${stdout} ${stderr}`);
+      }
+      const waiting = holdsLockOpen(child.pid, lockPath);
+      if (waiting === null) {
+        // No /proc: give the poll time to read the row. Reading it later only
+        // means it sees the rewritten row and writes nothing either way.
+        await new Promise((resolveWait) => setTimeout(resolveWait, 5_000));
+        break;
+      }
+      if (waiting) break;
+      if (Date.now() > deadline) {
+        child.kill('SIGKILL');
+        throw new Error(`the poll never waited on the labels lock: ${stderr}`);
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    }
+    const ledger = JSON.parse(readFileSync(labelsPath, 'utf8'));
+    meanwhile(ledger.reused);
+    writeFileSync(labelsPath, JSON.stringify(ledger));
+    release();
+    const code = await exited;
+    assert.equal(code, 0, stderr);
+    return JSON.parse(stdout);
+  } finally {
+    release();
+  }
+}
+
+// Another poll recorded the error and a watcher claimed its retry.
+function claimRetryMeanwhile(row) {
+  row.status = 'error';
+  row.error = 'FailoverError (529): upstream overloaded';
+  row.summary = 'Auto-resolved as error: 529';
+  row.outcomeRevision = 1;
+  row.retryAttemptAt = new Date(Date.now() - 1_000).toISOString();
+  claimRetryInFlight(row, 'watcher:1');
+}
+
+const DELAYED_POLLS = [
+  ['status', ['status', '--label', 'reused'], (out) => assert.equal(out.syncAction, undefined, JSON.stringify(out))],
+  ['sync', ['sync'], (out) => assert.equal(out.changes, 0, JSON.stringify(out))],
+  ['stuck', ['stuck'], (out) => assert.equal(out.auto_resolved_count, 0, JSON.stringify(out))],
+];
+
+for (const [name, args, reportsNothing] of DELAYED_POLLS) {
+  test(`a delayed ${name} poll leaves a retry claimed after it read the row intact`, { timeout: 90_000 }, async (t) => {
+    const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 60_000);
+    // Without the race this poll resolves the label as a 529 error.
+    assert.equal(runStatus(fix, ['sync', '--dry-run']).changes, 1);
+    const out = await runDelayedPoll(fix, args, claimRetryMeanwhile);
+    reportsNothing(out);
+    const label = JSON.parse(readFileSync(join(fix.dispatchState, 'labels.json'), 'utf8')).reused;
+    assert.equal(label.outcomeRevision, 1, `no new outcome is recorded: ${JSON.stringify(label)}`);
+    assert.equal(label.error, 'FailoverError (529): upstream overloaded');
+    assert.ok(activeRetryInFlight(label), 'the sender can still reconcile its continuation');
+  });
+}
+
+const MATCHING_POLLS = [
+  ['status', ['status', '--label', 'reused'], (out) => assert.match(out.syncAction, /^auto-resolved as /, JSON.stringify(out))],
+  ['sync', ['sync'], (out) => assert.equal(out.changes, 1, JSON.stringify(out))],
+  ['stuck', ['stuck'], (out) => assert.equal(out.auto_resolved_count, 1, JSON.stringify(out))],
+];
+
+for (const [name, args, reportsResolution] of MATCHING_POLLS) {
+  test(`a delayed ${name} poll still writes when only metadata changed meanwhile`, { timeout: 90_000 }, async (t) => {
+    const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 60_000);
+    const out = await runDelayedPoll(fix, args, (row) => { row.sessionId = SESSION_ID; });
+    reportsResolution(out);
+    const label = JSON.parse(readFileSync(join(fix.dispatchState, 'labels.json'), 'utf8')).reused;
+    assert.equal(label.status, 'error', JSON.stringify(label));
+    assert.match(label.error, /529/);
+    assert.equal(label.outcomeRevision, 1);
+    assert.equal(label.sessionId, SESSION_ID, 'the metadata written meanwhile is kept');
+  });
+}

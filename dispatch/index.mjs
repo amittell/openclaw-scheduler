@@ -75,8 +75,10 @@ import {
   noteTerminalOutcome,
   parseRetryExpectation,
   predatesRetryAttempt,
+  recordsTerminalOutcome,
   RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   retryAttemptBoundMs,
+  retryExpectation,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from './overload.mjs';
 import {
@@ -464,32 +466,67 @@ function loadValidatedLabels() {
   return loadLabels();
 }
 
+// Label statuses whose write records an outcome (see noteTerminalOutcome).
+const TERMINAL_OUTCOME_STATUSES = new Set(['error', 'interrupted', 'done']);
+
+/**
+ * Merge `data` into label `name` inside a mutateLabels transaction. A write
+ * that sets a terminal status records a new outcome (bumps outcomeRevision),
+ * unless the row already records that very outcome (the same status and
+ * field values): recording it again would invalidate a live 529 retry claim
+ * without any new failure, so such a write is skipped. Metadata-only updates
+ * never touch the revision. Returns false when nothing was written.
+ */
+function applyLabelUpdate(current, name, data) {
+  const setsStatus = Boolean(data) && Object.prototype.hasOwnProperty.call(data, 'status');
+  if (setsStatus && TERMINAL_OUTCOME_STATUSES.has(data.status)) {
+    const fields = { ...data };
+    delete fields.status;
+    if (recordsTerminalOutcome(current[name], data.status, fields)) return false;
+  }
+  const updated = { ...current[name], ...data, updatedAt: new Date().toISOString() };
+  if (setsStatus) noteTerminalOutcome(updated);
+  assertValidLabelSessionMetadata(name, updated);
+  current[name] = updated;
+  return true;
+}
+
 function setLabel(name, data) {
-  const labels = mutateLabels((current) => {
-    const updated = { ...current[name], ...data, updatedAt: new Date().toISOString() };
-    // A terminal status write is a new outcome even when it repeats the old
-    // values (see noteTerminalOutcome); metadata-only updates are not.
-    if (data && Object.prototype.hasOwnProperty.call(data, 'status')) noteTerminalOutcome(updated);
-    assertValidLabelSessionMetadata(name, updated);
-    current[name] = updated;
-  });
-  return labels[name];
+  return mutateLabels((current) => applyLabelUpdate(current, name, data))[name];
 }
 
 function setLabelDone(name, data) {
-  const labels = mutateLabels((current) => {
-    const updated = {
-      ...current[name],
-      ...data,
-      status: 'done',
-      error: null,
-      updatedAt: new Date().toISOString(),
-    };
-    noteTerminalOutcome(updated);
-    assertValidLabelSessionMetadata(name, updated);
-    current[name] = updated;
+  return setLabel(name, { ...data, status: 'done', error: null });
+}
+
+// The outcome status, sync and stuck record for a session the store shows completed.
+const RECOVERED_DONE_OUTCOME = Object.freeze({
+  status: 'done',
+  error: null,
+  summary: 'Recovered completed session from OpenClaw SQLite state',
+});
+
+/**
+ * Record a terminal outcome that a status, sync or stuck poll derived from
+ * what it observed, only while the label row is still the row it inspected.
+ * `seen` is retryExpectation(row) taken when the poll read the row: its run
+ * and retry attempt, status, error and outcome revision. A delayed poll can
+ * otherwise land after another poll recorded the same failure and a watcher
+ * claimed its 529 retry; writing then would bump the outcome revision and
+ * invalidate the live claim, so another continuation could be sent while the
+ * first is pending. A row that changed since it was read is left alone (the
+ * next poll observes it afresh), and so is a row that already records this
+ * outcome. Returns true only when the outcome was written: callers disarm the
+ * watchdog and report the resolution only then.
+ */
+function recordObservedOutcome(name, seen, data) {
+  let written = false;
+  mutateLabels((current) => {
+    if (!matchesRetryExpectation(current[name], seen)) return false;
+    written = applyLabelUpdate(current, name, data);
+    return written;
   });
-  return labels[name];
+  return written;
 }
 
 function effectiveCompletionSummary(entry, lastReply = null) {
@@ -3303,6 +3340,36 @@ function describeAwaitingSpawn(label, entry) {
 }
 
 /**
+ * The terminal outcome a status, sync or stuck poll records for a session
+ * that checkSessionDone resolved: a 529 error, done or interrupted. `verb`
+ * opens the summary ("Auto-resolved", "Synced"). Returns the label update and
+ * how to report it.
+ */
+function observedSessionOutcome(check, verb) {
+  if (check.is529) {
+    return {
+      action: '529 error',
+      data: {
+        status:  'error',
+        error:   check.errorMsg || `529/overload: ${check.reason}`,
+        summary: `${verb} as error: ${check.reason}`,
+      },
+    };
+  }
+  if (check.completed) return { action: 'done', data: RECOVERED_DONE_OUTCOME };
+  return {
+    action: 'interrupted',
+    data: {
+      status:  'interrupted',
+      summary: buildAutoResolvedIncompleteSummary({
+        sessionStatus: check.sessionStatus,
+        reason: check.reason,
+      }),
+    },
+  };
+}
+
+/**
  * status -- show session status for a label.
  * Syncs from gateway state for "running" sessions before returning.
  *
@@ -3337,6 +3404,9 @@ function cmdStatus(flags) {
     syncAction = `recovered false spawn failure from OpenClaw SQLite state (${recoveredStatus})`;
     entry = getLabel(label);
   }
+  // The row this poll inspected: an outcome it observes is written only while
+  // the row is still this one (see recordObservedOutcome).
+  const seen = retryExpectation(entry);
 
   // For "running" sessions, check sessions store and auto-resolve if done
   if (entry.status === 'running' && entry.sessionKey) {
@@ -3354,25 +3424,27 @@ function cmdStatus(flags) {
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      setLabel(label, {
+      if (recordObservedOutcome(label, seen, {
         status:  'error',
         error:   bootstrapFailure.errorMsg,
         summary: `Auto-resolved as spawn failure: ${bootstrapFailure.reason}`,
-      });
-      syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
-      disarmWatchdog(label);
+      })) {
+        syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
+        disarmWatchdog(label);
+      }
     } else {
       const turnAbortCheck = checkSessionTurnAborted(entry, sessionsStore);
       if (turnAbortCheck.shouldResolve) {
-        setLabel(label, {
+        if (recordObservedOutcome(label, seen, {
           status:  'interrupted',
           summary: buildAutoResolvedIncompleteSummary({
             sessionStatus: turnAbortCheck.sessionStatus,
             reason: turnAbortCheck.reason,
           }),
-        });
-        syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
-        disarmWatchdog(label);
+        })) {
+          syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
+          disarmWatchdog(label);
+        }
       } else {
         // -- Heartbeat-based liveness guard --------------------------------
         // The watcher process writes lastPing every 60s while the session is
@@ -3423,30 +3495,12 @@ function cmdStatus(flags) {
         }
 
         if (check.shouldResolve) {
-          if (check.is529) {
-            setLabel(label, {
-              status:  'error',
-              error:   check.errorMsg || `529/overload: ${check.reason}`,
-              summary: `Auto-resolved as error: ${check.reason}`,
-            });
-            syncAction = `auto-resolved as 529 error: ${check.reason}`;
-          } else if (check.completed) {
-            setLabelDone(label, {
-              summary: 'Recovered completed session from OpenClaw SQLite state',
-            });
-            syncAction = `auto-resolved as done: ${check.reason}`;
-          } else {
-            setLabel(label, {
-              status:  'interrupted',
-              summary: buildAutoResolvedIncompleteSummary({
-                sessionStatus: check.sessionStatus,
-                reason: check.reason,
-              }),
-            });
-            syncAction = `auto-resolved as interrupted: ${check.reason}`;
+          const resolved = observedSessionOutcome(check, 'Auto-resolved');
+          if (recordObservedOutcome(label, seen, resolved.data)) {
+            syncAction = `auto-resolved as ${resolved.action}: ${check.reason}`;
+            // Disarm watchdog when session is auto-resolved
+            disarmWatchdog(label);
           }
-          // Disarm watchdog when session is auto-resolved
-          disarmWatchdog(label);
         }
       }
     }
@@ -3574,6 +3628,8 @@ async function cmdStuck(flags) {
       }
     }
     if (entry.status !== 'running') continue;
+    // The row this poll inspected (see recordObservedOutcome).
+    const seen = retryExpectation(entry);
 
     // -- Per-job timeout: don't flag until the job's own timeout has elapsed --
     const jobTimeoutMs      = entry.timeoutSeconds ? entry.timeoutSeconds * 1000 : 0;
@@ -3599,31 +3655,14 @@ async function cmdStuck(flags) {
     const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt, retryAttemptBoundMs(entry));
 
     if (check.shouldResolve) {
-      // Gateway says this session is done -- auto-mark and skip alert
-      if (check.is529) {
-        setLabel(name, {
-          status:  'error',
-          error:   check.errorMsg || `529/overload: ${check.reason}`,
-          summary: `Auto-resolved as error: ${check.reason}`,
-        });
-        autoResolved.push({ label: name, reason: `529 error: ${check.reason}` });
-      } else if (check.completed) {
-        setLabelDone(name, {
-          summary: 'Recovered completed session from OpenClaw SQLite state',
-        });
-        autoResolved.push({ label: name, reason: check.reason });
-      } else {
-        setLabel(name, {
-          status:  'interrupted',
-          summary: buildAutoResolvedIncompleteSummary({
-            sessionStatus: check.sessionStatus,
-            reason: check.reason,
-          }),
-        });
-        autoResolved.push({ label: name, reason: check.reason });
+      // Gateway says this session is done -- auto-mark and skip alert. A row
+      // that changed since it was read is neither resolved nor reported stuck.
+      const resolved = observedSessionOutcome(check, 'Auto-resolved');
+      if (recordObservedOutcome(name, seen, resolved.data)) {
+        autoResolved.push({ label: name, reason: check.is529 ? `529 error: ${check.reason}` : check.reason });
+        // Disarm watchdog when session is auto-resolved
+        disarmWatchdog(name);
       }
-      // Disarm watchdog when session is auto-resolved
-      disarmWatchdog(name);
       continue;
     }
 
@@ -3702,6 +3741,20 @@ function cmdSync(flags) {
     return syncStoreByAgent[ag];
   }
 
+  // A dry run reports what a real sync would write. A real sync writes, and
+  // reports, an outcome only while the row is still the one it inspected
+  // (see recordObservedOutcome).
+  function resolveSynced(name, seen, change, data) {
+    if (dryRun) {
+      changes.push(change);
+      return;
+    }
+    if (recordObservedOutcome(name, seen, data)) {
+      changes.push(change);
+      disarmWatchdog(name);
+    }
+  }
+
   for (const [name, originalEntry] of Object.entries(labels)) {
     let entry = originalEntry;
     const syncStore = getSyncStore(entry);
@@ -3723,6 +3776,7 @@ function cmdSync(flags) {
       entry = getLabel(name) || entry;
     }
     if (entry.status !== 'running') continue;
+    const seen = retryExpectation(entry);
 
     const spawnedAtMs = entry.spawnedAt ? new Date(entry.spawnedAt).getTime() : 0;
     const elapsedMs   = Date.now() - spawnedAtMs;
@@ -3738,31 +3792,23 @@ function cmdSync(flags) {
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status: 'error',
-          error: bootstrapFailure.errorMsg,
-          summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
-        });
-        disarmWatchdog(name);
-      }
+      resolveSynced(name, seen, { label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason }, {
+        status: 'error',
+        error: bootstrapFailure.errorMsg,
+        summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
+      });
       continue;
     }
 
     const turnAbortCheck = checkSessionTurnAborted(entry, syncStore);
     if (turnAbortCheck.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status:  'interrupted',
-          summary: buildAutoResolvedIncompleteSummary({
-            sessionStatus: turnAbortCheck.sessionStatus,
-            reason: turnAbortCheck.reason,
-          }),
-        });
-        disarmWatchdog(name);
-      }
+      resolveSynced(name, seen, { label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason }, {
+        status:  'interrupted',
+        summary: buildAutoResolvedIncompleteSummary({
+          sessionStatus: turnAbortCheck.sessionStatus,
+          reason: turnAbortCheck.reason,
+        }),
+      });
       continue;
     }
 
@@ -3781,30 +3827,8 @@ function cmdSync(flags) {
     if (hasTerminalSessionStoreStatus(sessionEntry, retryAttemptBoundMs(entry))) {
       const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs, retryAttemptBoundMs(entry));
       if (!check.shouldResolve) continue;
-      const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
-        disarmWatchdog(name);
-      }
+      const resolved = observedSessionOutcome(check, 'Synced');
+      resolveSynced(name, seen, { label: name, from: 'running', to: resolved.data.status, reason: check.reason }, resolved.data);
       continue;
     }
 
@@ -3820,31 +3844,8 @@ function cmdSync(flags) {
     const check = checkSessionDone(entry.sessionKey, syncStore, syncThresh, true, spawnedAtMs, retryAttemptBoundMs(entry));
 
     if (check.shouldResolve) {
-      const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
-        // Disarm watchdog when session is synced as interrupted
-        disarmWatchdog(name);
-      }
+      const resolved = observedSessionOutcome(check, 'Synced');
+      resolveSynced(name, seen, { label: name, from: 'running', to: resolved.data.status, reason: check.reason }, resolved.data);
     }
   }
 

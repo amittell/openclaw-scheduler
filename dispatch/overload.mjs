@@ -214,8 +214,10 @@ export function recordsTerminalOutcome(entry, status, fields = {}) {
 // done, interrupted or a newer error), a new attempt or a replacement run
 // makes it stale, and so does age, so a crashed sender cannot block retries
 // for good. The claim only ever gates a send. status, sync and stuck resolve
-// only running rows, so a claimed error row is never taken for a dead one; a
-// watcher that sees one waits for it instead of reporting the error. The one
+// only running rows, so a claimed error row is never taken for a dead one, and
+// they write what they observed only while the row is still the one they read,
+// so a delayed poll cannot land on a row claimed meanwhile. A watcher that
+// sees a claimed row waits for it instead of reporting the error. The one
 // path that rewrites an error row (false spawn-failure recovery) skips a row
 // with a live claim, and writers that would only re-record the claimed
 // outcome skip the write (recordsTerminalOutcome), so neither invalidates it.
