@@ -29,7 +29,6 @@ No scheduler DB dependency. No dispatcher tick delay. Sessions start instantly.
 | `openclaw-env.mjs` | OpenClaw gateway token and gateway log path (honors `OPENCLAW_STATE_DIR` / `OPENCLAW_CONFIG_PATH`) |
 | `config.example.json` | Example config |
 | `chilisaus.config.example.json` | Chilisaus branding config example |
-| `test-done-postoffice.mjs` | Done handler test |
 | `~/.openclaw/scheduler/dispatch/labels.json` | Durable label→session ledger |
 | `README.md` | This file |
 

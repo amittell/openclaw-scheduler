@@ -1223,3 +1223,91 @@ test('migration reports inexact intervals and exits nonzero until approximation 
   assert.equal(allowedReport.summary.warnings, 1);
   assert.equal(existsSync(allowedDb), false, 'dry-run must not create or migrate the target database');
 });
+
+test('inexact intervals longer than 24 hours are refused instead of clamped (review M5c)', () => {
+  const weekly = { kind: 'every', everyMs: 7 * 24 * 60 * 60_000 };
+  for (const allowInexactEvery of [false, true]) {
+    assert.throws(
+      () => cronFromSchedule(weekly, { allowInexactEvery }),
+      err => err.code === 'UNSUPPORTED_EVERY' && /longer than 24 hours/.test(err.message),
+    );
+  }
+  assert.throws(
+    () => cronFromSchedule({ kind: 'every', everyMs: 25 * 60 * 60_000 }, { allowInexactEvery: true }),
+    err => err.code === 'UNSUPPORTED_EVERY',
+  );
+
+  // A day-long interval whose anchor is off the minute is approximated as
+  // daily, not as every 23 hours.
+  const daily = cronFromSchedule(
+    { kind: 'every', everyMs: 24 * 60 * 60_000, anchorMs: 1234 },
+    { allowInexactEvery: true },
+  );
+  assert.equal(daily.exact, false);
+  assert.equal(daily.fields.schedule_cron, '0 0 * * *');
+
+  const twentyHours = cronFromSchedule({ kind: 'every', everyMs: 20 * 60 * 60_000 }, { allowInexactEvery: true });
+  assert.equal(twentyHours.fields.schedule_cron, '0 */20 * * *');
+});
+
+test('dry-run reports the existing-ID skips a real import makes without migrating the database (review M5b)', t => {
+  const dir = tempRoot(t, 'scheduler-dry-run-existing-');
+  const source = join(dir, 'jobs.json');
+  const job = id => ({
+    id,
+    name: `Legacy ${id}`,
+    enabled: true,
+    schedule: { kind: 'cron', expr: '5 4 * * *', tz: 'UTC' },
+    sessionTarget: 'main',
+    payload: { kind: 'systemEvent', text: `Run ${id}.` },
+    delivery: { mode: 'none' },
+  });
+  writeFileSync(source, JSON.stringify({ jobs: [job('already-imported')] }));
+  const dbPath = join(dir, 'scheduler.db');
+  const env = { SCHEDULER_DB: dbPath };
+
+  const imported = runNode(migratePath, ['--legacy-json', source, '--json'], { env });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(parseStdout(imported).summary.imported, 1);
+
+  // The source now has the imported job, a new one, and a duplicate of the new one.
+  writeFileSync(source, JSON.stringify({ jobs: [job('already-imported'), job('new-job'), job('new-job')] }));
+  const readVersions = () => {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get().count;
+    } finally {
+      db.close();
+    }
+  };
+  const versionsBefore = readVersions();
+
+  const dryRun = runNode(migratePath, ['--legacy-json', source, '--dry-run', '--json'], { env });
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  const dryReport = parseStdout(dryRun);
+  assert.deepEqual(
+    dryReport.results.map(result => [result.id, result.status]),
+    [['already-imported', 'skipped'], ['new-job', 'would_import'], ['new-job', 'skipped']],
+  );
+
+  const real = runNode(migratePath, ['--legacy-json', source, '--json'], { env });
+  assert.equal(real.status, 0, real.stderr);
+  const realReport = parseStdout(real);
+  assert.deepEqual(
+    realReport.results.map(result => [result.id, result.status]),
+    [['already-imported', 'skipped'], ['new-job', 'imported'], ['new-job', 'skipped']],
+    'the dry run predicted the real import',
+  );
+  assert.equal(readVersions(), versionsBefore);
+
+  // With no database (or no directory for it) yet, the dry run still works
+  // and still creates nothing.
+  const missingDir = join(dir, 'not-created-yet');
+  const missingDb = join(missingDir, 'scheduler.db');
+  const fresh = runNode(migratePath, ['--legacy-json', source, '--dry-run', '--json'], {
+    env: { SCHEDULER_DB: missingDb },
+  });
+  assert.equal(fresh.status, 0, fresh.stderr);
+  assert.equal(parseStdout(fresh).summary.would_import, 2);
+  assert.equal(existsSync(missingDir), false, 'dry-run must not create the database directory');
+});

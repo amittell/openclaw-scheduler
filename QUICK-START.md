@@ -26,7 +26,7 @@ ocs doctor
 ocs status --json
 ```
 
-`doctor` verifies schema version 30, required tables, database writability, the singleton dispatcher lease, dispatch queue claims, delivery outbox claims, approval state, immutable handoff artifacts and evidence, and pending cancellations. A missing active lease is a warning when the dispatcher is intentionally stopped.
+`doctor` verifies schema version 31, required tables, database writability, the singleton dispatcher lease, dispatch queue claims, delivery outbox claims, approval state, immutable handoff artifacts and evidence, and pending cancellations. A missing active lease is a warning when the dispatcher is intentionally stopped.
 
 ## 3. Create a shell job
 
@@ -118,11 +118,12 @@ ocs migrate --json
 ocs jobs list --json
 ```
 
-Dry-run conversion does not open, create, or migrate the target scheduler
-database. Because it intentionally avoids that state, an existing scheduler job
-with the same ID is reported as `skipped` only during the real import.
+Dry-run conversion does not create or migrate the target scheduler database.
+If the database already exists, the dry run reads its job IDs through a
+read-only connection, so an existing scheduler job with the same ID is reported
+as `skipped` just as the real import would.
 
-Cron expressions and one-shot `at` timestamps are preserved. An `every` interval is imported automatically only when five-field cron can represent its cadence and phase exactly. Other intervals fail the migration report. Approximation requires an explicit choice:
+Cron expressions and one-shot `at` timestamps are preserved. An `every` interval is imported automatically only when five-field cron can represent its cadence and phase exactly. Other intervals fail the migration report. Approximation requires an explicit choice, and intervals longer than 24 hours are rejected even then:
 
 ```bash
 ocs migrate --allow-inexact-every --dry-run --json
