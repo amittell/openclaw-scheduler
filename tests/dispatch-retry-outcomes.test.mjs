@@ -2752,3 +2752,179 @@ test('once mode: a status response with a malformed snapshot stays pending', { t
   assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
   assert.equal(readBusy(fix.labelsPath).outcomeRevision, 1);
 });
+
+// -- decisions made after a status read use that response's snapshot ----------
+
+function interruptedSelectedFixture(t) {
+  const fix = watcherFixture(t);
+  // The production auto-resolve recorded the interruption before the status
+  // read; no redispatch has been scheduled for it yet.
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.error;
+    delete busy.watcherRetryAfter;
+    busy.status = 'interrupted';
+    busy.summary = 'interrupted: session went idle without calling done';
+    busy.outcomeRevision = 1;
+  });
+  return fix;
+}
+
+const INTERRUPTED_STATUS = {
+  ok: true,
+  found: true,
+  label: 'busy',
+  status: 'interrupted',
+  summary: 'interrupted: session went idle without calling done',
+  sessionKey: SESSION_KEY,
+};
+
+test('once mode: a replacement run that records done while the result is read gets no interrupted redispatch', { timeout: 60_000 }, (t) => {
+  const fix = interruptedSelectedFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...INTERRUPTED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+    // A replacement run takes the label and finishes while `result` is read.
+    patchLabelOnResult: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { ...replacementRun(), status: 'done', summary: 'Replacement finished.', outcomeRevision: 2 },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(verbsCalled(stub).includes('result'), JSON.stringify(stub.calls()));
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  assert.doesNotMatch(result.stderr, /interrupted redispatch scheduled/);
+  assert.equal(verbsCalled(stub).includes('enqueue'), false, 'no continuation is enqueued');
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done', 'the completed replacement is not flipped back to running');
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.summary, 'Replacement finished.');
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(label.interruptRetryCount, undefined, 'no redispatch budget is charged');
+  assert.equal(label.watcherRetryAfter, undefined, 'no backoff window is opened');
+});
+
+test('once mode: an interrupted row still as status described it gets its redispatch scheduled', { timeout: 60_000 }, (t) => {
+  const fix = interruptedSelectedFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...INTERRUPTED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /WATCHER_PENDING.*interrupted redispatch scheduled/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running', 'the label is non-terminal while the redispatch is pending');
+  assert.equal(label.sessionKey, SESSION_KEY);
+  assert.equal(label.interruptRetryCount, 1);
+  assert.ok(label.watcherRetryAfter, 'the backoff window is open');
+});
+
+test('once mode: a 529 retry is not decided on a run that replaced the label after status answered', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+  });
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: {
+      ok: true,
+      found: true,
+      label: 'busy',
+      status: 'error',
+      error: OVERLOAD_ERROR,
+      summary: 'Auto-resolved as error',
+      sessionKey: SESSION_KEY,
+      retryExpectation: retryExpectation(readBusy(fix.labelsPath)),
+    },
+    // A fresh enqueue replaced the run before the watcher read the ledger.
+    patchLabelOnStatus: { labelsPath: fix.labelsPath, label: 'busy', patch: replacementRun() },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since its status was read; 529 retry not decided/, result.stderr);
+  assert.equal(verbsCalled(stub).includes('send'), false);
+  assert.equal(verbsCalled(stub).includes('enqueue'), false);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running');
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.retryCount, 1, 'no 529 retry is charged on the replacement run');
+  assert.equal(label.watcherRetryAfter, undefined, 'no 529 backoff window is opened on it');
+});
+
+test('watcher 529 retry (polling): a run that replaced the label after status answered gets no retry decision', { timeout: 120_000 }, async (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.retryCount = 0;
+    delete busy.watcherRetryAfter;
+  });
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: {
+      ok: true,
+      found: true,
+      label: 'busy',
+      status: 'error',
+      error: OVERLOAD_ERROR,
+      summary: 'Auto-resolved as error',
+      sessionKey: SESSION_KEY,
+      retryExpectation: retryExpectation(readBusy(fix.labelsPath)),
+    },
+    patchLabelOnStatus: { labelsPath: fix.labelsPath, label: 'busy', patch: replacementRun() },
+  });
+  const child = spawn(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '300',
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stub.stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  const exited = new Promise((resolveExit) => child.once('exit', resolveExit));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  await new Promise((resolveWait, rejectWait) => {
+    const pattern = /changed since its status was read; 529 retry not decided/;
+    const timer = setTimeout(() => {
+      child.stderr.off('data', onData);
+      rejectWait(new Error(`timed out waiting for ${pattern}: ${stderr}`));
+    }, 30_000);
+    const onData = () => {
+      if (!pattern.test(stderr) && !/529 detected for \[busy\]/.test(stderr)) return;
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+      resolveWait();
+    };
+    child.stderr.on('data', onData);
+    onData();
+  });
+  child.kill('SIGKILL');
+  await exited;
+
+  assert.match(stderr, /changed since its status was read; 529 retry not decided/, stderr);
+  assert.doesNotMatch(stderr, /529 detected for \[busy\]/, 'no retry is decided on the replacement run');
+  const verbs = verbsCalled(stub);
+  assert.equal(verbs.includes('send'), false, JSON.stringify(verbs));
+  assert.equal(verbs.includes('enqueue'), false);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.status, 'running');
+  assert.equal(label.retryCount, 0, 'no retry budget is charged on it');
+  assert.equal(label.retryAttemptAt, undefined);
+});

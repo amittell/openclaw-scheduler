@@ -2030,9 +2030,16 @@ function respawnInterrupted(label) {
 function emitInterruptedOutcome(label, summary, result = null) {
   process.stderr.write(`[watcher] [${label}] session auto-resolved as interrupted -- work may be incomplete\n`);
   const entry = getLabelEntry(label);
-  // The row the redispatch below is decided on: it is scheduled only while
-  // the label is still this row (see scheduleInterruptRedispatch).
-  const inspected = retryExpectation(entry);
+  // The row the redispatch below is decided on is the snapshot taken with the
+  // status read that led here, never this later read: by now the label can
+  // belong to a replacement run (one that recorded done while `result` was
+  // read), and scheduling a redispatch on it would flip that row back to
+  // running. A label that is no longer that row is left for the next poll,
+  // before the verify command runs or anything is scheduled.
+  if (!isSelectedRow(entry, replySelection)) return deferTerminalOutcome(label, MARK_CHANGED);
+  // The redispatch is scheduled only while the label is still this row (see
+  // scheduleInterruptRedispatch).
+  const inspected = replySelection ?? retryExpectation(entry);
   const verify = runVerifyCmd(label, entry);
   const statusLike = result?.sessionKey
     ? {
@@ -2315,6 +2322,13 @@ function recordRetrySendFailed(label, claim, error) {
 function handleOnce529(label, errorMsg) {
   const labels = loadLabels();
   const entry = labels[label] || {};
+
+  // This read comes after `status`: decide only while it is still the row the
+  // status response described (its snapshot), not a replacement run that took
+  // the label in between.
+  if (!isSelectedRow(labels[label], replySelection)) {
+    markWatcherPending(label, 'label changed since its status was read; 529 retry not decided');
+  }
 
   // A continuation for this error is already being sent (or was sent and its
   // row never reconciled): neither send another nor give up on it.
@@ -2708,6 +2722,14 @@ while (Date.now() < deadline) {
   if (status.status === 'error') {
     const errorMsg = status.error || status.summary || '';
     const retryEntry = is529Error(errorMsg) ? getLabelEntry(label) : null;
+    if (is529Error(errorMsg) && !isSelectedRow(retryEntry, replySelection)) {
+      // This read comes after `status`: a row that is no longer the one the
+      // status response described (a replacement run, a claimed retry) is not
+      // the 529 this poll saw; the next poll sees its new state.
+      process.stderr.write(`[watcher] [${label}] changed since its status was read; 529 retry not decided\n`);
+      await sleep(pollS * 1000);
+      continue;
+    }
     if (retryEntry && activeRetryInFlight(retryEntry)) {
       // A continuation for this error is already being sent (or was sent and
       // the row never reconciled): not a dead row, and not ours to resend.
