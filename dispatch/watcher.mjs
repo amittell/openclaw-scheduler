@@ -458,7 +458,14 @@ function mutateLabels(mutator) {
     }
     const changed = mutator(labels);
     if (changed !== false) {
-      saveLabels(labels);
+      try {
+        saveLabels(labels);
+      } catch (error) {
+        // The mutator edited the cached ledger in place: drop it so later
+        // reads see what is on disk, not a write that never landed.
+        labelsCache = null;
+        throw error;
+      }
     }
     return labels;
   });
@@ -629,35 +636,64 @@ function markRetryDispatched(label, claim) {
   });
 }
 
-function respawnSession(label) {
+/**
+ * True while a label row is still the retryable 529 error a retry was decided
+ * on: the same run and retry attempt, the same error and the same
+ * terminal-outcome revision as `expected` (a claimedRetryState snapshot).
+ * A label that completed, was interrupted, failed anew or was replaced by
+ * another run since then is not.
+ */
+function isClaimedRetryableError(entry, expected) {
+  if (!entry || !expected) return false;
+  if (entry.status !== 'error' || !is529Error(entry.error || '')) return false;
+  if (expected.status !== 'error' || (entry.error ?? null) !== expected.error) return false;
+  if (!isSameRetryAttempt(entry, expected.attempt)) return false;
+  return terminalOutcomeRevision(entry) === expected.outcomeRevision;
+}
+
+/**
+ * Send the 529 continuation for `label`, retrying the state captured in
+ * `expected` (claimedRetryState of the row the watcher decided to retry).
+ *
+ * Returns 'dispatched' when the continuation was sent (or may have been) or a
+ * fresh session was started, 'skipped' when the row is no longer that
+ * retryable error (nothing is sent and the row is left as is), 'deferred' when
+ * the attempt boundary could not be recorded (nothing is sent; the next tick
+ * tries again), and 'failed' when neither the send nor the fallback worked.
+ */
+function respawnSession(label, expected) {
+  // Attempt boundary, recorded before sending: `status` ignores lane errors,
+  // transcript aborts and terminal store rows from before it, so the 529
+  // being retried cannot fail the continuation. It is recorded only while the
+  // row is still the retryable error the watcher decided to retry: a label
+  // that completed during the backoff or was replaced by another run keeps its
+  // outcome (and its reply stays visible), and gets no continuation. The run,
+  // attempt and label state it belongs to are captured with it, so the
+  // reconcile below cannot land on a replacement run or overwrite a newer
+  // outcome. Without the boundary nothing is sent: the continuation could not
+  // be monitored apart from the 529 being retried. That is not a failed send.
   let attempt = null;
   try {
-    // Reset the label status to 'running' so the re-enqueue can proceed
-    const labels = loadLabels();
-    const entry = labels[label];
-    if (!entry) throw new Error(`label "${label}" not found`);
+    updateExistingLabel(label, (current) => {
+      if (!isClaimedRetryableError(current, expected)) return false;
+      current.retryAttemptAt = new Date().toISOString();
+      attempt = claimedRetryState(current);
+    });
+  } catch (markErr) {
+    process.stderr.write(
+      `[watcher] could not record the retry attempt for [${label}]; not sending, leaving it for the next tick: ${markErr.message}\n`
+    );
+    return 'deferred';
+  }
+  if (!attempt) {
+    process.stderr.write(`[watcher] [${label}] changed since the 529 retry was decided; not sending a continuation\n`);
+    return 'skipped';
+  }
 
+  try {
     // We need to re-enqueue. Since we're using mode=reuse, the session key
     // is preserved and we send a continuation message.
     const continuationMsg = `[Auto-retry after 529 overload] Please continue your previous task. Pick up where you left off.`;
-
-    // Attempt boundary, recorded before sending: `status` ignores lane errors,
-    // transcript aborts and terminal store rows from before it, so the 529
-    // being retried cannot fail the continuation. The run, attempt and label
-    // state it belongs to are captured with it, so the reconcile below cannot
-    // land on a replacement run or overwrite a newer outcome. A failure to
-    // record it must not be mistaken for a failed send below.
-    attempt = claimedRetryState(entry);
-    try {
-      let recorded = null;
-      updateExistingLabel(label, (current) => {
-        current.retryAttemptAt = new Date().toISOString();
-        recorded = claimedRetryState(current);
-      });
-      if (recorded) attempt = recorded;
-    } catch (markErr) {
-      process.stderr.write(`[watcher] could not record the retry attempt for [${label}]: ${markErr.message}\n`);
-    }
 
     // Scheduler-originated retries keep the Gateway route explicitly. If this
     // process ever inherits an OpenClaw agent-shell marker, the CLI refusal
@@ -678,7 +714,7 @@ function respawnSession(label) {
     markRetryDispatched(label, attempt);
 
     process.stderr.write(`[watcher] respawned [${label}] via send (reuse session)\n`);
-    return true;
+    return 'dispatched';
   } catch (err) {
     process.stderr.write(`[watcher] respawn via send failed: ${err.message}\n`);
 
@@ -694,14 +730,20 @@ function respawnSession(label) {
       } catch (markErr) {
         process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
       }
-      return true;
+      return 'dispatched';
     }
 
     // Fallback: the send was refused (no session, or a typed gateway
-    // refusal), so nothing reached the old session: start a fresh one.
+    // refusal), so nothing reached the old session: start a fresh one, but
+    // only on the attempt claimed above. A row that completed, failed anew or
+    // was replaced (a pending adoption, another run) while the send waited is
+    // not taken over by a --force-retry spawn.
     try {
-      const labels = loadLabels();
-      const entry = labels[label];
+      const entry = loadLabels()[label];
+      if (!isClaimedRetryableError(entry, attempt)) {
+        process.stderr.write(`[watcher] [${label}] changed during the refused send; not starting a fresh session\n`);
+        return 'skipped';
+      }
       const continuationMsg = `[Auto-retry after 529 overload] This is a retry of a previous task that failed due to API overload. Please continue the task from the beginning.`;
 
       // Build enqueue args from original label data
@@ -733,10 +775,10 @@ function respawnSession(label) {
       });
 
       process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue (fallback)\n`);
-      return true;
+      return 'dispatched';
     } catch (err2) {
       process.stderr.write(`[watcher] respawn fallback also failed: ${err2.message}\n`);
-      return false;
+      return 'failed';
     }
   }
 }
@@ -1833,9 +1875,16 @@ function handleOnce529(label, errorMsg) {
     markWatcherPending(label, '529 retry backoff active');
   }
 
-  if (respawnSession(label)) {
+  const outcome = respawnSession(label, claimedRetryState(entry));
+  if (outcome === 'dispatched') {
     clearWatcherRetryAfter(label);
     markWatcherPending(label, '529 retry dispatched');
+  }
+  if (outcome === 'skipped') {
+    markWatcherPending(label, '529 retry skipped: label changed since the retry was decided');
+  }
+  if (outcome === 'deferred') {
+    markWatcherPending(label, '529 retry deferred: attempt boundary not recorded');
   }
 
   markLabelError(label, `529 retry failed -- could not respawn session: ${errorMsg}`);
@@ -2169,6 +2218,9 @@ while (Date.now() < deadline) {
   if (status.status === 'error') {
     const errorMsg = status.error || status.summary || '';
     if (is529Error(errorMsg)) {
+      // The row this retry is decided on: the send after the backoff goes
+      // ahead only while the label is still this run's same 529 error.
+      const retryState = claimedRetryState(getLabelEntry(label));
       const retryCount = getRetryCount(label);
       const retryResult = attempt529Retry(label, retryCount, errorMsg);
 
@@ -2184,10 +2236,16 @@ while (Date.now() < deadline) {
       // Wait with backoff then respawn
       await sleep(retryResult.delayMs);
 
-      if (respawnSession(label)) {
+      const outcome = respawnSession(label, retryState);
+      if (outcome === 'dispatched') {
         // Session respawned -- reset consecutive failures for the fresh session
         consecutiveFailures = 0;
         process.stderr.write(`[watcher] [${label}] retry ${retryResult.newRetryCount} dispatched, continuing poll...\n`);
+        await sleep(pollS * 1000);
+        continue;
+      } else if (outcome === 'skipped' || outcome === 'deferred') {
+        // Nothing was sent: the label changed (its new state is handled on the
+        // next poll) or the boundary could not be saved (retried next poll).
         await sleep(pollS * 1000);
         continue;
       } else {

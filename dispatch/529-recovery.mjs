@@ -125,25 +125,37 @@ function claimRetry(name) {
   });
 }
 
+// The child CLI, a status poll or another watcher may update a claimed label
+// while we dispatch. It is still the error this process claimed only with the
+// same retry attempt, error and terminal-outcome revision: a terminal state, a
+// newer error (even one with the same overload text), another retry or a
+// replacement run (a fresh --force-retry enqueue, a pending adoption) is not.
+// Unrelated metadata such as a refreshed sessionId does not matter.
+function isClaimedError(entry, claim) {
+  return Boolean(entry)
+    && isSameRetryAttempt(entry, claim.attempt)
+    && entry.status === 'error'
+    && entry.error === claim.entry.error
+    && terminalOutcomeRevision(entry) === terminalOutcomeRevision(claim.entry)
+    && entry.retryCount === claim.entry.retryCount
+    && entry.retryAttemptAt === claim.entry.retryAttemptAt;
+}
+
+/** The claimed row as it is now, or null when it is no longer the claimed error. */
+function currentClaimedEntry(name, claim) {
+  return withLabelsLock(LABELS_PATH, () => {
+    const entry = loadLabels()[name];
+    return isClaimedError(entry, claim) ? entry : null;
+  });
+}
+
 function reconcileRetry(name, claim) {
   return withLabelsLock(LABELS_PATH, () => {
     const labels = loadLabels();
     const entry = labels[name];
-    // The child CLI, a status poll or another watcher may have updated this
-    // label while we dispatched. Reconcile only while it is still the error
-    // this process claimed (same retry attempt, same error, same
-    // terminal-outcome revision), so a terminal state, a newer error (even
-    // one with the same overload text) or another retry is kept; unrelated
-    // metadata such as a refreshed sessionId stays as written. A replacement
-    // run (a fresh --force-retry enqueue) is a different run and is left
-    // alone too.
-    if (!entry
-      || !isSameRetryAttempt(entry, claim.attempt)
-      || entry.status !== 'error'
-      || entry.error !== claim.entry.error
-      || terminalOutcomeRevision(entry) !== terminalOutcomeRevision(claim.entry)
-      || entry.retryCount !== claim.entry.retryCount
-      || entry.retryAttemptAt !== claim.entry.retryAttemptAt) return false;
+    // Reconcile only while the row is still the claimed error, so whatever
+    // was written meanwhile is kept as written.
+    if (!isClaimedError(entry, claim)) return false;
     entry.status = 'running';
     entry.error = null;
     entry.updatedAt = new Date().toISOString();
@@ -180,7 +192,7 @@ function notify(message) {
   } catch {}
 }
 
-function respawnSession(label, entry) {
+function respawnSession(label, claim) {
   const continuationMsg = `[Auto-retry after 529 overload -- scheduler safety net] This is an automatic retry. Please continue your previous task from where you left off.`;
 
   // Try send (reuse session) first. Scheduler-originated retries keep the
@@ -211,8 +223,15 @@ function respawnSession(label, entry) {
   // Fallback: fresh enqueue. This spawns a NEW session on a row the 529 path
   // already classified as failed, so it is the designed takeover and passes
   // the fresh in-flight guard with --force-retry. The primary `send` route
-  // above reuses the same session and is left unchanged.
+  // above reuses the same session and is left unchanged. A row that completed,
+  // failed anew or was replaced (a pending adoption) while the send waited is
+  // not taken over.
   try {
+    const entry = currentClaimedEntry(label, claim);
+    if (!entry) {
+      process.stderr.write(`[529-recovery] [${label}] changed during the refused send; not starting a fresh session\n`);
+      return 'skipped';
+    }
     const args = [
       INDEX_PATH, 'enqueue',
       '--label', label,
@@ -273,8 +292,10 @@ for (const [name, entry] of Object.entries(labels)) {
 
   // Child dispatch and notifications can also write labels. Do not hold the
   // synchronous mutex over subprocess work or wait on our own child owner.
-  const method = respawnSession(name, claim.entry);
-  if (method) {
+  const method = respawnSession(name, claim);
+  if (method === 'skipped') {
+    results.push({ label: name, action: 'skip', reason: 'label changed during the refused send' });
+  } else if (method) {
     reconcileRetry(name, claim);
     notify(`🌶️ Dispatch 529 recovery: [${name}] retried (${newRetryCount}/${MAX_RETRIES}) via ${method}`);
     results.push({ label: name, action: 'retried', method, retryCount: newRetryCount });

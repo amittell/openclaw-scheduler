@@ -1,13 +1,14 @@
 import './isolate-environment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -43,6 +44,7 @@ import {
   projectOpenClawTranscriptEntries,
   readOpenClawTranscriptTail,
 } from '../dispatch/session-store.mjs';
+import { withLabelsLock } from '../dispatch/label-lock.mjs';
 import { getJsonlTurnAbortReason } from '../dispatch/turn-abort.mjs';
 import {
   resolveOpenClawGatewayErrLogPath,
@@ -122,7 +124,13 @@ test('send failures are not-delivered only for a definite refusal exit', () => {
   assert.equal(classifySendFailure(null), 'unknown');
 });
 
-function writeIndexStub(root, { sendExit, completeLabelOnSend = null, patchLabelOnSend = null }) {
+function writeIndexStub(root, {
+  sendExit,
+  completeLabelOnSend = null,
+  patchLabelOnSend = null,
+  patchLabelOnStatus = null,
+  blockLabelsWriteOnStatus = null,
+}) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
   // completeLabelOnSend: { labelsPath, label } -- the continuation finishes and
@@ -140,11 +148,25 @@ function writeIndexStub(root, { sendExit, completeLabelOnSend = null, patchLabel
   Object.assign(ledger[${JSON.stringify(patchLabelOnSend.label)}], ${JSON.stringify(patchLabelOnSend.patch)});
   writeFileSync(${JSON.stringify(patchLabelOnSend.labelsPath)}, JSON.stringify(ledger));
 ` : '';
+  // patchLabelOnStatus: { labelsPath, label, patch } -- the label changes after
+  // the watcher's status read (it completed, or another run took it over).
+  // blockLabelsWriteOnStatus: labelsPath -- the watcher (this stub's parent)
+  // can no longer save the ledger: its temp file path is taken by a directory.
+  const onStatus = [
+    patchLabelOnStatus ? `
+  const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnStatus.labelsPath)}, 'utf8'));
+  Object.assign(ledger[${JSON.stringify(patchLabelOnStatus.label)}], ${JSON.stringify(patchLabelOnStatus.patch)});
+  writeFileSync(${JSON.stringify(patchLabelOnStatus.labelsPath)}, JSON.stringify(ledger));
+` : '',
+    blockLabelsWriteOnStatus ? `
+  mkdirSync(${JSON.stringify(blockLabelsWriteOnStatus)} + '.tmp.' + process.ppid, { recursive: true });
+` : '',
+  ].join('');
   writeFileSync(stubPath, `
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const sub = process.argv[2];
 appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-if (sub === 'status') {
+if (sub === 'status') {${onStatus}
   process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'busy', status: 'error',
     error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
   process.exit(0);
@@ -394,6 +416,192 @@ test('watcher 529 retry: a refused send still falls back to a fresh session', { 
   assert.ok(enqueue, `refused send falls back: ${JSON.stringify(stub.calls())}`);
   assert.ok(enqueue.includes('--force-retry'));
   assert.equal(enqueue[enqueue.indexOf('--mode') + 1], 'fresh');
+});
+
+// -- the boundary is recorded only on the retry that was decided ----------
+
+function verbsCalled(stub) {
+  return stub.calls().map((args) => args[0]);
+}
+
+test('watcher 529 retry: a label that completed before the retry claim gets no continuation', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  // The status read still reports the 529; the label records done right after.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    patchLabelOnStatus: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { status: 'done', error: null, summary: 'finished during backoff', outcomeRevision: 1 },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry skipped/);
+  const verbs = verbsCalled(stub);
+  assert.equal(verbs.includes('send'), false, `no continuation for a completed label: ${JSON.stringify(verbs)}`);
+  assert.equal(verbs.includes('enqueue'), false);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, 'finished during backoff');
+  assert.equal(label.retryAttemptAt, undefined, 'the completed label keeps its boundary, so its reply stays visible');
+});
+
+test('watcher 529 retry: a pending adoption recorded before the retry claim is not taken over', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const preparedAt = new Date().toISOString();
+  // A refused send would otherwise fall back to a --force-retry fresh spawn.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    patchLabelOnStatus: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { status: 'awaiting-spawn', sessionKey: null, spawnedAt: null, runId: null, error: null, preparedAt },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry skipped/);
+  const verbs = verbsCalled(stub);
+  assert.equal(verbs.includes('send'), false, JSON.stringify(verbs));
+  assert.equal(verbs.includes('enqueue'), false, JSON.stringify(verbs));
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'awaiting-spawn');
+  assert.equal(label.preparedAt, preparedAt);
+  assert.equal(label.retryAttemptAt, undefined);
+});
+
+test('watcher 529 retry: a refused send does not start a fresh session over a replacement run', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const preparedAt = new Date().toISOString();
+  const stub = writeIndexStub(fix.root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    patchLabelOnSend: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { status: 'awaiting-spawn', sessionKey: null, spawnedAt: null, runId: null, error: null, preparedAt },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /changed during the refused send/);
+  assert.equal(verbsCalled(stub).includes('enqueue'), false, JSON.stringify(stub.calls()));
+  assert.doesNotMatch(result.stderr, /could not respawn/);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'awaiting-spawn');
+  assert.equal(label.preparedAt, preparedAt);
+});
+
+test('watcher 529 retry: nothing is sent when the attempt boundary cannot be saved', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const before = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  const stub = writeIndexStub(fix.root, { sendExit: 0, blockLabelsWriteOnStatus: fix.labelsPath });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /could not record the retry attempt for \[busy\]; not sending/);
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry deferred/);
+  assert.doesNotMatch(result.stderr, /could not respawn/, 'a boundary-write failure is not a failed send');
+  const verbs = verbsCalled(stub);
+  assert.equal(verbs.includes('send'), false, `no send without a saved boundary: ${JSON.stringify(verbs)}`);
+  assert.equal(verbs.includes('enqueue'), false, 'and no fresh-session fallback either');
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'error', 'the label is left for the next tick');
+  assert.equal(label.error, before.error);
+  assert.equal(label.retryCount, before.retryCount);
+  assert.equal(label.retryAttemptAt, undefined);
+  assert.equal(label.watcherRetryAfter, before.watcherRetryAfter, 'the next tick retries without a new backoff');
+});
+
+test('watcher 529 retry: a run replaced during the backoff gets no continuation', { timeout: 120_000 }, async (t) => {
+  const fix = watcherFixture(t);
+  const original = JSON.parse(readFileSync(fix.labelsPath, 'utf8'));
+  // First retry: a 30 s backoff in the polling watcher.
+  original.busy.retryCount = 0;
+  delete original.busy.watcherRetryAfter;
+  writeFileSync(fix.labelsPath, JSON.stringify(original, null, 2));
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const child = spawn(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '300',
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stub.stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  const exited = new Promise((resolveExit) => child.once('exit', resolveExit));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  let stderr = '';
+  const waitFor = (pattern, ms) => new Promise((resolveWait, rejectWait) => {
+    const timer = setTimeout(() => {
+      child.stderr.off('data', onData);
+      rejectWait(new Error(`timed out waiting for ${pattern}: ${stderr}`));
+    }, ms);
+    const onData = () => {
+      if (!pattern.test(stderr)) return;
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+      resolveWait();
+    };
+    child.stderr.on('data', onData);
+    onData();
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+
+  await waitFor(/529 detected for \[busy\]/, 30_000);
+  // A replacement run takes the label over during the backoff and hits the
+  // same overload text; it is not the run this retry was decided on.
+  const replacedAt = new Date().toISOString();
+  withLabelsLock(fix.labelsPath, () => {
+    const ledger = JSON.parse(readFileSync(fix.labelsPath, 'utf8'));
+    Object.assign(ledger.busy, { runId: 'replacement-run', spawnedAt: replacedAt, outcomeRevision: 7 });
+    const tmp = `${fix.labelsPath}.test-tmp`;
+    writeFileSync(tmp, JSON.stringify(ledger, null, 2));
+    renameSync(tmp, fix.labelsPath);
+  });
+
+  await waitFor(/changed since the 529 retry was decided; not sending/, 70_000);
+  child.kill('SIGKILL');
+  await exited;
+
+  const verbs = verbsCalled(stub);
+  assert.equal(verbs.includes('send'), false, `no continuation to the replacement run: ${JSON.stringify(verbs)}`);
+  assert.equal(verbs.includes('enqueue'), false);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.runId, 'replacement-run');
+  assert.equal(label.spawnedAt, replacedAt);
+  assert.equal(label.status, 'error');
+  assert.equal(label.retryAttemptAt, undefined, 'the replacement run gets no retry boundary');
+});
+
+test('529 recovery: a refused send does not start a fresh session over a pending adoption', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-adopt');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel() }));
+  const preparedAt = new Date().toISOString();
+  const stub = writeIndexStub(root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    patchLabelOnSend: {
+      labelsPath,
+      label: 'busy',
+      patch: { status: 'awaiting-spawn', sessionKey: null, error: null, preparedAt },
+    },
+  });
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /changed during the refused send/);
+  assert.equal(stub.calls().some((args) => args[0] === 'enqueue'), false, JSON.stringify(stub.calls()));
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'awaiting-spawn');
+  assert.equal(label.preparedAt, preparedAt);
 });
 
 // -- review D3: `send` reports a definite refusal with its own exit code ----
