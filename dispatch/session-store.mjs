@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as pathResolve, sep } from 'node:path';
 
@@ -126,7 +126,7 @@ function parseEntryJson(raw) {
   }
 }
 
-function readSqliteSessionStore(databasePath) {
+function readSqliteSessionStore(databasePath, sessionKey = null) {
   if (!existsSync(databasePath)) return null;
 
   let database;
@@ -174,9 +174,15 @@ function readSqliteSessionStore(databasePath) {
     const joinClause = canJoinWindow
       ? 'LEFT JOIN session_windows AS w ON w.session_id = n.current_session_id'
       : '';
-    const rows = database.prepare(
-      `SELECT ${columns.join(', ')} FROM session_nodes AS n ${joinClause}`,
-    ).all();
+    // A keyed read (the per-tick status/result/watcher path) touches one row
+    // instead of parsing every historical session's entry_json.
+    const rows = sessionKey
+      ? database.prepare(
+        `SELECT ${columns.join(', ')} FROM session_nodes AS n ${joinClause} WHERE n.session_key = ?`,
+      ).all(sessionKey)
+      : database.prepare(
+        `SELECT ${columns.join(', ')} FROM session_nodes AS n ${joinClause}`,
+      ).all();
 
     const entries = Object.create(null);
     for (const row of rows) {
@@ -265,10 +271,17 @@ function readLegacySessionStore(legacySessionsPath) {
  * Read the current OpenClaw session store without mutating it.
  * SQLite is authoritative when its session table is readable; sessions.json is
  * retained only as an older-OpenClaw fallback.
+ *
+ * With options.sessionKey, the SQLite read is limited to that session: the
+ * returned entries hold that key or nothing, which is all a caller that looks
+ * up one key needs. The legacy JSON fallback is one file and is returned whole.
  */
 export function readOpenClawSessionStore(agentId = 'main', options = {}) {
   const paths = resolveAgentSessionStorePaths(agentId, options);
-  const sqlite = readSqliteSessionStore(paths.databasePath);
+  const sessionKey = options.sessionKey == null
+    ? null
+    : assertValidSessionKey(options.sessionKey, 'session_key');
+  const sqlite = readSqliteSessionStore(paths.databasePath, sessionKey);
   if (sqlite?.entries) return sqlite;
 
   const legacy = readLegacySessionStore(paths.legacySessionsPath);
@@ -342,6 +355,42 @@ function readSqliteTranscript(databasePath, sessionId, limit) {
   }
 }
 
+/**
+ * The last `limit` non-empty lines of a file, read backwards in growing chunks
+ * so a short tail of a long transcript does not read the whole file. Same
+ * result as readFileSync(...).split('\n').filter(trim).slice(-limit).
+ */
+export function readLastNonEmptyLines(filePath, limit, { initialChunkBytes = 64 * 1024 } = {}) {
+  const fd = openSync(filePath, 'r');
+  try {
+    let position = fstatSync(fd).size;
+    let chunkBytes = Math.max(1, initialChunkBytes);
+    let buffer = Buffer.alloc(0);
+    for (;;) {
+      if (position > 0) {
+        const length = Math.min(chunkBytes, position);
+        position -= length;
+        const chunk = Buffer.alloc(length);
+        let offset = 0;
+        while (offset < length) {
+          const bytesRead = readSync(fd, chunk, offset, length - offset, position + offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        buffer = Buffer.concat([chunk.subarray(0, offset), buffer]);
+        chunkBytes *= 2;
+      }
+      const segments = buffer.toString('utf8').split('\n');
+      // Before the start of the file the first segment may be a partial line.
+      if (position > 0) segments.shift();
+      const lines = segments.filter((line) => line.trim());
+      if (position === 0 || lines.length >= limit) return lines.slice(-limit);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readLegacyTranscript(legacyTranscriptDir, sessionId, limit) {
   const transcriptPath = resolveContainedStorePath(
     legacyTranscriptDir,
@@ -349,10 +398,7 @@ function readLegacyTranscript(legacyTranscriptDir, sessionId, limit) {
     'legacy OpenClaw transcript path',
   );
   try {
-    const events = readFileSync(transcriptPath, 'utf8')
-      .split('\n')
-      .filter((line) => line.trim())
-      .slice(-limit)
+    const events = readLastNonEmptyLines(transcriptPath, limit)
       .map((line) => {
         try { return JSON.parse(line); } catch { return null; }
       })
