@@ -68,8 +68,10 @@ import {
   isRateLimitError,
   isSameRetryAttempt,
   noteTerminalOutcome,
+  recordsTerminalOutcome,
   retryAttemptBoundMs,
   retryAttemptIdentity,
+  retryContinuationSendArgs,
   terminalOutcomeRevision,
 } from './overload.mjs';
 import {
@@ -723,13 +725,14 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
     // Scheduler-originated retries keep the Gateway route explicitly. If this
     // process ever inherits an OpenClaw agent-shell marker, the CLI refusal
     // fails the retry here instead of leaving an awaiting-spawn row no agent
-    // will act on.
-    execFileSync(process.execPath, [
-      INDEX_PATH, 'send',
-      '--label', label,
-      '--message', continuationMsg,
-      '--send-via', 'gateway',
-    ], {
+    // will act on. The send goes to the session this attempt claimed, never
+    // to one an enqueue or adopt put on the label after the claim; with no
+    // claimed session it is a refusal and takes the fresh-session fallback.
+    execFileSync(process.execPath, retryContinuationSendArgs(INDEX_PATH, {
+      label,
+      sessionKey: attempt.attempt.sessionKey,
+      message: continuationMsg,
+    }), {
       encoding: 'utf-8',
       timeout: 30000,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1342,14 +1345,20 @@ function markLabelDone(label, summary) {
  * Used instead of markLabelDone for sessions that did NOT complete
  * successfully: gateway-restart-kill, timeout with no result, spawn failure.
  * This ensures the scheduler run status reflects the true failure outcome.
+ * A label that already records this very error (a watcher re-reporting the
+ * status it just read, e.g. on SIGTERM) is left as is: writing it again would
+ * bump the outcome revision and invalidate a live 529 retry claim without any
+ * new failure, so the sender could not reconcile its continuation.
  */
 function markLabelError(label, errorSummary) {
+  const error = errorSummary || 'failed without result';
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      if (recordsTerminalOutcome(entry, 'error', { error })) return false;
       entry.status = 'error';
-      entry.error = errorSummary || 'failed without result';
-      entry.summary = errorSummary || 'failed without result';
+      entry.error = error;
+      entry.summary = error;
       noteTerminalOutcome(entry);
     });
   } catch (e) {
@@ -1358,11 +1367,14 @@ function markLabelError(label, errorSummary) {
 }
 
 function markLabelInterrupted(label, summary) {
+  const interruptedSummary = summary || 'interrupted before clean completion';
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      // Already recorded: no new outcome (see markLabelError).
+      if (recordsTerminalOutcome(entry, 'interrupted', { summary: interruptedSummary, error: null })) return false;
       entry.status = 'interrupted';
-      entry.summary = summary || 'interrupted before clean completion';
+      entry.summary = interruptedSummary;
       delete entry.error;
       noteTerminalOutcome(entry);
     });

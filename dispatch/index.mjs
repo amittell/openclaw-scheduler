@@ -69,8 +69,10 @@ import { resolveMessageInput } from './message-input.mjs';
 import { resolveDefaultDispatchModel } from './default-model.mjs';
 import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
 import {
+  activeRetryInFlight,
   isOverloadError,
   noteTerminalOutcome,
+  predatesRetryAttempt,
   retryAttemptBoundMs,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from './overload.mjs';
@@ -1608,8 +1610,19 @@ function isRecoverableSpawnFailure(entry) {
   );
 }
 
-function recoverFalseSpawnFailure(label, entry, sessionsStore) {
+/**
+ * The status a false spawn failure would be recovered to from the canonical
+ * session store ('done' or 'running'), or null when it must stay as recorded.
+ * A 529 retry that holds a live in-flight claim on the error is left to its
+ * sender: recovering the row would change the claimed outcome, so the sender
+ * could no longer reconcile its continuation. A store row dated before the
+ * current retry attempt (see retryAttemptBoundMs) describes the retried
+ * attempt, not the continuation: a terminal row by when it ended, any other
+ * by its last update. A row with no usable time is not treated as stale.
+ */
+function falseSpawnRecoveryStatus(entry, sessionsStore, nowMs = Date.now()) {
   if (!isRecoverableSpawnFailure(entry) || !entry.sessionKey) return null;
+  if (activeRetryInFlight(entry, nowMs)) return null;
   const canonicalEntry = sessionsStore?.[entry.sessionKey];
   if (!canonicalEntry) return null;
   const canonicalStatus = typeof canonicalEntry.status === 'string'
@@ -1617,14 +1630,37 @@ function recoverFalseSpawnFailure(label, entry, sessionsStore) {
     : '';
   if (isTerminalAbnormalSessionStatus(canonicalStatus)) return null;
 
-  const recoveredStatus = canonicalStatus === 'done' ? 'done' : 'running';
-  setLabel(label, {
-    status: recoveredStatus,
-    error: null,
-    summary: recoveredStatus === 'done'
-      ? 'Recovered completed session from OpenClaw SQLite state'
-      : null,
-    ...(canonicalEntry.sessionId ? { sessionId: canonicalEntry.sessionId } : {}),
+  const retryBoundMs = retryAttemptBoundMs(entry);
+  if (canonicalStatus === 'done') {
+    return isStaleTerminalSessionEntry(canonicalEntry, retryBoundMs) ? null : 'done';
+  }
+  return predatesRetryAttempt(canonicalEntry.updatedAt, retryBoundMs) ? null : 'running';
+}
+
+function recoverFalseSpawnFailure(label, entry, sessionsStore) {
+  if (!falseSpawnRecoveryStatus(entry, sessionsStore)) return null;
+  let recoveredStatus = null;
+  mutateLabels((current) => {
+    // Decide again on the row as it is under the lock: a retry may have
+    // claimed it (or another writer changed it) since it was read.
+    const live = current[label];
+    const target = falseSpawnRecoveryStatus(live, sessionsStore);
+    if (!target) return false;
+    const canonicalEntry = sessionsStore[live.sessionKey];
+    const updated = {
+      ...live,
+      status: target,
+      error: null,
+      summary: target === 'done'
+        ? 'Recovered completed session from OpenClaw SQLite state'
+        : null,
+      ...(canonicalEntry.sessionId ? { sessionId: canonicalEntry.sessionId } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    noteTerminalOutcome(updated);
+    assertValidLabelSessionMetadata(label, updated);
+    current[label] = updated;
+    recoveredStatus = target;
   });
   return recoveredStatus;
 }
@@ -3607,17 +3643,21 @@ function cmdSync(flags) {
   for (const [name, originalEntry] of Object.entries(labels)) {
     let entry = originalEntry;
     const syncStore = getSyncStore(entry);
-    if (isRecoverableSpawnFailure(entry) && syncStore?.[entry.sessionKey]) {
-      const canonicalStatus = syncStore[entry.sessionKey]?.status;
-      const targetStatus = canonicalStatus === 'done' ? 'done' : 'running';
-      changes.push({
-        label: name,
-        from: entry.status,
-        to: targetStatus,
-        reason: 'canonical OpenClaw SQLite session exists',
-      });
+    // The same decision recovery makes, so --dry-run reports only what a
+    // real sync would change (a live 529 retry claim and rows from before the
+    // retry attempt are left alone).
+    const targetStatus = falseSpawnRecoveryStatus(entry, syncStore);
+    if (targetStatus) {
+      const recovered = dryRun ? targetStatus : recoverFalseSpawnFailure(name, entry, syncStore);
+      if (recovered) {
+        changes.push({
+          label: name,
+          from: entry.status,
+          to: recovered,
+          reason: 'canonical OpenClaw SQLite session exists',
+        });
+      }
       if (dryRun) continue;
-      recoverFalseSpawnFailure(name, entry, syncStore);
       entry = getLabel(name) || entry;
     }
     if (entry.status !== 'running') continue;

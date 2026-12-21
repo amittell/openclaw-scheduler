@@ -176,14 +176,28 @@ export function terminalOutcomeRevision(entry) {
 
 /**
  * Bump the row's terminal-outcome revision when it now holds a terminal
- * status. Call it from every write that sets status to error, interrupted or
- * done, even when the new values equal the old ones. Returns the row.
+ * status. Call it from every write that records a terminal outcome (status
+ * error, interrupted or done), even when the new values equal the old ones. A
+ * writer that only re-reports the outcome the row already holds (a watcher
+ * echoing the status it just read) records nothing new: it checks
+ * recordsTerminalOutcome and skips the write instead. Returns the row.
  */
 export function noteTerminalOutcome(entry) {
   if (entry && typeof entry === 'object' && TERMINAL_LABEL_STATUSES.has(entry.status)) {
     entry.outcomeRevision = terminalOutcomeRevision(entry) + 1;
   }
   return entry;
+}
+
+/**
+ * True when a label row already holds the terminal `status` with these field
+ * values (missing and null compare equal). Writing the same outcome again
+ * would bump the outcome revision, which invalidates a live in-flight retry
+ * claim without any new failure, so such a write is skipped.
+ */
+export function recordsTerminalOutcome(entry, status, fields = {}) {
+  if (!entry || typeof entry !== 'object' || entry.status !== status) return false;
+  return Object.entries(fields).every(([field, value]) => (entry[field] ?? null) === (value ?? null));
 }
 
 // -- In-flight retry claim -------------------------------------------------
@@ -201,7 +215,10 @@ export function noteTerminalOutcome(entry) {
 // makes it stale, and so does age, so a crashed sender cannot block retries
 // for good. The claim only ever gates a send. status, sync and stuck resolve
 // only running rows, so a claimed error row is never taken for a dead one; a
-// watcher that sees one waits for it instead of reporting the error.
+// watcher that sees one waits for it instead of reporting the error. The one
+// path that rewrites an error row (false spawn-failure recovery) skips a row
+// with a live claim, and writers that would only re-record the claimed
+// outcome skip the write (recordsTerminalOutcome), so neither invalidates it.
 
 /**
  * How long an unreconciled in-flight retry claim blocks further sends: 20x
@@ -252,4 +269,31 @@ export function activeRetryInFlight(entry, nowMs = Date.now()) {
 export function clearRetryInFlight(entry) {
   if (entry && typeof entry === 'object') delete entry.retryInFlight;
   return entry;
+}
+
+// -- Sending the continuation ----------------------------------------------
+
+/**
+ * Arguments for `dispatch send` that deliver a 529 continuation to the session
+ * the retry claimed (`sessionKey`, from the claimed attempt's identity), not to
+ * whatever session the label points at when the child runs: an enqueue or
+ * adopt that replaces the label after the claim must not receive it. A claimed
+ * attempt with no session has nothing to continue; this throws the error a
+ * `send` refusal would (exit SEND_NOT_DELIVERED_EXIT_CODE), so the caller takes
+ * its usual fresh-session fallback without `send` looking the label up again.
+ */
+export function retryContinuationSendArgs(indexPath, { label, sessionKey, message }) {
+  if (typeof sessionKey !== 'string' || sessionKey.length === 0) {
+    const error = new Error(`No session recorded for the claimed retry of label "${label}"; continuation not sent`);
+    error.status = SEND_NOT_DELIVERED_EXIT_CODE;
+    error.signal = null;
+    throw error;
+  }
+  return [
+    indexPath, 'send',
+    '--label', label,
+    '--session-key', sessionKey,
+    '--message', message,
+    '--send-via', 'gateway',
+  ];
 }

@@ -42,6 +42,7 @@ import {
   isOverloadError,
   isSameRetryAttempt,
   retryAttemptIdentity,
+  retryContinuationSendArgs,
   terminalOutcomeRevision,
 } from './overload.mjs';
 
@@ -207,14 +208,15 @@ function respawnSession(label, claim) {
 
   // Try send (reuse session) first. Scheduler-originated retries keep the
   // Gateway route explicitly; an OpenClaw agent-shell handoff has no agent to
-  // act on it here.
+  // act on it here. The send is bound to the session this process claimed: an
+  // enqueue or adopt that replaces the label after the claim does not receive
+  // the continuation. A claim with no session is a refusal (fresh fallback).
   try {
-    execFileSync(process.execPath, [
-      INDEX_PATH, 'send',
-      '--label', label,
-      '--message', continuationMsg,
-      '--send-via', 'gateway',
-    ], {
+    execFileSync(process.execPath, retryContinuationSendArgs(INDEX_PATH, {
+      label,
+      sessionKey: claim.attempt.sessionKey,
+      message: continuationMsg,
+    }), {
       encoding: 'utf-8',
       timeout: 30000,
       stdio: ['pipe', 'pipe', 'pipe'],

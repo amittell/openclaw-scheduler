@@ -39,9 +39,11 @@ import {
   isSameRetryAttempt,
   noteTerminalOutcome,
   postdatesRetryAttempt,
+  recordsTerminalOutcome,
   RETRY_IN_FLIGHT_TTL_MS,
   retryAttemptBoundMs,
   retryAttemptIdentity,
+  retryContinuationSendArgs,
   SEND_NOT_DELIVERED_EXIT_CODE,
   terminalOutcomeRevision,
 } from '../dispatch/overload.mjs';
@@ -136,6 +138,7 @@ function writeIndexStub(root, {
   patchLabelOnStatus = null,
   blockLabelsWriteOnStatus = null,
   blockLabelsWriteOnSend = null,
+  statusPayload = null,
 }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
@@ -178,8 +181,10 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 const sub = process.argv[2];
 appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 if (sub === 'status') {${onStatus}
-  process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'busy', status: 'error',
-    error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
+  process.stdout.write(JSON.stringify(${JSON.stringify(statusPayload || {
+    ok: true, found: true, label: 'busy', status: 'error',
+    error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error',
+  })}) + '\\n');
   process.exit(0);
 }
 if (sub === 'send') {${completeOnSend}${blockOnSend}
@@ -220,6 +225,7 @@ function runRecovery(root, stubPath, labelsPath) {
 
 function recoveryLabel(error = 'FailoverError (529): upstream overloaded') {
   return {
+    sessionKey: SESSION_KEY,
     status: 'error',
     error,
     updatedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
@@ -241,6 +247,8 @@ for (const [name, sendExit, expectFresh] of [
     assert.equal(result.status, 0, result.stderr);
     const verbs = stub.calls().map((args) => args[0]);
     assert.equal(verbs[0], 'send');
+    const send = stub.calls()[0];
+    assert.equal(send[send.indexOf('--session-key') + 1], SESSION_KEY, 'the send is bound to the claimed session');
     const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
     if (expectFresh) {
       assert.ok(enqueue, 'refused send falls back to a fresh enqueue');
@@ -1614,3 +1622,233 @@ test('watcher 529 retry (polling): a deferred boundary write spends no retry bud
   assert.equal(label.status, 'running');
   assert.equal(label.retryInFlight, undefined);
 });
+
+// -- re-reporting a recorded outcome is not a new outcome -------------------
+
+test('a label that already records the outcome is not rewritten', () => {
+  const row = { status: 'error', error: 'boom', summary: 'Auto-resolved as error' };
+  assert.equal(recordsTerminalOutcome(row, 'error', { error: 'boom' }), true);
+  assert.equal(recordsTerminalOutcome(row, 'error', { error: 'boom again' }), false);
+  assert.equal(recordsTerminalOutcome(row, 'interrupted', { error: 'boom' }), false);
+  assert.equal(recordsTerminalOutcome({ status: 'interrupted', summary: 's' }, 'interrupted', { summary: 's', error: null }), true);
+  assert.equal(recordsTerminalOutcome(null, 'error', {}), false);
+});
+
+test('watcher: re-reporting the error a label already records keeps its outcome revision', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.error = 'tool crashed';
+    busy.summary = 'tool crashed';
+    busy.outcomeRevision = 4;
+  });
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ok: true, found: true, label: 'busy', status: 'error', error: 'tool crashed', summary: 'tool crashed' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /failed/);
+  const after = readBusy(fix.labelsPath);
+  assert.equal(after.outcomeRevision, 4, 'the same error is reported, not recorded again');
+  assert.equal(after.error, 'tool crashed');
+});
+
+test('watcher SIGTERM during a live 529 retry claim keeps the claim', { timeout: 120_000 }, async (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.outcomeRevision = 2;
+    busy.retryAttemptAt = new Date(Date.now() - 5_000).toISOString();
+    claimRetryInFlight(busy, '529-recovery:1');
+  });
+  const claimed = readBusy(fix.labelsPath);
+  assert.ok(activeRetryInFlight(claimed));
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const child = spawn(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '1',
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stub.stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  const exited = new Promise((resolveExit) => child.once('exit', (code) => resolveExit(code)));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  let stderr = '';
+  let stdout = '';
+  child.stderr.setEncoding('utf8');
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  await new Promise((resolveWait, rejectWait) => {
+    const timer = setTimeout(() => rejectWait(new Error(`watcher never waited on the claim: ${stderr}`)), 60_000);
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      if (/529 retry in flight; waiting/.test(stderr)) {
+        clearTimeout(timer);
+        resolveWait();
+      }
+    });
+  });
+  child.kill('SIGTERM');
+  const code = await exited;
+  assert.equal(code, 1, stderr);
+  assert.match(stdout, /failed/);
+  assert.equal(sendCalls(stub).length, 0);
+  const after = readBusy(fix.labelsPath);
+  assert.equal(after.outcomeRevision, 2, `no new outcome is recorded: ${JSON.stringify(after)}`);
+  assert.equal(after.error, claimed.error);
+  assert.ok(activeRetryInFlight(after), 'the sender can still reconcile its continuation');
+  assert.equal(after.retryInFlight.owner, '529-recovery:1');
+});
+
+// -- the continuation goes to the session the retry claimed -----------------
+
+test('the continuation send is bound to the claimed session key', () => {
+  const args = retryContinuationSendArgs('/x/index.mjs', { label: 'busy', sessionKey: SESSION_KEY, message: 'go on' });
+  assert.deepEqual(args, [
+    '/x/index.mjs', 'send', '--label', 'busy', '--session-key', SESSION_KEY, '--message', 'go on', '--send-via', 'gateway',
+  ]);
+  assert.throws(
+    () => retryContinuationSendArgs('/x/index.mjs', { label: 'busy', sessionKey: null, message: 'go on' }),
+    (error) => classifySendFailure(error) === 'not-delivered',
+  );
+});
+
+test('watcher 529 retry: the continuation is sent to the claimed session', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  const sends = sendCalls(stub);
+  assert.equal(sends.length, 1, JSON.stringify(stub.calls()));
+  assert.equal(sends[0][sends[0].indexOf('--session-key') + 1], SESSION_KEY);
+});
+
+test('529 recovery: a claimed attempt with no session goes straight to a fresh session', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-no-session');
+  const labelsPath = join(root, 'labels.json');
+  const noSession = recoveryLabel();
+  delete noSession.sessionKey;
+  writeFileSync(labelsPath, JSON.stringify({ busy: noSession }));
+  // A send by label would see whatever session the label holds by then; with
+  // no claimed session nothing is sent, so even an uncertain send exit is moot.
+  const stub = writeIndexStub(root, { sendExit: 1 });
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(sendCalls(stub).length, 0, JSON.stringify(stub.calls()));
+  const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+  assert.ok(enqueue, `the no-session fallback still starts a fresh session: ${JSON.stringify(stub.calls())}`);
+  assert.ok(enqueue.includes('--force-retry'));
+});
+
+test('dispatch send uses an explicit --session-key over the label\'s current session', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'send-bound');
+  const stateDir = join(root, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const labelsPath = join(stateDir, 'labels.json');
+  const replacementKey = 'agent:main:subagent:99999999-8888-4777-8666-555555555555';
+  writeFileSync(labelsPath, JSON.stringify({ busy: { sessionKey: replacementKey, status: 'running' } }));
+  const result = spawnSync(process.execPath, [
+    INDEX_PATH, 'send', '--label', 'busy', '--session-key', SESSION_KEY, '--message', 'continue', '--send-via', 'tool',
+  ], {
+    encoding: 'utf8',
+    timeout: 45_000,
+    env: {
+      ...process.env,
+      HOME: root,
+      DISPATCH_CONFIG_DIR: root,
+      DISPATCH_STATE_DIR: stateDir,
+      DISPATCH_LABELS_PATH: labelsPath,
+      SCHEDULER_DB: join(root, 'scheduler.db'),
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const handoff = JSON.parse(result.stdout);
+  assert.equal(handoff.sessionKey, SESSION_KEY, 'the captured session, not the replacement');
+});
+
+// -- false spawn-failure recovery honors the retry claim and boundary -------
+
+const SPAWN_FAILURE_529 = 'spawn-failure: FailoverError (529): upstream overloaded';
+
+function spawnFailureFixture(t, { storeRow, claim = false }) {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, { storeRow });
+  const labelsPath = join(fix.dispatchState, 'labels.json');
+  patchReused(labelsPath, (reused) => {
+    reused.status = 'error';
+    reused.error = SPAWN_FAILURE_529;
+    reused.summary = SPAWN_FAILURE_529;
+    reused.outcomeRevision = 1;
+    reused.retryAttemptAt = new Date(Date.now() - 30_000).toISOString();
+    if (claim) claimRetryInFlight(reused, '529-recovery:1');
+  });
+  return { ...fix, labelsPath };
+}
+
+function patchReused(labelsPath, patcher) {
+  const ledger = JSON.parse(readFileSync(labelsPath, 'utf8'));
+  patcher(ledger.reused);
+  writeFileSync(labelsPath, JSON.stringify(ledger));
+}
+
+function readReused(fix) {
+  return JSON.parse(readFileSync(fix.labelsPath, 'utf8')).reused;
+}
+
+test('false spawn-failure recovery leaves a live 529 retry claim alone', { timeout: 120_000 }, (t) => {
+  // The store row is done and even ended after the retry: only the claim holds it.
+  const fix = spawnFailureFixture(t, {
+    claim: true,
+    storeRow: () => ({ status: 'done', updatedAt: new Date(Date.now() - 5_000).toISOString(), endedAt: Date.now() - 5_000 }),
+  });
+  const dryRun = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(dryRun.changes, 0, JSON.stringify(dryRun));
+  const listed = runStatus(fix, ['list']);
+  assert.equal(listed.labels.find((entry) => entry.label === 'reused').status, 'error');
+  const stuck = runStatus(fix, ['stuck']);
+  assert.equal(stuck.auto_resolved_count, 0, JSON.stringify(stuck));
+  const status = runStatus(fix);
+  assert.equal(status.status, 'error', JSON.stringify(status));
+  const sync = runStatus(fix, ['sync']);
+  assert.equal(sync.changes, 0, JSON.stringify(sync));
+  const label = readReused(fix);
+  assert.equal(label.outcomeRevision, 1);
+  assert.ok(activeRetryInFlight(label), `the claim is still live: ${JSON.stringify(label)}`);
+});
+
+test('false spawn-failure recovery ignores store rows from before the retry attempt', { timeout: 120_000 }, (t) => {
+  const staleDone = spawnFailureFixture(t, {
+    storeRow: (spawnedAtMs) => ({
+      status: 'done',
+      updatedAt: new Date(Date.now() - 5_000).toISOString(),
+      endedAt: spawnedAtMs + 3 * 60_000,
+    }),
+  });
+  assert.equal(runStatus(staleDone, ['sync', '--dry-run']).changes, 0);
+  assert.equal(runStatus(staleDone).status, 'error');
+  assert.equal(readReused(staleDone).outcomeRevision, 1);
+
+  const staleRunning = spawnFailureFixture(t, {
+    storeRow: (spawnedAtMs) => ({ status: 'running', updatedAt: new Date(spawnedAtMs + 3 * 60_000).toISOString() }),
+  });
+  assert.equal(runStatus(staleRunning, ['sync', '--dry-run']).changes, 0);
+  assert.equal(runStatus(staleRunning, ['list']).labels.find((entry) => entry.label === 'reused').status, 'error');
+
+  // A done row that ended after the retry is the continuation's: recovered.
+  const fresh = spawnFailureFixture(t, {
+    storeRow: () => ({ status: 'done', updatedAt: new Date(Date.now() - 5_000).toISOString(), endedAt: Date.now() - 5_000 }),
+  });
+  const dryRun = runStatus(fresh, ['sync', '--dry-run']);
+  assert.equal(dryRun.changes, 1, JSON.stringify(dryRun));
+  assert.equal(dryRun.details[0].to, 'done');
+  assert.equal(runStatus(fresh).status, 'done');
+});
+
