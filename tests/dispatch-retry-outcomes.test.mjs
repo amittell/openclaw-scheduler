@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -29,12 +30,16 @@ import {
   steerSessionViaGateway,
 } from '../dispatch/gateway-rpc.mjs';
 import {
+  activeRetryInFlight,
+  claimRetryInFlight,
   classifySendFailure,
+  clearRetryInFlight,
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
   noteTerminalOutcome,
   postdatesRetryAttempt,
+  RETRY_IN_FLIGHT_TTL_MS,
   retryAttemptBoundMs,
   retryAttemptIdentity,
   SEND_NOT_DELIVERED_EXIT_CODE,
@@ -130,6 +135,7 @@ function writeIndexStub(root, {
   patchLabelOnSend = null,
   patchLabelOnStatus = null,
   blockLabelsWriteOnStatus = null,
+  blockLabelsWriteOnSend = null,
 }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
@@ -147,6 +153,11 @@ function writeIndexStub(root, {
   const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnSend.labelsPath)}, 'utf8'));
   Object.assign(ledger[${JSON.stringify(patchLabelOnSend.label)}], ${JSON.stringify(patchLabelOnSend.patch)});
   writeFileSync(${JSON.stringify(patchLabelOnSend.labelsPath)}, JSON.stringify(ledger));
+` : '';
+  // blockLabelsWriteOnSend: labelsPath -- the continuation is delivered, but
+  // the sender (this stub's parent) can no longer save the ledger afterwards.
+  const blockOnSend = blockLabelsWriteOnSend ? `
+  mkdirSync(${JSON.stringify(blockLabelsWriteOnSend)} + '.tmp.' + process.ppid, { recursive: true });
 ` : '';
   // patchLabelOnStatus: { labelsPath, label, patch } -- the label changes after
   // the watcher's status read (it completed, or another run took it over).
@@ -171,7 +182,7 @@ if (sub === 'status') {${onStatus}
     error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
   process.exit(0);
 }
-if (sub === 'send') {${completeOnSend}
+if (sub === 'send') {${completeOnSend}${blockOnSend}
   process.stderr.write('send failed\\n');
   process.exit(${Number(sendExit)});
 }
@@ -1382,4 +1393,224 @@ test('529 recovery: a same-text failure recorded during an unknown send is kept'
   assert.equal(label.status, 'error', JSON.stringify(label));
   assert.equal(label.summary, SAME_TEXT_FAILURE.summary);
   assert.equal(label.retryCount, 1);
+});
+
+// -- one continuation at a time: the in-flight retry claim ------------------
+
+function sendCalls(stub) {
+  return stub.calls().filter((args) => args[0] === 'send');
+}
+
+function readBusy(labelsPath) {
+  return JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+}
+
+function patchBusy(labelsPath, patcher) {
+  withLabelsLock(labelsPath, () => {
+    const ledger = JSON.parse(readFileSync(labelsPath, 'utf8'));
+    patcher(ledger.busy);
+    const tmp = `${labelsPath}.test-tmp`;
+    writeFileSync(tmp, JSON.stringify(ledger, null, 2));
+    renameSync(tmp, labelsPath);
+  });
+}
+
+test('the in-flight retry claim holds only for its own attempt, outcome and age', () => {
+  const nowMs = Date.parse('2026-12-21T12:00:00.000Z');
+  const row = () => ({
+    sessionKey: SESSION_KEY,
+    runId: 'run-1',
+    spawnedAt: '2026-12-21T11:00:00.000Z',
+    status: 'error',
+    error: 'FailoverError (529): upstream overloaded',
+    outcomeRevision: 2,
+    retryAttemptAt: '2026-12-21T11:59:00.000Z',
+  });
+  const claimed = claimRetryInFlight(row(), 'watcher:1', nowMs);
+  assert.equal(claimed.retryInFlight.owner, 'watcher:1');
+  assert.ok(activeRetryInFlight(claimed, nowMs), 'a fresh claim for the current attempt is live');
+  assert.ok(activeRetryInFlight(claimed, nowMs + RETRY_IN_FLIGHT_TTL_MS - 1), 'still live just before it expires');
+  assert.equal(activeRetryInFlight(claimed, nowMs + RETRY_IN_FLIGHT_TTL_MS), null, 'stale once it expires');
+
+  const stale = (patch) => activeRetryInFlight({ ...claimed, ...patch }, nowMs);
+  assert.equal(stale({ outcomeRevision: 3 }), null, 'a new outcome, even with the same text');
+  assert.equal(stale({ error: 'FailoverError (529): overloaded again' }), null, 'a new error');
+  assert.equal(stale({ status: 'done', error: null }), null, 'a completion');
+  assert.equal(stale({ retryAttemptAt: '2026-12-21T11:59:30.000Z' }), null, 'another retry attempt');
+  assert.equal(stale({ runId: 'run-2', spawnedAt: '2026-12-21T11:59:40.000Z' }), null, 'a replacement run');
+  assert.equal(activeRetryInFlight(row(), nowMs), null, 'no claim recorded');
+  assert.equal(stale({ retryInFlight: { ...claimed.retryInFlight, claimedAt: 'not a time' } }), null);
+
+  assert.equal(clearRetryInFlight(claimed).retryInFlight, undefined);
+});
+
+test('529 recovery: a once-mode watcher does not send while recovery\'s send is pending', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    // Old enough for the safety net, with the watcher's backoff run out too.
+    busy.updatedAt = new Date(Date.now() - 6 * 60_000).toISOString();
+    busy.retryCount = 0;
+  });
+  // While recovery's send waits, the stub runs a once-mode watcher tick on
+  // the same row (the other retry path) and logs what it did.
+  const stubPath = join(fix.root, 'race-stub.mjs');
+  const callsPath = join(fix.root, 'race-calls.jsonl');
+  const watcherLogPath = join(fix.root, 'race-watcher.log');
+  const watcherEnv = {
+    SCHEDULER_DB: fix.dbPath,
+    DISPATCH_STATE_DIR: fix.root,
+    DISPATCH_LABELS_PATH: fix.labelsPath,
+    DISPATCH_INDEX_PATH: stubPath,
+    OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    RACE_NESTED: '1',
+  };
+  writeFileSync(stubPath, `
+import { appendFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+const sub = process.argv[2];
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (sub === 'status') {
+  process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'busy', status: 'error',
+    error: 'FailoverError (529): upstream overloaded', summary: 'Auto-resolved as error' }) + '\\n');
+  process.exit(0);
+}
+if (sub === 'send' && !process.env.RACE_NESTED) {
+  const tick = spawnSync(process.execPath, ${JSON.stringify([
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '20', '--once',
+  ])}, { encoding: 'utf8', timeout: 30000, env: { ...process.env, ...${JSON.stringify(watcherEnv)} } });
+  appendFileSync(${JSON.stringify(watcherLogPath)}, String(tick.stderr || '') + 'exit=' + tick.status + '\\n');
+}
+process.stdout.write('{}\\n');
+process.exit(0);
+`);
+  const calls = () => readFileSync(callsPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  const result = runRecovery(fix.root, stubPath, fix.labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  const watcherLog = readFileSync(watcherLogPath, 'utf8');
+  assert.match(watcherLog, /WATCHER_PENDING.*529 retry in flight/, watcherLog);
+  const sends = calls().filter((args) => args[0] === 'send');
+  assert.equal(sends.length, 1, `one continuation for one claimed error: ${JSON.stringify(calls())}`);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running', JSON.stringify(label));
+  assert.equal(label.retryCount, 1, 'only recovery charged a retry');
+  assert.equal(label.retryInFlight, undefined, 'the reconciled attempt drops its claim');
+});
+
+test('watcher 529 retry: an unsaved send blocks further continuations until its claim expires', { timeout: 120_000 }, (t) => {
+  const fix = watcherFixture(t);
+  // The continuation is delivered, then the watcher cannot save the ledger.
+  const stub = writeIndexStub(fix.root, { sendExit: 0, blockLabelsWriteOnSend: fix.labelsPath });
+  runWatcherOnce(fix, stub.stubPath);
+  for (const name of readdirSync(fix.root)) {
+    if (name.startsWith('labels.json.tmp.')) rmSync(join(fix.root, name), { recursive: true, force: true });
+  }
+  assert.equal(sendCalls(stub).length, 1);
+  const afterSend = readBusy(fix.labelsPath);
+  assert.equal(afterSend.status, 'error', 'the post-send save never landed');
+  assert.ok(activeRetryInFlight(afterSend), `the claim survives the failed save: ${JSON.stringify(afterSend)}`);
+  assert.match(afterSend.retryInFlight.owner, /^watcher:/);
+
+  // The next once-mode tick sees the same retryable row and an overdue backoff.
+  const nextTick = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(nextTick.status, 0, nextTick.stderr);
+  assert.match(nextTick.stderr, /WATCHER_PENDING.*529 retry in flight/);
+  assert.doesNotMatch(nextTick.stderr, /max_retries_exceeded|could not respawn/);
+  assert.equal(sendCalls(stub).length, 1, 'the watcher sends no second continuation');
+
+  // Five minutes on, the recovery safety net would take the row: not while
+  // the claim is live.
+  patchBusy(fix.labelsPath, (busy) => {
+    const sixMinutesAgo = new Date(Date.now() - 6 * 60_000).toISOString();
+    busy.updatedAt = sixMinutesAgo;
+    busy.retryInFlight.claimedAt = sixMinutesAgo;
+  });
+  const recovery = runRecovery(fix.root, stub.stubPath, fix.labelsPath);
+  assert.equal(recovery.status, 0, recovery.stderr);
+  assert.equal(sendCalls(stub).length, 1, 'recovery sends no second continuation either');
+  const blocked = readBusy(fix.labelsPath);
+  assert.equal(blocked.retryCount, afterSend.retryCount, 'and charges nothing');
+  assert.equal(blocked.retryAttemptAt, afterSend.retryAttemptAt);
+
+  // A sender that crashed cannot block retries for good.
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.retryInFlight.claimedAt = new Date(Date.now() - RETRY_IN_FLIGHT_TTL_MS - 60_000).toISOString();
+  });
+  const laterRoot = join(fix.root, 'later');
+  mkdirSync(laterRoot);
+  const laterStub = writeIndexStub(laterRoot, { sendExit: 0 });
+  const expired = runWatcherOnce(fix, laterStub.stubPath);
+  assert.equal(expired.status, 0, expired.stderr);
+  assert.match(expired.stderr, /WATCHER_PENDING.*529 retry dispatched/);
+  assert.equal(sendCalls(laterStub).length, 1, 'an expired claim no longer blocks the retry');
+  const reconciled = readBusy(fix.labelsPath);
+  assert.equal(reconciled.status, 'running');
+  assert.equal(reconciled.retryInFlight, undefined);
+});
+
+test('watcher 529 retry (polling): a deferred boundary write spends no retry budget', { timeout: 180_000 }, async (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.retryCount = 0;
+    delete busy.watcherRetryAfter;
+  });
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const child = spawn(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '1',
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stub.stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  const exited = new Promise((resolveExit) => child.once('exit', resolveExit));
+  const blockPath = `${fix.labelsPath}.tmp.${child.pid}`;
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+    rmSync(blockPath, { recursive: true, force: true });
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const waitFor = (pattern, ms) => new Promise((resolveWait, rejectWait) => {
+    const timer = setTimeout(() => {
+      child.stderr.off('data', onData);
+      rejectWait(new Error(`timed out waiting for ${pattern}: ${stderr}`));
+    }, ms);
+    const onData = () => {
+      if (!pattern.test(stderr)) return;
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+      resolveWait();
+    };
+    child.stderr.on('data', onData);
+    onData();
+  });
+
+  await waitFor(/529 detected for \[busy\] \(attempt 1\/3\)/, 30_000);
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 1000));
+  assert.equal(readBusy(fix.labelsPath).retryCount, 0, 'nothing is charged before the boundary is written');
+  // The boundary write after the backoff fails: nothing is sent.
+  mkdirSync(blockPath, { recursive: true });
+  await waitFor(/could not record the retry attempt for \[busy\]; not sending/, 60_000);
+  rmSync(blockPath, { recursive: true, force: true });
+  assert.equal(readBusy(fix.labelsPath).retryCount, 0, 'the deferred attempt cost nothing');
+  assert.equal(sendCalls(stub).length, 0);
+
+  // Storage is back: the next poll retries the same attempt number.
+  await waitFor(/retry 1 dispatched/, 90_000);
+  child.kill('SIGKILL');
+  await exited;
+  assert.doesNotMatch(stderr, /attempt 2\/3|max_retries_exceeded/, stderr);
+  assert.equal(sendCalls(stub).length, 1);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.retryCount, 1, 'charged once, with the boundary that was written');
+  assert.equal(label.status, 'running');
+  assert.equal(label.retryInFlight, undefined);
 });

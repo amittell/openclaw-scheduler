@@ -60,7 +60,10 @@ import { assertRouteMatchesSource, effectiveDeliveryTarget, parseOriginRoute, pa
 import { callGatewayRpc, killSessionViaGateway, steerSessionViaGateway } from './gateway-rpc.mjs';
 import { resolveOpenClawGatewayToken } from './openclaw-env.mjs';
 import {
+  activeRetryInFlight,
+  claimRetryInFlight,
   classifySendFailure,
+  clearRetryInFlight,
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
@@ -572,7 +575,7 @@ function notify(message) {
  *
  * Returns true if retry was dispatched, false if max retries exceeded.
  */
-function attempt529Retry(label, retryCount, errorMsg) {
+function attempt529Retry(label, retryCount, errorMsg, { persist = true } = {}) {
   if (retryCount >= MAX_529_RETRIES) {
     // Max retries exceeded
     updateExistingLabel(label, (entry) => {
@@ -593,8 +596,11 @@ function attempt529Retry(label, retryCount, errorMsg) {
   );
   notify(`🌶️ Dispatch: [${label}] hit 529 overload -- retry ${newRetryCount}/${MAX_529_RETRIES} in ${delayMs / 1000}s`);
 
-  // Update retryCount in labels.json BEFORE sleeping (persist intent)
-  setRetryCount(label, newRetryCount);
+  // Update retryCount in labels.json BEFORE sleeping (persist intent). The
+  // polling watcher passes persist=false and charges the count in the
+  // boundary write instead (respawnSession's retryCount), so an attempt that
+  // is deferred or skipped before anything is sent costs no budget.
+  if (persist) setRetryCount(label, newRetryCount);
 
   return { retry: true, delayMs, newRetryCount };
 }
@@ -633,6 +639,7 @@ function markRetryDispatched(label, claim) {
     if (terminalOutcomeRevision(entry) !== claim.outcomeRevision) return false;
     entry.status = 'running';
     entry.error = null;
+    clearRetryInFlight(entry);
   });
 }
 
@@ -659,9 +666,14 @@ function isClaimedRetryableError(entry, expected) {
  * fresh session was started, 'skipped' when the row is no longer that
  * retryable error (nothing is sent and the row is left as is), 'deferred' when
  * the attempt boundary could not be recorded (nothing is sent; the next tick
- * tries again), and 'failed' when neither the send nor the fallback worked.
+ * tries again), 'in-flight' when another retry of this attempt holds a live
+ * in-flight claim (nothing is sent), and 'failed' when neither the send nor
+ * the fallback worked.
+ *
+ * With `retryCount`, the retry budget is charged in the boundary write itself,
+ * so it is spent only once that write (and the in-flight claim) is durable.
  */
-function respawnSession(label, expected) {
+function respawnSession(label, expected, { retryCount = null } = {}) {
   // Attempt boundary, recorded before sending: `status` ignores lane errors,
   // transcript aborts and terminal store rows from before it, so the 529
   // being retried cannot fail the continuation. It is recorded only while the
@@ -673,10 +685,19 @@ function respawnSession(label, expected) {
   // outcome. Without the boundary nothing is sent: the continuation could not
   // be monitored apart from the 529 being retried. That is not a failed send.
   let attempt = null;
+  let inFlight = false;
   try {
     updateExistingLabel(label, (current) => {
       if (!isClaimedRetryableError(current, expected)) return false;
+      // Another retry path is sending (or sent, unreconciled) a continuation
+      // for this very error: a second one would run twice in the session.
+      if (activeRetryInFlight(current)) {
+        inFlight = true;
+        return false;
+      }
       current.retryAttemptAt = new Date().toISOString();
+      if (Number.isInteger(retryCount)) current.retryCount = retryCount;
+      claimRetryInFlight(current, `watcher:${process.pid}`);
       attempt = claimedRetryState(current);
     });
   } catch (markErr) {
@@ -684,6 +705,10 @@ function respawnSession(label, expected) {
       `[watcher] could not record the retry attempt for [${label}]; not sending, leaving it for the next tick: ${markErr.message}\n`
     );
     return 'deferred';
+  }
+  if (inFlight) {
+    process.stderr.write(`[watcher] a 529 retry for [${label}] is already in flight; not sending another continuation\n`);
+    return 'in-flight';
   }
   if (!attempt) {
     process.stderr.write(`[watcher] [${label}] changed since the 529 retry was decided; not sending a continuation\n`);
@@ -1852,6 +1877,12 @@ function handleOnce529(label, errorMsg) {
   const entry = labels[label] || {};
   const retryCount = getRetryCount(label);
 
+  // A continuation for this error is already being sent (or was sent and its
+  // row never reconciled): neither send another nor give up on it.
+  if (activeRetryInFlight(entry)) {
+    markWatcherPending(label, '529 retry in flight; waiting for it to be reconciled');
+  }
+
   if (retryCount >= MAX_529_RETRIES) {
     markLabelError(label, `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`);
     process.stdout.write(
@@ -1885,6 +1916,9 @@ function handleOnce529(label, errorMsg) {
   }
   if (outcome === 'deferred') {
     markWatcherPending(label, '529 retry deferred: attempt boundary not recorded');
+  }
+  if (outcome === 'in-flight') {
+    markWatcherPending(label, '529 retry in flight; not sending another continuation');
   }
 
   markLabelError(label, `529 retry failed -- could not respawn session: ${errorMsg}`);
@@ -2217,12 +2251,22 @@ while (Date.now() < deadline) {
   // -- Path 0b: 529/overload auto-retry ----------------------
   if (status.status === 'error') {
     const errorMsg = status.error || status.summary || '';
+    const retryEntry = is529Error(errorMsg) ? getLabelEntry(label) : null;
+    if (retryEntry && activeRetryInFlight(retryEntry)) {
+      // A continuation for this error is already being sent (or was sent and
+      // the row never reconciled): not a dead row, and not ours to resend.
+      process.stderr.write(`[watcher] [${label}] 529 retry in flight; waiting for it to be reconciled\n`);
+      await sleep(pollS * 1000);
+      continue;
+    }
     if (is529Error(errorMsg)) {
       // The row this retry is decided on: the send after the backoff goes
       // ahead only while the label is still this run's same 529 error.
-      const retryState = claimedRetryState(getLabelEntry(label));
+      const retryState = claimedRetryState(retryEntry);
       const retryCount = getRetryCount(label);
-      const retryResult = attempt529Retry(label, retryCount, errorMsg);
+      // The budget is charged in the boundary write (respawnSession), not
+      // here: a retry deferred or skipped before sending costs nothing.
+      const retryResult = attempt529Retry(label, retryCount, errorMsg, { persist: false });
 
       if (!retryResult.retry) {
         // Max retries exceeded -- deliver error
@@ -2236,16 +2280,17 @@ while (Date.now() < deadline) {
       // Wait with backoff then respawn
       await sleep(retryResult.delayMs);
 
-      const outcome = respawnSession(label, retryState);
+      const outcome = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
       if (outcome === 'dispatched') {
         // Session respawned -- reset consecutive failures for the fresh session
         consecutiveFailures = 0;
         process.stderr.write(`[watcher] [${label}] retry ${retryResult.newRetryCount} dispatched, continuing poll...\n`);
         await sleep(pollS * 1000);
         continue;
-      } else if (outcome === 'skipped' || outcome === 'deferred') {
+      } else if (outcome === 'skipped' || outcome === 'deferred' || outcome === 'in-flight') {
         // Nothing was sent: the label changed (its new state is handled on the
-        // next poll) or the boundary could not be saved (retried next poll).
+        // next poll), the boundary could not be saved (retried next poll), or
+        // another retry of this attempt is in flight.
         await sleep(pollS * 1000);
         continue;
       } else {

@@ -1,7 +1,7 @@
 /**
  * Shared 529/overload classification, the `send` outcome the 529 retry
- * paths rely on, and the current retry attempt boundary (watcher.mjs,
- * 529-recovery.mjs, index.mjs).
+ * paths rely on, the current retry attempt boundary and the in-flight retry
+ * claim (watcher.mjs, 529-recovery.mjs, index.mjs).
  *
  * A bare /529/ also matches ids, ports and byte counts, and a false match
  * starts an automatic "continue" (and possibly a fresh session), so the status
@@ -183,5 +183,73 @@ export function noteTerminalOutcome(entry) {
   if (entry && typeof entry === 'object' && TERMINAL_LABEL_STATUSES.has(entry.status)) {
     entry.outcomeRevision = terminalOutcomeRevision(entry) + 1;
   }
+  return entry;
+}
+
+// -- In-flight retry claim -------------------------------------------------
+//
+// Recording `retryAttemptAt` alone leaves the row a retryable 529 error until
+// the send returns and the row is reconciled to running. Meanwhile the other
+// retry path (a once-mode watcher whose backoff ran out, or the 529-recovery
+// safety net) would see the same retryable row and send a second
+// continuation; so would any later tick when the post-send save failed. Each
+// retry path therefore writes a `retryInFlight` claim in the same locked write
+// as the boundary, and neither sends while a claim for the row's current
+// attempt and outcome is live. Reconciling the attempt (the exact-state check
+// both paths already make) clears it. A new outcome (the continuation recorded
+// done, interrupted or a newer error), a new attempt or a replacement run
+// makes it stale, and so does age, so a crashed sender cannot block retries
+// for good. The claim only ever gates a send. status, sync and stuck resolve
+// only running rows, so a claimed error row is never taken for a dead one; a
+// watcher that sees one waits for it instead of reporting the error.
+
+/**
+ * How long an unreconciled in-flight retry claim blocks further sends: 20x
+ * the 30 s continuation send timeout both retry paths use.
+ */
+export const RETRY_IN_FLIGHT_TTL_MS = 20 * 30_000;
+
+/**
+ * Record that `owner` is about to send the continuation for the row's current
+ * attempt. Call it under the labels lock, after setting retryAttemptAt, in the
+ * same write. Returns the row.
+ */
+export function claimRetryInFlight(entry, owner, nowMs = Date.now()) {
+  if (entry && typeof entry === 'object') {
+    entry.retryInFlight = {
+      ...retryAttemptIdentity(entry),
+      status: entry.status ?? null,
+      error: entry.error ?? null,
+      outcomeRevision: terminalOutcomeRevision(entry),
+      owner: owner ?? null,
+      claimedAt: new Date(nowMs).toISOString(),
+    };
+  }
+  return entry;
+}
+
+/**
+ * The live in-flight retry claim of a label row, or null when there is none:
+ * no claim, one for another attempt, run or outcome (status, error or
+ * terminal-outcome revision), or one older than
+ * RETRY_IN_FLIGHT_TTL_MS. While this returns a claim, no retry path sends.
+ */
+export function activeRetryInFlight(entry, nowMs = Date.now()) {
+  const claim = entry?.retryInFlight;
+  if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return null;
+  if (!isSameRetryAttempt(entry, claim)) return null;
+  // A writer that predates the outcome revision still changes status or error.
+  if ((entry.status ?? null) !== (claim.status ?? null) || (entry.error ?? null) !== (claim.error ?? null)) return null;
+  if ((Number.isInteger(claim.outcomeRevision) ? claim.outcomeRevision : 0) !== terminalOutcomeRevision(entry)) {
+    return null;
+  }
+  const claimedMs = timestampMs(claim.claimedAt);
+  if (claimedMs === null || Math.abs(nowMs - claimedMs) >= RETRY_IN_FLIGHT_TTL_MS) return null;
+  return claim;
+}
+
+/** Drop the row's in-flight retry claim (on reconcile). Returns the row. */
+export function clearRetryInFlight(entry) {
+  if (entry && typeof entry === 'object') delete entry.retryInFlight;
   return entry;
 }

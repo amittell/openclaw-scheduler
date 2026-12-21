@@ -35,7 +35,10 @@ import { homedir } from 'os';
 import { resolveLabelsPath } from './paths.mjs';
 import { withLabelsLock } from './label-lock.mjs';
 import {
+  activeRetryInFlight,
+  claimRetryInFlight,
   classifySendFailure,
+  clearRetryInFlight,
   isOverloadError,
   isSameRetryAttempt,
   retryAttemptIdentity,
@@ -92,6 +95,9 @@ function retryRejection(entry, now) {
   if (!entry || entry.status !== 'error' || !is529Error(entry.error)) {
     return 'label changed since scan';
   }
+  // A continuation for this very error is already being sent (by a watcher
+  // or another recovery run) or was sent and its row never reconciled.
+  if (activeRetryInFlight(entry, now)) return 'a 529 retry is already in flight';
   const updatedAt = entry.updatedAt ? new Date(entry.updatedAt).getTime() : 0;
   const errorAge = now - updatedAt;
   if (!Number.isFinite(errorAge)) return 'invalid error timestamp';
@@ -120,6 +126,9 @@ function claimRetry(name) {
     // Attempt boundary, recorded before the continuation is sent: lane errors
     // logged before it (the 529 being retried) no longer fail the session.
     entry.retryAttemptAt = entry.updatedAt;
+    // Exclusive claim, in the same write: no other retry path sends for this
+    // attempt until it is reconciled (or the claim goes stale).
+    claimRetryInFlight(entry, `529-recovery:${process.pid}`);
     saveLabels(labels);
     return { entry, attempt: retryAttemptIdentity(entry) };
   });
@@ -159,6 +168,7 @@ function reconcileRetry(name, claim) {
     entry.status = 'running';
     entry.error = null;
     entry.updatedAt = new Date().toISOString();
+    clearRetryInFlight(entry);
     saveLabels(labels);
     return true;
   });
