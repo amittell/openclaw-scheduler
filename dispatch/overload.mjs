@@ -219,8 +219,11 @@ export function recordsTerminalOutcome(entry, status, fields = {}) {
 // so a delayed poll cannot land on a row claimed meanwhile. A watcher that
 // sees a claimed row waits for it instead of reporting the error. The one
 // path that rewrites an error row (false spawn-failure recovery) skips a row
-// with a live claim, and writers that would only re-record the claimed
-// outcome skip the write (recordsTerminalOutcome), so neither invalidates it.
+// with a live claim, and so do the watcher's error and interrupted marks and
+// the decisions it made from an earlier read (giving up, scheduling a retry
+// or a redispatch; see isUnclaimedInspectedRow). Writers that would only
+// re-record the claimed outcome skip the write (recordsTerminalOutcome), so
+// none of them invalidates it.
 
 /**
  * How long an unreconciled in-flight retry claim blocks further sends: 20x
@@ -337,6 +340,54 @@ export function matchesRetryExpectation(entry, expected) {
     return false;
   }
   return true;
+}
+
+// -- Decisions made from a row read earlier -----------------------------------
+//
+// A watcher decides what to do about a label (give up on its 529 retries,
+// schedule a retry or a redispatch) from a row it read without holding the
+// labels lock, and writes that decision later under the lock. Another retry
+// path can claim the row in between: a write made then would bump the outcome
+// revision or the retry count and invalidate the live claim, so the sender
+// could not reconcile its continuation. Each such write therefore re-checks,
+// under the lock, that the row is still the one the decision was made on
+// (`inspected`, a retryExpectation snapshot of it) and holds no live in-flight
+// claim, and writes nothing otherwise; the next tick decides afresh.
+
+/**
+ * True while `entry` is still the row `inspected` (retryExpectation of the row
+ * a decision was made on) describes and no retry path holds a live in-flight
+ * claim on it. Call it under the labels lock, in the write that records the
+ * decision.
+ */
+export function isUnclaimedInspectedRow(entry, inspected, nowMs = Date.now()) {
+  if (!matchesRetryExpectation(entry, inspected)) return false;
+  return !activeRetryInFlight(entry, nowMs);
+}
+
+/** Prefix of the error recorded once a label's 529 retry budget is spent. */
+export const RETRY_BUDGET_EXHAUSTED_PREFIX = 'max_retries_exceeded';
+
+/**
+ * Whether a watcher that read `inspected` (retryExpectation(row, {
+ * withRetryCount: true })) and found the 529 retry budget spent may record
+ * that on `entry`, the row as it is now under the labels lock:
+ *
+ * - 'record': still that row, a retryable 529/overload error with no live
+ *   in-flight claim and `maxRetries` retries charged; write the exhaustion.
+ * - 'recorded': the same, but the row already records the exhaustion; report
+ *   it without writing it again (a rewrite would bump the outcome revision).
+ * - 'pending': anything else (a retry was claimed, the count or the attempt
+ *   moved, the row changed); write nothing and leave it to the next tick.
+ */
+export function retryExhaustionDecision(entry, inspected, maxRetries, nowMs = Date.now()) {
+  if (!inspected || !Object.hasOwn(inspected, 'retryCount')) return 'pending';
+  if (!isUnclaimedInspectedRow(entry, inspected, nowMs)) return 'pending';
+  if (entry.status !== 'error') return 'pending';
+  const error = typeof entry.error === 'string' ? entry.error : '';
+  if (!isOverloadError(error) && !isRateLimitError(error)) return 'pending';
+  if ((entry.retryCount || 0) < maxRetries) return 'pending';
+  return error.startsWith(RETRY_BUDGET_EXHAUSTED_PREFIX) ? 'recorded' : 'record';
 }
 
 // -- Sending the continuation ----------------------------------------------

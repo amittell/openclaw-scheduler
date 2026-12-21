@@ -18,7 +18,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { applyBundledSchema, closeDb, setDbPath } from '../db.js';
 import {
@@ -47,6 +47,8 @@ import {
   retryAttemptBoundMs,
   retryAttemptIdentity,
   retryContinuationSendArgs,
+  retryExhaustionDecision,
+  retryExpectation,
   SEND_NOT_DELIVERED_EXIT_CODE,
   terminalOutcomeRevision,
 } from '../dispatch/overload.mjs';
@@ -2067,3 +2069,314 @@ for (const [name, args, reportsResolution] of MATCHING_POLLS) {
     assert.equal(label.sessionId, SESSION_ID, 'the metadata written meanwhile is kept');
   });
 }
+
+// -- a decision made from an earlier read is written only on that row --------
+
+const OVERLOAD_ERROR = 'FailoverError (529): upstream overloaded';
+const OVERLOAD_MODULE_URL = pathToFileURL(join(REPO_DIR, 'dispatch', 'overload.mjs')).href;
+
+test('the spent retry budget is recorded only on the row it was read from, unclaimed', () => {
+  const now = Date.now();
+  const read = {
+    sessionKey: SESSION_KEY,
+    status: 'error',
+    error: OVERLOAD_ERROR,
+    retryCount: 3,
+    outcomeRevision: 2,
+    retryAttemptAt: new Date(now - 60_000).toISOString(),
+  };
+  const inspected = retryExpectation(read, { withRetryCount: true });
+  assert.equal(retryExhaustionDecision({ ...read }, inspected, 3, now), 'record');
+  // Metadata written since the read does not matter.
+  assert.equal(retryExhaustionDecision({ ...read, sessionId: SESSION_ID, lastPing: 'x' }, inspected, 3, now), 'record');
+
+  // A retry claimed after the read (a new attempt boundary and a live claim).
+  const claimed = { ...read, retryAttemptAt: new Date(now - 1_000).toISOString() };
+  claimRetryInFlight(claimed, '529-recovery:2', now - 1_000);
+  assert.equal(retryExhaustionDecision(claimed, inspected, 3, now), 'pending');
+  // A live claim on the very row read (no new boundary) blocks it too.
+  const claimedInPlace = claimRetryInFlight({ ...read }, 'watcher:2', now - 1_000);
+  assert.equal(retryExhaustionDecision(claimedInPlace, inspected, 3, now), 'pending');
+  // ...but not once that claim has gone stale.
+  const stale = claimRetryInFlight({ ...read }, 'watcher:2', now - RETRY_IN_FLIGHT_TTL_MS - 1_000);
+  assert.equal(retryExhaustionDecision(stale, inspected, 3, now), 'record');
+  // A count charged, an outcome recorded or a run replaced since the read.
+  assert.equal(retryExhaustionDecision({ ...read, retryCount: 4 }, inspected, 3, now), 'pending');
+  assert.equal(retryExhaustionDecision({ ...read, outcomeRevision: 3 }, inspected, 3, now), 'pending');
+  assert.equal(retryExhaustionDecision({ ...read, status: 'running', error: null }, inspected, 3, now), 'pending');
+  assert.equal(retryExhaustionDecision({ ...read, spawnedAt: new Date(now).toISOString() }, inspected, 3, now), 'pending');
+  // Budget not spent, or not a retryable error at all.
+  const early = { ...read, retryCount: 2 };
+  assert.equal(retryExhaustionDecision(early, retryExpectation(early, { withRetryCount: true }), 3, now), 'pending');
+  const crashed = { ...read, error: 'tool crashed' };
+  assert.equal(retryExhaustionDecision(crashed, retryExpectation(crashed, { withRetryCount: true }), 3, now), 'pending');
+  // A snapshot without the retry count it was decided from decides nothing.
+  assert.equal(retryExhaustionDecision({ ...read }, retryExpectation(read), 3, now), 'pending');
+  // Already recorded: report it, do not write it again.
+  const recorded = { ...read, error: `max_retries_exceeded (3x 529): ${OVERLOAD_ERROR}` };
+  assert.equal(retryExhaustionDecision(recorded, retryExpectation(recorded, { withRetryCount: true }), 3, now), 'recorded');
+});
+
+// The watcher caches labels.json by mtime and size, as a stale read: a row
+// rewritten to the same size and mtime is still served from that cache by its
+// plain reads, while every locked write re-reads the file. This stub makes
+// that rewrite on `status`, so the watcher decides from the row it read before
+// and writes under the lock onto the row as it is now. Per status call (in
+// order), `actions` says what to write:
+// - 'expiring-claim': a live claim by another watcher that lapses LIVE_MS later
+//   (the watcher waits on it, then reads the row with the claim gone stale);
+// - 'claim': once any claim on file has lapsed, a new retry attempt claimed by
+//   529-recovery (`patch` applied first), keeping the file's size and mtime;
+// - null: nothing.
+const STALE_READ_CLAIM_LIVE_MS = 5_000;
+
+function writeStaleReadStub(fix, actions, { mtimeSec, patch = {} } = {}) {
+  const stubPath = join(fix.root, 'stale-read-stub.mjs');
+  const callsPath = join(fix.root, 'stale-read-calls.jsonl');
+  const counterPath = join(fix.root, 'stale-read-counter');
+  writeFileSync(stubPath, `
+import { appendFileSync, existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { claimRetryInFlight, RETRY_IN_FLIGHT_TTL_MS } from ${JSON.stringify(OVERLOAD_MODULE_URL)};
+const labelsPath = ${JSON.stringify(fix.labelsPath)};
+const sub = process.argv[2];
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (sub !== 'status') {
+  process.stdout.write('{}\\n');
+  process.exit(0);
+}
+const n = existsSync(${JSON.stringify(counterPath)}) ? Number(readFileSync(${JSON.stringify(counterPath)}, 'utf8')) : 0;
+writeFileSync(${JSON.stringify(counterPath)}, String(n + 1));
+const action = ${JSON.stringify(actions)}[n] ?? null;
+if (action) {
+  const size = statSync(labelsPath).size;
+  const ledger = JSON.parse(readFileSync(labelsPath, 'utf8'));
+  const busy = ledger.busy;
+  if (action === 'expiring-claim') {
+    const now = Date.now();
+    busy.retryAttemptAt = new Date(now - 2_000).toISOString();
+    claimRetryInFlight(busy, 'watcher:1', now - RETRY_IN_FLIGHT_TTL_MS + ${STALE_READ_CLAIM_LIVE_MS});
+    // Room for the same-size rewrite of the next call.
+    writeFileSync(labelsPath, JSON.stringify(ledger) + ' '.repeat(512));
+  } else {
+    const lapse = busy.retryInFlight ? Date.parse(busy.retryInFlight.claimedAt) + RETRY_IN_FLIGHT_TTL_MS + 300 : 0;
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    while (Date.now() < lapse) Atomics.wait(gate, 0, 0, 50);
+    Object.assign(busy, ${JSON.stringify(patch)});
+    busy.retryAttemptAt = new Date().toISOString();
+    claimRetryInFlight(busy, '529-recovery:2');
+    const text = JSON.stringify(ledger);
+    if (text.length > size) throw new Error('rewritten ledger does not fit: ' + text.length + ' > ' + size);
+    writeFileSync(labelsPath, text + ' '.repeat(size - text.length));
+  }
+  utimesSync(labelsPath, ${Number(mtimeSec)}, ${Number(mtimeSec)});
+}
+process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'busy', status: 'error',
+  error: ${JSON.stringify(OVERLOAD_ERROR)}, summary: 'Auto-resolved as error' }) + '\\n');
+process.exit(0);
+`);
+  return {
+    stubPath,
+    calls: () => (existsSync(callsPath)
+      ? readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      : []),
+  };
+}
+
+// The once-mode row as the watcher reads it before `status`, written with
+// room for the same-size rewrite and a fixed whole-second mtime.
+function writeStaleReadLedger(fix, patch) {
+  const mtimeSec = Math.floor(Date.now() / 1000) - 120;
+  const ledger = JSON.parse(readFileSync(fix.labelsPath, 'utf8'));
+  delete ledger.busy.watcherRetryAfter;
+  Object.assign(ledger.busy, { outcomeRevision: 1 }, patch);
+  writeFileSync(fix.labelsPath, JSON.stringify(ledger) + ' '.repeat(512));
+  utimesSync(fix.labelsPath, mtimeSec, mtimeSec);
+  return mtimeSec;
+}
+
+test('once mode: a retry claimed after the watcher read the row is not overwritten with max retries', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const mtimeSec = writeStaleReadLedger(fix, { retryCount: 3 });
+  const stub = writeStaleReadStub(fix, ['claim'], { mtimeSec });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING.*changed since it was read; not recording max retries/, result.stderr);
+  assert.doesNotMatch(result.stdout, /failed after/, 'no failure is reported for a claimed retry');
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.error, OVERLOAD_ERROR, JSON.stringify(label));
+  assert.equal(label.outcomeRevision, 1, 'no new outcome is recorded');
+  assert.ok(activeRetryInFlight(label), 'the claimed retry can still be reconciled');
+  assert.equal(label.retryInFlight.owner, '529-recovery:2');
+  assert.equal(stub.calls().filter((args) => args[0] === 'send').length, 0);
+});
+
+test('once mode: a retry claimed after the watcher read the row is not scheduled over', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const mtimeSec = writeStaleReadLedger(fix, { retryCount: 1 });
+  // 529-recovery charges and claims retry 2 after the watcher's read.
+  const stub = writeStaleReadStub(fix, ['claim'], { mtimeSec, patch: { retryCount: 2 } });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING.*retry not scheduled/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.retryCount, 2, 'the count recovery charged stands');
+  assert.equal(label.watcherRetryAfter, undefined, 'no backoff is opened over the claimed retry');
+  assert.ok(activeRetryInFlight(label));
+  assert.equal(label.retryInFlight.owner, '529-recovery:2');
+});
+
+test('once mode: a spent retry budget is still recorded on the row it was read from, once', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.retryCount = 3;
+    busy.outcomeRevision = 1;
+  });
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /failed after 3 retries \(529 overload\)/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, `max_retries_exceeded (3x 529): ${OVERLOAD_ERROR}`);
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(sendCalls(stub).length, 0);
+
+  // Seen again (the status now reports the recorded exhaustion): reported,
+  // not rewritten.
+  const againRoot = join(fix.root, 'again');
+  mkdirSync(againRoot);
+  const again = writeIndexStub(againRoot, {
+    sendExit: 0,
+    statusPayload: { ok: true, found: true, label: 'busy', status: 'error', error: label.error, summary: label.error },
+  });
+  const second = runWatcherOnce(fix, again.stubPath);
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /failed after 3 retries/);
+  const after = readBusy(fix.labelsPath);
+  assert.equal(after.error, label.error);
+  assert.equal(after.outcomeRevision, 2, 'the recorded exhaustion is not written again');
+});
+
+function spawnPollingWatcher(t, fix, stubPath) {
+  const child = spawn(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '1',
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  const exited = new Promise((resolveExit) => child.once('exit', (code) => resolveExit(code)));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  const out = { stdout: '', stderr: '' };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { out.stdout += chunk; });
+  child.stderr.on('data', (chunk) => { out.stderr += chunk; });
+  const waitFor = (pattern, ms) => new Promise((resolveWait, rejectWait) => {
+    const timer = setTimeout(() => {
+      child.stderr.off('data', onData);
+      rejectWait(new Error(`timed out waiting for ${pattern}: ${out.stderr}`));
+    }, ms);
+    const onData = () => {
+      if (!pattern.test(out.stderr)) return;
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+      resolveWait();
+    };
+    child.stderr.on('data', onData);
+    onData();
+  });
+  return { child, exited, out, waitFor };
+}
+
+test('polling: a retry claimed after the watcher read the row is not overwritten with max retries', { timeout: 120_000 }, async (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.retryCount = 3;
+    busy.outcomeRevision = 1;
+  });
+  const mtimeSec = Math.floor(Date.now() / 1000) - 120;
+  // First poll: another watcher's claim is live, so the watcher waits on it
+  // (and caches the row). Second poll: that claim has lapsed in the cached
+  // row, and 529-recovery has claimed a new attempt on disk.
+  const stub = writeStaleReadStub(fix, ['expiring-claim', 'claim'], { mtimeSec });
+  const watcher = spawnPollingWatcher(t, fix, stub.stubPath);
+  await watcher.waitFor(/529 retry in flight; waiting/, 30_000);
+  await watcher.waitFor(/changed since its 529 retry budget was read.*not recording max retries/, 60_000);
+  // The next poll sees the claim and waits on it.
+  await watcher.waitFor(/529 retry in flight; waiting[\s\S]*529 retry in flight; waiting/, 30_000);
+  watcher.child.kill('SIGKILL');
+  await watcher.exited;
+  assert.doesNotMatch(watcher.out.stdout, /failed after/, watcher.out.stdout);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.error, OVERLOAD_ERROR, JSON.stringify(label));
+  assert.equal(label.outcomeRevision, 1, 'no new outcome is recorded');
+  assert.ok(activeRetryInFlight(label), 'the claimed retry can still be reconciled');
+  assert.equal(label.retryInFlight.owner, '529-recovery:2');
+  assert.equal(stub.calls().filter((args) => args[0] === 'send').length, 0);
+});
+
+test('polling: a spent retry budget is still recorded on the row it was read from', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.retryCount = 3;
+    busy.outcomeRevision = 1;
+  });
+  const stub = writeIndexStub(fix.root, { sendExit: 0 });
+  const result = spawnSync(process.execPath, [
+    WATCHER_PATH, '--label', 'busy', '--timeout', '3600', '--poll-interval', '1',
+  ], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      SCHEDULER_DB: fix.dbPath,
+      DISPATCH_STATE_DIR: fix.root,
+      DISPATCH_LABELS_PATH: fix.labelsPath,
+      DISPATCH_INDEX_PATH: stub.stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /failed after 3 retries \(529 overload\)/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, `max_retries_exceeded (3x 529): ${OVERLOAD_ERROR}`);
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(sendCalls(stub).length, 0);
+});
+
+test('watcher: an error it observed is not recorded over a retry another path claimed', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.outcomeRevision = 1;
+    busy.retryAttemptAt = new Date(Date.now() - 1_000).toISOString();
+    claimRetryInFlight(busy, '529-recovery:2');
+  });
+  // The status this watcher read reports another failure; the row was claimed
+  // for a 529 retry since.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ok: true, found: true, label: 'busy', status: 'error', error: 'tool crashed', summary: 'tool crashed' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /holds a live 529 retry claim \(529-recovery:2\); not recording an outcome over it/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.error, OVERLOAD_ERROR);
+  assert.equal(label.outcomeRevision, 1);
+  assert.ok(activeRetryInFlight(label));
+});

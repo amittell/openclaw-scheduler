@@ -67,12 +67,16 @@ import {
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
+  isUnclaimedInspectedRow,
   noteTerminalOutcome,
   recordsTerminalOutcome,
   retryAttemptBoundMs,
+  RETRY_BUDGET_EXHAUSTED_PREFIX,
   RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   retryAttemptIdentity,
   retryContinuationSendArgs,
+  retryExhaustionDecision,
+  retryExpectation,
   terminalOutcomeRevision,
 } from './overload.mjs';
 import {
@@ -102,6 +106,8 @@ let labelsCacheSignature = null;
 let labelsCacheError = null;
 
 const MAX_529_RETRIES = 3;
+// Owner recorded on the in-flight claims this watcher process makes.
+const WATCHER_RETRY_CLAIM_OWNER = `watcher:${process.pid}`;
 const RETRY_BASE_DELAY_MS = 30000; // 30 seconds
 
 const MAX_GW_RESTART_RETRIES = 2; // Max retries for gateway-restart-kill recovery
@@ -553,6 +559,35 @@ function getInterruptRedispatchDecision(label, maxRetries = MAX_INTERRUPT_RETRIE
 }
 
 /**
+ * Schedule the next interrupted redispatch of `label`: charge `newRetryCount`,
+ * open the backoff window and set the row back to running, all in one locked
+ * write. `inspected` is retryExpectation of the row the decision was made on
+ * and `retryCount` the interrupted-redispatch count it was decided from. The
+ * write happens only while the row is still that one, with that count and no
+ * live in-flight 529 claim: a label that a retry path claimed, another tick
+ * charged or a replacement run took over since it was read is left as it is
+ * (setting it to running would overwrite that state). Returns true when the
+ * redispatch was scheduled.
+ */
+function scheduleInterruptRedispatch(label, inspected, retryCount, newRetryCount, delayMs) {
+  let scheduled = false;
+  try {
+    updateExistingLabel(label, (current) => {
+      if (!isUnclaimedInspectedRow(current, inspected)) return false;
+      if ((current.interruptRetryCount || 0) !== retryCount) return false;
+      current.interruptRetryCount = newRetryCount;
+      current.watcherRetryAfter = new Date(Date.now() + delayMs).toISOString();
+      current.status = 'running';
+      delete current.error;
+      scheduled = true;
+    });
+  } catch (err) {
+    process.stderr.write(`[watcher] could not schedule the interrupted redispatch for [${label}]: ${err.message}\n`);
+  }
+  return scheduled;
+}
+
+/**
  * Send a notification via the scheduler messages table.
  */
 function notify(message) {
@@ -573,37 +608,101 @@ function notify(message) {
 }
 
 /**
- * Attempt to retry a 529'd session.
- * Resets labels.json status to 'running', then re-enqueues with mode=reuse.
+ * Record that the 529 retry budget of `label` is spent, deciding again under
+ * the labels lock. `inspected` is retryExpectation(row, { withRetryCount:
+ * true }) of the row the caller read and found exhausted. Between that read
+ * and this write another retry path can claim a retry (529-recovery charging
+ * the last one, or a watcher sending a retry already charged): recording the
+ * exhaustion then would bump the outcome revision and invalidate the live
+ * claim, so its continuation could never be reconciled. The exhaustion is
+ * written only while the row is still the inspected one, still a retryable
+ * 529 error with the budget spent and no live in-flight claim.
  *
- * Returns true if retry was dispatched, false if max retries exceeded.
+ * Returns 'exhausted' when the budget is spent and recorded (now or before),
+ * and 'pending' when nothing was written: the row changed or is claimed, and
+ * the next poll decides afresh.
  */
-function attempt529Retry(label, retryCount, errorMsg, { persist = true } = {}) {
-  if (retryCount >= MAX_529_RETRIES) {
-    // Max retries exceeded
+function recordRetryBudgetExhausted(label, inspected, errorMsg) {
+  let outcome = 'pending';
+  try {
     updateExistingLabel(label, (entry) => {
+      const decision = retryExhaustionDecision(entry, inspected, MAX_529_RETRIES);
+      if (decision === 'recorded') outcome = 'exhausted';
+      if (decision !== 'record') return false;
+      const error = `${RETRY_BUDGET_EXHAUSTED_PREFIX} (${entry.retryCount || 0}x 529): ${errorMsg}`;
       entry.status = 'error';
-      entry.error = `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`;
+      entry.error = error;
+      entry.summary = error;
       noteTerminalOutcome(entry);
+      outcome = 'exhausted';
     });
+  } catch (err) {
+    process.stderr.write(
+      `[watcher] could not record the spent 529 retry budget for [${label}]; leaving it for the next tick: ${err.message}\n`
+    );
+    return 'pending';
+  }
+  if (outcome === 'exhausted') {
     notify(`🌶️ Dispatch: [${label}] hit max retries (${MAX_529_RETRIES}x 529 overload) -- giving up`);
-    return { retry: false };
+  } else {
+    process.stderr.write(
+      `[watcher] [${label}] changed since its 529 retry budget was read (a retry was claimed or the label moved on); ` +
+      'not recording max retries\n'
+    );
+  }
+  return outcome;
+}
+
+/**
+ * Decide the next 529 retry of `label` from `inspected`, retryExpectation(row,
+ * { withRetryCount: true }) of the row the caller read (with no live in-flight
+ * claim on it).
+ *
+ * Returns { retry: false, exhausted: true } once the budget is spent and
+ * recorded, { retry: false, pending: true } when nothing was decided because
+ * the row changed or was claimed since it was read (nothing is written; the
+ * next tick decides afresh), and { retry: true, delayMs, newRetryCount }
+ * otherwise.
+ *
+ * With `persist` (once mode), the retry is scheduled here: the charged count
+ * and the backoff window (watcherRetryAfter) are written together under the
+ * lock, only while the row is still the inspected one with no live claim. The
+ * polling watcher passes persist=false and charges the count in the boundary
+ * write instead (respawnSession's retryCount), so an attempt that is deferred
+ * or skipped before anything is sent costs no budget.
+ */
+function attempt529Retry(label, inspected, errorMsg, { persist = true } = {}) {
+  const retryCount = inspected?.retryCount || 0;
+  if (retryCount >= MAX_529_RETRIES) {
+    return recordRetryBudgetExhausted(label, inspected, errorMsg) === 'exhausted'
+      ? { retry: false, exhausted: true }
+      : { retry: false, pending: true };
   }
 
   const newRetryCount = retryCount + 1;
   const delayMs = RETRY_BASE_DELAY_MS * newRetryCount;
+
+  if (persist) {
+    let scheduled = false;
+    try {
+      updateExistingLabel(label, (entry) => {
+        if (!isUnclaimedInspectedRow(entry, inspected)) return false;
+        entry.retryCount = newRetryCount;
+        entry.watcherRetryAfter = new Date(Date.now() + delayMs).toISOString();
+        scheduled = true;
+      });
+    } catch (err) {
+      process.stderr.write(`[watcher] could not schedule the 529 retry for [${label}]: ${err.message}\n`);
+      scheduled = false;
+    }
+    if (!scheduled) return { retry: false, pending: true };
+  }
 
   process.stderr.write(
     `[watcher] 529 detected for [${label}] (attempt ${newRetryCount}/${MAX_529_RETRIES}). ` +
     `Waiting ${delayMs / 1000}s before retry...\n`
   );
   notify(`🌶️ Dispatch: [${label}] hit 529 overload -- retry ${newRetryCount}/${MAX_529_RETRIES} in ${delayMs / 1000}s`);
-
-  // Update retryCount in labels.json BEFORE sleeping (persist intent). The
-  // polling watcher passes persist=false and charges the count in the
-  // boundary write instead (respawnSession's retryCount), so an attempt that
-  // is deferred or skipped before anything is sent costs no budget.
-  if (persist) setRetryCount(label, newRetryCount);
 
   return { retry: true, delayMs, newRetryCount };
 }
@@ -665,7 +764,7 @@ function isClaimedRetryableError(entry, expected) {
  * Send the 529 continuation for `label`, retrying the state captured in
  * `expected` (claimedRetryState of the row the watcher decided to retry).
  *
- * Returns 'dispatched' when the continuation was sent (or may have been) or a
+ * Its outcome is 'dispatched' when the continuation was sent (or may have been) or a
  * fresh session was started, 'skipped' when the row is no longer that
  * retryable error (nothing is sent and the row is left as is), 'deferred' when
  * the attempt boundary could not be recorded (nothing is sent; the next tick
@@ -674,7 +773,12 @@ function isClaimedRetryableError(entry, expected) {
  * the fallback worked.
  *
  * With `retryCount`, the retry budget is charged in the boundary write itself,
- * so it is spent only once that write (and the in-flight claim) is durable.
+ * so it is spent only once that write (and the in-flight claim) is durable,
+ * and only while the row still holds the count before it (retryCount - 1).
+ *
+ * Returns { outcome, claim }: `outcome` is one of the above and `claim` the
+ * claimedRetryState this attempt recorded with its in-flight claim (null when
+ * none was recorded), for a later write that must still find that claim.
  */
 function respawnSession(label, expected, { retryCount = null } = {}) {
   // Attempt boundary, recorded before sending: `status` ignores lane errors,
@@ -698,24 +802,28 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
         inFlight = true;
         return false;
       }
+      // The budget is charged here only from the count the retry was decided
+      // on: a count another path charged since then (its own retry of this
+      // error) is not charged again over it.
+      if (Number.isInteger(retryCount) && (current.retryCount || 0) !== retryCount - 1) return false;
       current.retryAttemptAt = new Date().toISOString();
       if (Number.isInteger(retryCount)) current.retryCount = retryCount;
-      claimRetryInFlight(current, `watcher:${process.pid}`);
+      claimRetryInFlight(current, WATCHER_RETRY_CLAIM_OWNER);
       attempt = claimedRetryState(current);
     });
   } catch (markErr) {
     process.stderr.write(
       `[watcher] could not record the retry attempt for [${label}]; not sending, leaving it for the next tick: ${markErr.message}\n`
     );
-    return 'deferred';
+    return { outcome: 'deferred', claim: null };
   }
   if (inFlight) {
     process.stderr.write(`[watcher] a 529 retry for [${label}] is already in flight; not sending another continuation\n`);
-    return 'in-flight';
+    return { outcome: 'in-flight', claim: null };
   }
   if (!attempt) {
     process.stderr.write(`[watcher] [${label}] changed since the 529 retry was decided; not sending a continuation\n`);
-    return 'skipped';
+    return { outcome: 'skipped', claim: attempt };
   }
 
   try {
@@ -743,7 +851,7 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
     markRetryDispatched(label, attempt);
 
     process.stderr.write(`[watcher] respawned [${label}] via send (reuse session)\n`);
-    return 'dispatched';
+    return { outcome: 'dispatched', claim: attempt };
   } catch (err) {
     process.stderr.write(`[watcher] respawn via send failed: ${err.message}\n`);
 
@@ -759,7 +867,7 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
       } catch (markErr) {
         process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
       }
-      return 'dispatched';
+      return { outcome: 'dispatched', claim: attempt };
     }
 
     // Fallback: the send was refused (no session, or a typed gateway
@@ -771,7 +879,7 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
       const entry = loadLabels()[label];
       if (!isClaimedRetryableError(entry, attempt)) {
         process.stderr.write(`[watcher] [${label}] changed during the refused send; not starting a fresh session\n`);
-        return 'skipped';
+        return { outcome: 'skipped', claim: attempt };
       }
       const continuationMsg = `[Auto-retry after 529 overload] This is a retry of a previous task that failed due to API overload. Please continue the task from the beginning.`;
 
@@ -810,14 +918,14 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
       });
 
       process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue (fallback)\n`);
-      return 'dispatched';
+      return { outcome: 'dispatched', claim: attempt };
     } catch (err2) {
       if (err2?.status === RETRY_EXPECTATION_MISMATCH_EXIT_CODE && !err2?.signal) {
         process.stderr.write(`[watcher] [${label}] changed before the fresh session was reserved; not starting a fresh session\n`);
-        return 'skipped';
+        return { outcome: 'skipped', claim: attempt };
       }
       process.stderr.write(`[watcher] respawn fallback also failed: ${err2.message}\n`);
-      return 'failed';
+      return { outcome: 'failed', claim: attempt };
     }
   }
 }
@@ -1352,6 +1460,25 @@ function markLabelDone(label, summary) {
 }
 
 /**
+ * True (and logged) when another retry path holds a live in-flight 529 claim
+ * on `entry`, read under the labels lock. Every error or interrupted mark this
+ * watcher writes comes from something it observed earlier (a status poll, a
+ * stall, a timeout); a claim made since then owns the row until its
+ * continuation is reconciled, and a new outcome written over it would bump the
+ * outcome revision and leave that continuation unreconciled. The mark is
+ * skipped instead, as the false spawn-failure recovery in index.mjs does. A
+ * claim this watcher made itself does not block its own marks.
+ */
+function claimedByAnotherRetry(label, entry) {
+  const claim = activeRetryInFlight(entry);
+  if (!claim || claim.owner === WATCHER_RETRY_CLAIM_OWNER) return false;
+  process.stderr.write(
+    `[watcher] [${label}] holds a live 529 retry claim (${claim.owner || 'unknown owner'}); not recording an outcome over it\n`
+  );
+  return true;
+}
+
+/**
  * Update labels.json to mark the watched label as 'error' (best-effort, atomic write).
  * Used instead of markLabelDone for sessions that did NOT complete
  * successfully: gateway-restart-kill, timeout with no result, spawn failure.
@@ -1359,7 +1486,9 @@ function markLabelDone(label, summary) {
  * A label that already records this very error (a watcher re-reporting the
  * status it just read, e.g. on SIGTERM) is left as is: writing it again would
  * bump the outcome revision and invalidate a live 529 retry claim without any
- * new failure, so the sender could not reconcile its continuation.
+ * new failure, so the sender could not reconcile its continuation. For the
+ * same reason a row another retry path claimed is left alone (see
+ * claimedByAnotherRetry).
  */
 function markLabelError(label, errorSummary) {
   const error = errorSummary || 'failed without result';
@@ -1367,6 +1496,7 @@ function markLabelError(label, errorSummary) {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
       if (recordsTerminalOutcome(entry, 'error', { error })) return false;
+      if (claimedByAnotherRetry(label, entry)) return false;
       entry.status = 'error';
       entry.error = error;
       entry.summary = error;
@@ -1384,6 +1514,7 @@ function markLabelInterrupted(label, summary) {
       if (entry.status === 'done') return false;
       // Already recorded: no new outcome (see markLabelError).
       if (recordsTerminalOutcome(entry, 'interrupted', { summary: interruptedSummary, error: null })) return false;
+      if (claimedByAnotherRetry(label, entry)) return false;
       entry.status = 'interrupted';
       entry.summary = interruptedSummary;
       delete entry.error;
@@ -1646,6 +1777,9 @@ function respawnInterrupted(label) {
 function emitInterruptedOutcome(label, summary, result = null) {
   process.stderr.write(`[watcher] [${label}] session auto-resolved as interrupted -- work may be incomplete\n`);
   const entry = getLabelEntry(label);
+  // The row the redispatch below is decided on: it is scheduled only while
+  // the label is still this row (see scheduleInterruptRedispatch).
+  const inspected = retryExpectation(entry);
   const verify = runVerifyCmd(label, entry);
   const statusLike = result?.sessionKey
     ? {
@@ -1719,17 +1853,14 @@ function emitInterruptedOutcome(label, summary, result = null) {
     if (!retryAfterMs) {
       // First tick: persist the intent (counter + backoff window) and defer the
       // respawn to the tick after the delay, mirroring the 529 once-mode path.
-      setInterruptRetryCount(label, interruptDecision.newRetryCount);
-      updateExistingLabel(label, (current) => {
-        current.watcherRetryAfter = new Date(Date.now() + interruptDecision.delayMs).toISOString();
-        // Reset the label to non-terminal while the redispatch is pending. The
-        // production auto-resolve path (dispatch/index.mjs) persists status
-        // 'interrupted' BEFORE this watcher runs, so without this the label
-        // stays terminal and check-ins report an interrupted run even though a
-        // redispatch is scheduled. (Copilot r4084521899.)
-        current.status = 'running';
-        delete current.error;
-      });
+      // The label is reset to non-terminal while the redispatch is pending: the
+      // production auto-resolve path (dispatch/index.mjs) persists status
+      // 'interrupted' BEFORE this watcher runs, so without this the label
+      // stays terminal and check-ins report an interrupted run even though a
+      // redispatch is scheduled. (Copilot r4084521899.)
+      if (!scheduleInterruptRedispatch(label, inspected, interruptDecision.retryCount, interruptDecision.newRetryCount, interruptDecision.delayMs)) {
+        markWatcherPending(label, 'interrupted redispatch not scheduled: label changed since it was read');
+      }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch ${interruptDecision.newRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
         `scheduled in ${interruptDecision.delayMs / 1000}s\n`
@@ -1758,15 +1889,12 @@ function emitInterruptedOutcome(label, summary, result = null) {
     if (failedRetryCount < MAX_INTERRUPT_RETRIES) {
       const nextRetryCount = failedRetryCount + 1;
       const nextDelayMs = INTERRUPT_RETRY_BASE_DELAY_MS * nextRetryCount;
-      setInterruptRetryCount(label, nextRetryCount);
-      updateExistingLabel(label, (current) => {
-        current.watcherRetryAfter = new Date(Date.now() + nextDelayMs).toISOString();
-        // Keep the label non-terminal while a retry is pending (same reset as
-        // the first-tick branch; production auto-resolve persists 'interrupted'
-        // before this watcher runs). (Copilot r4084521899.)
-        current.status = 'running';
-        delete current.error;
-      });
+      // Keep the label non-terminal while a retry is pending (same reset as
+      // the first-tick branch; production auto-resolve persists 'interrupted'
+      // before this watcher runs). (Copilot r4084521899.)
+      if (!scheduleInterruptRedispatch(label, inspected, failedRetryCount, nextRetryCount, nextDelayMs)) {
+        markWatcherPending(label, 'interrupted redispatch failed, and the label changed during the attempt; leaving it as it is');
+      }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch failed -- retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
         `scheduled in ${nextDelayMs / 1000}s\n`
@@ -1895,10 +2023,35 @@ function clearWatcherRetryAfter(label) {
   });
 }
 
+/**
+ * Record that the 529 continuation this watcher claimed (`claim`, from
+ * respawnSession) could not be sent or replaced by a fresh session, only while
+ * the row is still that claimed attempt: a row that completed, failed anew or
+ * was taken by a replacement run meanwhile (a fallback enqueue that reserved
+ * its spawn before failing) keeps what it holds. Drops this watcher's claim
+ * with it. Returns true when the failure was written.
+ */
+function recordRetrySendFailed(label, claim, error) {
+  let written = false;
+  try {
+    updateExistingLabel(label, (entry) => {
+      if (!isClaimedRetryableError(entry, claim)) return false;
+      entry.status = 'error';
+      entry.error = error;
+      entry.summary = error;
+      clearRetryInFlight(entry);
+      noteTerminalOutcome(entry);
+      written = true;
+    });
+  } catch (err) {
+    process.stderr.write(`[watcher] could not record the failed 529 retry for [${label}]: ${err.message}\n`);
+  }
+  return written;
+}
+
 function handleOnce529(label, errorMsg) {
   const labels = loadLabels();
   const entry = labels[label] || {};
-  const retryCount = getRetryCount(label);
 
   // A continuation for this error is already being sent (or was sent and its
   // row never reconciled): neither send another nor give up on it.
@@ -1906,8 +2059,17 @@ function handleOnce529(label, errorMsg) {
     markWatcherPending(label, '529 retry in flight; waiting for it to be reconciled');
   }
 
+  // Every decision below (give up, schedule a retry) is made from this one
+  // read, retry count included, and written only while the row is still this
+  // one with no live in-flight claim: a retry claimed after this read is
+  // waited on, not overwritten.
+  const inspected = retryExpectation(entry, { withRetryCount: true });
+  const retryCount = entry.retryCount || 0;
+
   if (retryCount >= MAX_529_RETRIES) {
-    markLabelError(label, `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`);
+    if (recordRetryBudgetExhausted(label, inspected, errorMsg) !== 'exhausted') {
+      markWatcherPending(label, '529 retry state changed since it was read; not recording max retries');
+    }
     process.stdout.write(
       `🌶️ *dispatch* [${label}] failed after ${MAX_529_RETRIES} retries (529 overload)\n` +
       `Error: ${errorMsg}\n`
@@ -1917,11 +2079,10 @@ function handleOnce529(label, errorMsg) {
 
   const retryAfterMs = parseTimestampMs(entry.watcherRetryAfter);
   if (!retryAfterMs) {
-    const retryResult = attempt529Retry(label, retryCount, errorMsg);
-    if (!retryResult.retry) return handleOnce529(label, errorMsg);
-    updateExistingLabel(label, (current) => {
-      current.watcherRetryAfter = new Date(Date.now() + retryResult.delayMs).toISOString();
-    });
+    const retryResult = attempt529Retry(label, inspected, errorMsg);
+    if (!retryResult.retry) {
+      markWatcherPending(label, '529 retry state changed since it was read; retry not scheduled');
+    }
     markWatcherPending(label, `529 retry scheduled for future tick (${retryResult.delayMs / 1000}s)`);
   }
 
@@ -1929,7 +2090,7 @@ function handleOnce529(label, errorMsg) {
     markWatcherPending(label, '529 retry backoff active');
   }
 
-  const outcome = respawnSession(label, claimedRetryState(entry));
+  const { outcome, claim } = respawnSession(label, claimedRetryState(entry));
   if (outcome === 'dispatched') {
     clearWatcherRetryAfter(label);
     markWatcherPending(label, '529 retry dispatched');
@@ -1944,7 +2105,9 @@ function handleOnce529(label, errorMsg) {
     markWatcherPending(label, '529 retry in flight; not sending another continuation');
   }
 
-  markLabelError(label, `529 retry failed -- could not respawn session: ${errorMsg}`);
+  if (!recordRetrySendFailed(label, claim, `529 retry failed -- could not respawn session: ${errorMsg}`)) {
+    markWatcherPending(label, '529 retry failed, but the label changed during the attempt; leaving it as it is');
+  }
   process.stdout.write(
     `🌶️ *dispatch* [${label}] 529 retry failed -- could not respawn session\n` +
     `Error: ${errorMsg}\n`
@@ -2284,12 +2447,22 @@ while (Date.now() < deadline) {
     }
     if (is529Error(errorMsg)) {
       // The row this retry is decided on: the send after the backoff goes
-      // ahead only while the label is still this run's same 529 error.
+      // ahead only while the label is still this run's same 529 error. The
+      // retry count comes from the same read as the in-flight check above, and
+      // any decision taken from it (including giving up) is written only while
+      // the row is still this one with no live claim.
       const retryState = claimedRetryState(retryEntry);
-      const retryCount = getRetryCount(label);
+      const inspected = retryExpectation(retryEntry, { withRetryCount: true });
       // The budget is charged in the boundary write (respawnSession), not
       // here: a retry deferred or skipped before sending costs nothing.
-      const retryResult = attempt529Retry(label, retryCount, errorMsg, { persist: false });
+      const retryResult = attempt529Retry(label, inspected, errorMsg, { persist: false });
+
+      if (retryResult.pending) {
+        // Another retry path claimed the row (or it moved on) after it was
+        // read: nothing was recorded; the next poll sees its new state.
+        await sleep(pollS * 1000);
+        continue;
+      }
 
       if (!retryResult.retry) {
         // Max retries exceeded -- deliver error
@@ -2303,7 +2476,7 @@ while (Date.now() < deadline) {
       // Wait with backoff then respawn
       await sleep(retryResult.delayMs);
 
-      const outcome = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
+      const { outcome } = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
       if (outcome === 'dispatched') {
         // Session respawned -- reset consecutive failures for the fresh session
         consecutiveFailures = 0;
