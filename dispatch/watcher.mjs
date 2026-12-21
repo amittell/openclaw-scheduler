@@ -57,7 +57,29 @@ import {
 import { getDispatchLivenessPolicy } from './liveness.mjs';
 import { resolveContainedFilePath, resolveLabelsPath } from './paths.mjs';
 import { assertRouteMatchesSource, effectiveDeliveryTarget, parseOriginRoute, parseSourceContext } from './source-context.mjs';
-import { callGatewayRpc } from './gateway-rpc.mjs';
+import { callGatewayRpc, killSessionViaGateway, steerSessionViaGateway } from './gateway-rpc.mjs';
+import { resolveOpenClawGatewayToken } from './openclaw-env.mjs';
+import {
+  activeRetryInFlight,
+  claimRetryInFlight,
+  classifySendFailure,
+  clearRetryInFlight,
+  isOverloadError,
+  isRateLimitError,
+  isSameRetryAttempt,
+  isUnclaimedInspectedRow,
+  matchesRetryExpectation,
+  noteTerminalOutcome,
+  recordsTerminalOutcome,
+  retryAttemptBoundMs,
+  RETRY_BUDGET_EXHAUSTED_PREFIX,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
+  retryAttemptIdentity,
+  retryContinuationSendArgs,
+  retryExhaustionDecision,
+  retryExpectation,
+  terminalOutcomeRevision,
+} from './overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
   readOpenClawSessionStore,
@@ -85,6 +107,8 @@ let labelsCacheSignature = null;
 let labelsCacheError = null;
 
 const MAX_529_RETRIES = 3;
+// Owner recorded on the in-flight claims this watcher process makes.
+const WATCHER_RETRY_CLAIM_OWNER = `watcher:${process.pid}`;
 const RETRY_BASE_DELAY_MS = 30000; // 30 seconds
 
 const MAX_GW_RESTART_RETRIES = 2; // Max retries for gateway-restart-kill recovery
@@ -159,18 +183,8 @@ function formatCompletionStdout(label, deliveryText, { fullDeliveryText = delive
   return `${header}${inlineBody}\n`;
 }
 
-function getGatewayToken() {
-  if (process.env.OPENCLAW_GATEWAY_TOKEN) return process.env.OPENCLAW_GATEWAY_TOKEN;
-  try {
-    const configPath = join(HOME_DIR, '.openclaw', 'openclaw.json');
-    const cfg = JSON.parse(readFileSync(configPath, 'utf-8'));
-    return cfg?.gateway?.auth?.token || null;
-  } catch {
-    return null;
-  }
-}
-
-const GW_TOKEN = getGatewayToken();
+// Honors OPENCLAW_STATE_DIR / OPENCLAW_CONFIG_PATH like the session store reader.
+const GW_TOKEN = resolveOpenClawGatewayToken({ env: process.env, homeDir: HOME_DIR });
 
 // -- Gateway RPC (sync, matches index.mjs pattern) -----------
 
@@ -282,23 +296,12 @@ function sleep(ms) {
 
 // -- 529/Overload Detection & Retry --------------------------
 
-/** Regex patterns that indicate a 529/overload error */
-const OVERLOAD_PATTERNS = [
-  /529/i,
-  /failover\s*error/i,
-  /overload/i,
-  /temporarily\s+overloaded/i,
-  /service.*overloaded/i,
-  /rate.limit/i,
-  /too.many.requests/i,
-];
-
 /**
- * Check if an error message matches a 529/overload pattern.
+ * Check if an error message matches a 529/overload pattern (shared classifier
+ * in overload.mjs). The watcher also retries provider rate limiting.
  */
 function is529Error(errorMsg) {
-  if (!errorMsg || typeof errorMsg !== 'string') return false;
-  return OVERLOAD_PATTERNS.some(p => p.test(errorMsg));
+  return isOverloadError(errorMsg) || isRateLimitError(errorMsg);
 }
 
 /**
@@ -390,6 +393,7 @@ function rejectUnsafeWatcherMetadata(labels) {
       entry.error = reason;
       entry.summary = reason;
       entry.metadataRejectedAt = new Date().toISOString();
+      noteTerminalOutcome(entry);
       labels[name] = entry;
       process.stderr.write(`[watcher] ${reason}\n`);
       changed = true;
@@ -467,7 +471,14 @@ function mutateLabels(mutator) {
     }
     const changed = mutator(labels);
     if (changed !== false) {
-      saveLabels(labels);
+      try {
+        saveLabels(labels);
+      } catch (error) {
+        // The mutator edited the cached ledger in place: drop it so later
+        // reads see what is on disk, not a write that never landed.
+        labelsCache = null;
+        throw error;
+      }
     }
     return labels;
   });
@@ -480,23 +491,6 @@ function updateExistingLabel(label, mutator) {
     if (changed === false) return false;
     labels[label].updatedAt = new Date().toISOString();
     return true;
-  });
-}
-
-/**
- * Get the current retryCount for a label (default 0).
- */
-function getRetryCount(label) {
-  const labels = loadLabels();
-  return labels[label]?.retryCount || 0;
-}
-
-/**
- * Update retryCount for a label.
- */
-function setRetryCount(label, count) {
-  updateExistingLabel(label, (entry) => {
-    entry.retryCount = count;
   });
 }
 
@@ -527,15 +521,6 @@ function getInterruptRetryCount(label) {
 }
 
 /**
- * Update the interrupted-redispatch count for a label.
- */
-function setInterruptRetryCount(label, count) {
-  updateExistingLabel(label, (entry) => {
-    entry.interruptRetryCount = count;
-  });
-}
-
-/**
  * Decide whether an interrupted terminal resolution should be re-dispatched.
  * Pure: reads the per-label counter and returns the next count and backoff
  * delay, or null when the budget is exhausted (or redispatch is disabled).
@@ -546,6 +531,37 @@ function getInterruptRedispatchDecision(label, maxRetries = MAX_INTERRUPT_RETRIE
   const newRetryCount = retryCount + 1;
   const delayMs = INTERRUPT_RETRY_BASE_DELAY_MS * newRetryCount;
   return { retryCount, newRetryCount, delayMs };
+}
+
+/**
+ * Schedule the next interrupted redispatch of `label`: charge `newRetryCount`,
+ * open the backoff window and set the row back to running, all in one locked
+ * write. `inspected` is retryExpectation of the row the decision was made on
+ * and `retryCount` the interrupted-redispatch count it was decided from. The
+ * write happens only while the row is still that one, with that count and no
+ * live in-flight 529 claim: a label that a retry path claimed, another tick
+ * charged or a replacement run took over since it was read is left as it is
+ * (setting it to running would overwrite that state). Returns true when the
+ * redispatch was scheduled.
+ */
+function scheduleInterruptRedispatch(label, inspected, retryCount, newRetryCount, delayMs) {
+  let scheduled = false;
+  try {
+    updateExistingLabel(label, (current) => {
+      if (!isUnclaimedInspectedRow(current, inspected)) return false;
+      if ((current.interruptRetryCount || 0) !== retryCount) return false;
+      current.interruptRetryCount = newRetryCount;
+      current.watcherRetryAfter = new Date(Date.now() + delayMs).toISOString();
+      current.status = 'running';
+      delete current.error;
+      scheduled = true;
+    });
+  } catch (err) {
+    process.stderr.write(`[watcher] could not schedule the interrupted redispatch for [${label}]: ${err.message}\n`);
+    // The mutator ran, but nothing reached disk.
+    return false;
+  }
+  return scheduled;
 }
 
 /**
@@ -569,33 +585,101 @@ function notify(message) {
 }
 
 /**
- * Attempt to retry a 529'd session.
- * Resets labels.json status to 'running', then re-enqueues with mode=reuse.
+ * Record that the 529 retry budget of `label` is spent, deciding again under
+ * the labels lock. `inspected` is retryExpectation(row, { withRetryCount:
+ * true }) of the row the caller read and found exhausted. Between that read
+ * and this write another retry path can claim a retry (529-recovery charging
+ * the last one, or a watcher sending a retry already charged): recording the
+ * exhaustion then would bump the outcome revision and invalidate the live
+ * claim, so its continuation could never be reconciled. The exhaustion is
+ * written only while the row is still the inspected one, still a retryable
+ * 529 error with the budget spent and no live in-flight claim.
  *
- * Returns true if retry was dispatched, false if max retries exceeded.
+ * Returns 'exhausted' when the budget is spent and recorded (now or before),
+ * and 'pending' when nothing was written: the row changed or is claimed, and
+ * the next poll decides afresh.
  */
-function attempt529Retry(label, retryCount, errorMsg) {
-  if (retryCount >= MAX_529_RETRIES) {
-    // Max retries exceeded
+function recordRetryBudgetExhausted(label, inspected, errorMsg) {
+  let outcome = 'pending';
+  try {
     updateExistingLabel(label, (entry) => {
+      const decision = retryExhaustionDecision(entry, inspected, MAX_529_RETRIES);
+      if (decision === 'recorded') outcome = 'exhausted';
+      if (decision !== 'record') return false;
+      const error = `${RETRY_BUDGET_EXHAUSTED_PREFIX} (${entry.retryCount || 0}x 529): ${errorMsg}`;
       entry.status = 'error';
-      entry.error = `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`;
+      entry.error = error;
+      entry.summary = error;
+      noteTerminalOutcome(entry);
+      outcome = 'exhausted';
     });
+  } catch (err) {
+    process.stderr.write(
+      `[watcher] could not record the spent 529 retry budget for [${label}]; leaving it for the next tick: ${err.message}\n`
+    );
+    return 'pending';
+  }
+  if (outcome === 'exhausted') {
     notify(`🌶️ Dispatch: [${label}] hit max retries (${MAX_529_RETRIES}x 529 overload) -- giving up`);
-    return { retry: false };
+  } else {
+    process.stderr.write(
+      `[watcher] [${label}] changed since its 529 retry budget was read (a retry was claimed or the label moved on); ` +
+      'not recording max retries\n'
+    );
+  }
+  return outcome;
+}
+
+/**
+ * Decide the next 529 retry of `label` from `inspected`, retryExpectation(row,
+ * { withRetryCount: true }) of the row the caller read (with no live in-flight
+ * claim on it).
+ *
+ * Returns { retry: false, exhausted: true } once the budget is spent and
+ * recorded, { retry: false, pending: true } when nothing was decided because
+ * the row changed or was claimed since it was read (nothing is written; the
+ * next tick decides afresh), and { retry: true, delayMs, newRetryCount }
+ * otherwise.
+ *
+ * With `persist` (once mode), the retry is scheduled here: the charged count
+ * and the backoff window (watcherRetryAfter) are written together under the
+ * lock, only while the row is still the inspected one with no live claim. The
+ * polling watcher passes persist=false and charges the count in the boundary
+ * write instead (respawnSession's retryCount), so an attempt that is deferred
+ * or skipped before anything is sent costs no budget.
+ */
+function attempt529Retry(label, inspected, errorMsg, { persist = true } = {}) {
+  const retryCount = inspected?.retryCount || 0;
+  if (retryCount >= MAX_529_RETRIES) {
+    return recordRetryBudgetExhausted(label, inspected, errorMsg) === 'exhausted'
+      ? { retry: false, exhausted: true }
+      : { retry: false, pending: true };
   }
 
   const newRetryCount = retryCount + 1;
   const delayMs = RETRY_BASE_DELAY_MS * newRetryCount;
+
+  if (persist) {
+    let scheduled = false;
+    try {
+      updateExistingLabel(label, (entry) => {
+        if (!isUnclaimedInspectedRow(entry, inspected)) return false;
+        entry.retryCount = newRetryCount;
+        entry.watcherRetryAfter = new Date(Date.now() + delayMs).toISOString();
+        scheduled = true;
+      });
+    } catch (err) {
+      process.stderr.write(`[watcher] could not schedule the 529 retry for [${label}]: ${err.message}\n`);
+      scheduled = false;
+    }
+    if (!scheduled) return { retry: false, pending: true };
+  }
 
   process.stderr.write(
     `[watcher] 529 detected for [${label}] (attempt ${newRetryCount}/${MAX_529_RETRIES}). ` +
     `Waiting ${delayMs / 1000}s before retry...\n`
   );
   notify(`🌶️ Dispatch: [${label}] hit 529 overload -- retry ${newRetryCount}/${MAX_529_RETRIES} in ${delayMs / 1000}s`);
-
-  // Update retryCount in labels.json BEFORE sleeping (persist intent)
-  setRetryCount(label, newRetryCount);
 
   return { retry: true, delayMs, newRetryCount };
 }
@@ -604,13 +688,122 @@ function attempt529Retry(label, retryCount, errorMsg) {
  * Re-enqueue a label via dispatch enqueue --mode reuse.
  * Uses the original label's message from the gateway session.
  */
-function respawnSession(label) {
-  try {
-    // Reset the label status to 'running' so the re-enqueue can proceed
-    const labels = loadLabels();
-    const entry = labels[label];
-    if (!entry) throw new Error(`label "${label}" not found`);
+/** The run, retry attempt and label outcome a 529 retry claims before sending. */
+function claimedRetryState(entry) {
+  return {
+    attempt: retryAttemptIdentity(entry),
+    status: entry?.status ?? null,
+    error: entry?.error ?? null,
+    outcomeRevision: terminalOutcomeRevision(entry),
+  };
+}
 
+/**
+ * Set a label back to running after a 529 continuation was (or may have been)
+ * sent. Only the state claimed before sending is reconciled: the same run and
+ * retry attempt, still with the same status, error and terminal-outcome
+ * revision. While `send` waits, a fresh `enqueue --force-retry` can prepare or
+ * spawn a replacement run, and the continuation can record done, interrupted
+ * or a newer error (possibly with the very same overload text, which only the
+ * revision tells apart); none of those changes the attempt, and each is left
+ * as written (as 529-recovery.mjs reconcileRetry does), so completion and
+ * failure paths still see it. Metadata updates (sessionId, lastPing) do not
+ * bump the revision and still reconcile.
+ */
+function markRetryDispatched(label, claim) {
+  updateExistingLabel(label, (entry) => {
+    if (entry.status === 'done') return false;
+    if (!isSameRetryAttempt(entry, claim?.attempt)) return false;
+    if ((entry.status ?? null) !== claim.status || (entry.error ?? null) !== claim.error) return false;
+    if (terminalOutcomeRevision(entry) !== claim.outcomeRevision) return false;
+    entry.status = 'running';
+    entry.error = null;
+    clearRetryInFlight(entry);
+  });
+}
+
+/**
+ * True while a label row is still the retryable 529 error a retry was decided
+ * on: the same run and retry attempt, the same error and the same
+ * terminal-outcome revision as `expected` (a claimedRetryState snapshot).
+ * A label that completed, was interrupted, failed anew or was replaced by
+ * another run since then is not.
+ */
+function isClaimedRetryableError(entry, expected) {
+  if (!entry || !expected) return false;
+  if (entry.status !== 'error' || !is529Error(entry.error || '')) return false;
+  if (expected.status !== 'error' || (entry.error ?? null) !== expected.error) return false;
+  if (!isSameRetryAttempt(entry, expected.attempt)) return false;
+  return terminalOutcomeRevision(entry) === expected.outcomeRevision;
+}
+
+/**
+ * Send the 529 continuation for `label`, retrying the state captured in
+ * `expected` (claimedRetryState of the row the watcher decided to retry).
+ *
+ * Its outcome is 'dispatched' when the continuation was sent (or may have been) or a
+ * fresh session was started, 'skipped' when the row is no longer that
+ * retryable error (nothing is sent and the row is left as is), 'deferred' when
+ * the attempt boundary could not be recorded (nothing is sent; the next tick
+ * tries again), 'in-flight' when another retry of this attempt holds a live
+ * in-flight claim (nothing is sent), and 'failed' when neither the send nor
+ * the fallback worked.
+ *
+ * With `retryCount`, the retry budget is charged in the boundary write itself,
+ * so it is spent only once that write (and the in-flight claim) is durable,
+ * and only while the row still holds the count before it (retryCount - 1).
+ *
+ * Returns { outcome, claim }: `outcome` is one of the above and `claim` the
+ * claimedRetryState this attempt recorded with its in-flight claim (null when
+ * none was recorded), for a later write that must still find that claim.
+ */
+function respawnSession(label, expected, { retryCount = null } = {}) {
+  // Attempt boundary, recorded before sending: `status` ignores lane errors,
+  // transcript aborts and terminal store rows from before it, so the 529
+  // being retried cannot fail the continuation. It is recorded only while the
+  // row is still the retryable error the watcher decided to retry: a label
+  // that completed during the backoff or was replaced by another run keeps its
+  // outcome (and its reply stays visible), and gets no continuation. The run,
+  // attempt and label state it belongs to are captured with it, so the
+  // reconcile below cannot land on a replacement run or overwrite a newer
+  // outcome. Without the boundary nothing is sent: the continuation could not
+  // be monitored apart from the 529 being retried. That is not a failed send.
+  let attempt = null;
+  let inFlight = false;
+  try {
+    updateExistingLabel(label, (current) => {
+      if (!isClaimedRetryableError(current, expected)) return false;
+      // Another retry path is sending (or sent, unreconciled) a continuation
+      // for this very error: a second one would run twice in the session.
+      if (activeRetryInFlight(current)) {
+        inFlight = true;
+        return false;
+      }
+      // The budget is charged here only from the count the retry was decided
+      // on: a count another path charged since then (its own retry of this
+      // error) is not charged again over it.
+      if (Number.isInteger(retryCount) && (current.retryCount || 0) !== retryCount - 1) return false;
+      current.retryAttemptAt = new Date().toISOString();
+      if (Number.isInteger(retryCount)) current.retryCount = retryCount;
+      claimRetryInFlight(current, WATCHER_RETRY_CLAIM_OWNER);
+      attempt = claimedRetryState(current);
+    });
+  } catch (markErr) {
+    process.stderr.write(
+      `[watcher] could not record the retry attempt for [${label}]; not sending, leaving it for the next tick: ${markErr.message}\n`
+    );
+    return { outcome: 'deferred', claim: null };
+  }
+  if (inFlight) {
+    process.stderr.write(`[watcher] a 529 retry for [${label}] is already in flight; not sending another continuation\n`);
+    return { outcome: 'in-flight', claim: null };
+  }
+  if (!attempt) {
+    process.stderr.write(`[watcher] [${label}] changed since the 529 retry was decided; not sending a continuation\n`);
+    return { outcome: 'skipped', claim: attempt };
+  }
+
+  try {
     // We need to re-enqueue. Since we're using mode=reuse, the session key
     // is preserved and we send a continuation message.
     const continuationMsg = `[Auto-retry after 529 overload] Please continue your previous task. Pick up where you left off.`;
@@ -618,33 +811,53 @@ function respawnSession(label) {
     // Scheduler-originated retries keep the Gateway route explicitly. If this
     // process ever inherits an OpenClaw agent-shell marker, the CLI refusal
     // fails the retry here instead of leaving an awaiting-spawn row no agent
-    // will act on.
-    execFileSync(process.execPath, [
-      INDEX_PATH, 'send',
-      '--label', label,
-      '--message', continuationMsg,
-      '--send-via', 'gateway',
-    ], {
+    // will act on. The send goes to the session this attempt claimed, never
+    // to one an enqueue or adopt put on the label after the claim; with no
+    // claimed session it is a refusal and takes the fresh-session fallback.
+    execFileSync(process.execPath, retryContinuationSendArgs(INDEX_PATH, {
+      label,
+      sessionKey: attempt.attempt.sessionKey,
+      message: continuationMsg,
+    }), {
       encoding: 'utf-8',
       timeout: 30000,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     // Reload labels after execFileSync (child may have modified labels.json)
-    updateExistingLabel(label, (entry) => {
-      entry.status = 'running';
-      entry.error = null;
-    });
+    markRetryDispatched(label, attempt);
 
     process.stderr.write(`[watcher] respawned [${label}] via send (reuse session)\n`);
-    return true;
+    return { outcome: 'dispatched', claim: attempt };
   } catch (err) {
     process.stderr.write(`[watcher] respawn via send failed: ${err.message}\n`);
 
-    // Fallback: try fresh enqueue if send fails (session may be dead)
+    // A timeout or any failure that does not prove the message was refused may
+    // have delivered the continuation: the original session can be running it
+    // now. Starting a fresh --force-retry session on top would double-dispatch
+    // the label. Treat the retry as dispatched (the retry budget was already
+    // charged) and let the next tick observe the session's real state.
+    if (classifySendFailure(err) !== 'not-delivered') {
+      process.stderr.write(`[watcher] send outcome for [${label}] unknown; not starting a fresh session\n`);
+      try {
+        markRetryDispatched(label, attempt);
+      } catch (markErr) {
+        process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
+      }
+      return { outcome: 'dispatched', claim: attempt };
+    }
+
+    // Fallback: the send was refused (no session, or a typed gateway
+    // refusal), so nothing reached the old session: start a fresh one, but
+    // only on the attempt claimed above. A row that completed, failed anew or
+    // was replaced (a pending adoption, another run) while the send waited is
+    // not taken over by a --force-retry spawn.
     try {
-      const labels = loadLabels();
-      const entry = labels[label];
+      const entry = loadLabels()[label];
+      if (!isClaimedRetryableError(entry, attempt)) {
+        process.stderr.write(`[watcher] [${label}] changed during the refused send; not starting a fresh session\n`);
+        return { outcome: 'skipped', claim: attempt };
+      }
       const continuationMsg = `[Auto-retry after 529 overload] This is a retry of a previous task that failed due to API overload. Please continue the task from the beginning.`;
 
       // Build enqueue args from original label data
@@ -658,6 +871,12 @@ function respawnSession(label) {
         // already classified as failed: an explicit --force-retry bypasses the
         // fresh in-flight guard without wedging behind a half-alive row.
         '--force-retry',
+        // ...but only while the label is still the claimed error: enqueue
+        // checks this under the lock that reserves the fresh spawn, so an
+        // enqueue or adopt that replaces the label after the check above is
+        // not overwritten (exit RETRY_EXPECTATION_MISMATCH_EXIT_CODE).
+        // `attempt` is the claimedRetryState snapshot, the shape enqueue takes.
+        '--expect-retry', JSON.stringify(attempt),
       ];
       if (entry?.model) enqueueArgs.push('--model', entry.model);
       if (entry?.thinking) enqueueArgs.push('--thinking', entry.thinking);
@@ -676,10 +895,14 @@ function respawnSession(label) {
       });
 
       process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue (fallback)\n`);
-      return true;
+      return { outcome: 'dispatched', claim: attempt };
     } catch (err2) {
+      if (err2?.status === RETRY_EXPECTATION_MISMATCH_EXIT_CODE && !err2?.signal) {
+        process.stderr.write(`[watcher] [${label}] changed before the fresh session was reserved; not starting a fresh session\n`);
+        return { outcome: 'skipped', claim: attempt };
+      }
       process.stderr.write(`[watcher] respawn fallback also failed: ${err2.message}\n`);
-      return false;
+      return { outcome: 'failed', claim: attempt };
     }
   }
 }
@@ -726,10 +949,16 @@ function respawnAfterGwRestart(label) {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    // enqueue sets the label to 'running' with a new sessionKey -- also reset error field
-    updateExistingLabel(label, (entry) => {
-      entry.error = null;
-    });
+    // enqueue sets the label to 'running' with a new sessionKey -- also reset
+    // error field. Best-effort: the fresh session is already enqueued, so a
+    // failed save here must not be reported as a failed respawn.
+    try {
+      updateExistingLabel(label, (entry) => {
+        entry.error = null;
+      });
+    } catch (resetErr) {
+      process.stderr.write(`[watcher] could not clear the error of [${label}] after the gateway-restart respawn: ${resetErr.message}\n`);
+    }
 
     process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue after gateway restart\n`);
     return true;
@@ -755,18 +984,12 @@ function steerSession(sessionKey, message) {
     process.stderr.write(`[watcher] steer skipped: no gateway token\n`);
     return false;
   }
-  try {
-    gatewayCall('agent', {
-      message,
-      sessionKey,
-      deliver: false,
-      lane: 'nested',
-    }, { timeout: 15000 });
-    return true;
-  } catch (err) {
-    process.stderr.write(`[watcher] steer failed: ${err.message}\n`);
-    return false;
-  }
+  // Not gatewayCall(): that wrapper turns every failure into null, which made
+  // a refused or timed-out steer look delivered.
+  return steerSessionViaGateway(sessionKey, message, {
+    gatewayToken: GW_TOKEN,
+    log: (line) => process.stderr.write(`[watcher] ${line}\n`),
+  });
 }
 
 /**
@@ -783,13 +1006,10 @@ function killSession(sessionKey) {
     process.stderr.write(`[watcher] kill skipped: no gateway token\n`);
     return false;
   }
-  try {
-    gatewayCall('subagents.kill', { target: sessionKey }, { timeout: 10000 });
-    return true;
-  } catch (err) {
-    process.stderr.write(`[watcher] kill failed: ${err.message}\n`);
-    return false;
-  }
+  return killSessionViaGateway(sessionKey, {
+    gatewayToken: GW_TOKEN,
+    log: (line) => process.stderr.write(`[watcher] ${line}\n`),
+  });
 }
 
 /**
@@ -881,9 +1101,11 @@ function readJsonlTailEntries(sessionId, agentDir = 'main', n = 200) {
   return readJsonlLastLines(sessionId, agentDir, n);
 }
 
-function getSessionTerminalReply(sessionId, agentDir = 'main') {
+// With `notBeforeMs` (the current 529 retry attempt) only a reply dated at or
+// after it counts; see extractTerminalAssistantReplyFromEntries.
+function getSessionTerminalReply(sessionId, agentDir = 'main', notBeforeMs = 0) {
   const entries = readJsonlTailEntries(sessionId, agentDir, 200);
-  return extractTerminalAssistantReplyFromEntries(entries);
+  return extractTerminalAssistantReplyFromEntries(entries, { notBeforeMs });
 }
 
 function formatDiagnosticSnippet(reply) {
@@ -1088,6 +1310,9 @@ function getRunningSessionStallReason(status, thresholdMs) {
 
   const jsonlMtime = sessionId ? getSessionJsonlMtime(sessionId, sessionAgent) : null;
   if (typeof jsonlMtime === 'number') activityTimes.push(jsonlMtime);
+  // The current 529 retry send is activity until the continuation writes.
+  const retryBoundMs = currentRetryBoundMs(status);
+  if (retryBoundMs > 0) activityTimes.push(retryBoundMs);
 
   if (typeof status?.liveness?.ageMs === 'number' && status.liveness.ageMs < thresholdMs) {
     return null;
@@ -1124,8 +1349,24 @@ function getSessionJsonlEntriesFromStatus(status, maxLines = 200) {
   return sessionId ? readJsonlTailEntries(sessionId, sessionAgent, maxLines) : null;
 }
 
+/** The current 529 retry attempt of the watched label (see retryAttemptBoundMs). */
+function currentRetryBoundMs(status) {
+  return retryAttemptBoundMs(getLabelEntry(status?.label || label));
+}
+
 function getSessionTurnAbortReason(status) {
-  return getJsonlTurnAbortReason(getSessionJsonlEntriesFromStatus(status, 80));
+  // An abort from before the current 529 retry ended the retried attempt, not
+  // the continuation sent into the same session.
+  const notBeforeMs = currentRetryBoundMs(status);
+  let transcriptUpdatedAtMs = null;
+  if (notBeforeMs > 0 && status?.sessionKey) {
+    const sessionId = getSessionStoreEntry(status.sessionKey)?.sessionId || status?.liveness?.sessionId || null;
+    transcriptUpdatedAtMs = getSessionJsonlMtime(sessionId, agentFromSessionKey(status.sessionKey));
+  }
+  return getJsonlTurnAbortReason(getSessionJsonlEntriesFromStatus(status, 80), {
+    notBeforeMs,
+    transcriptUpdatedAtMs,
+  });
 }
 
 function getSessionArtifactEvidence(status) {
@@ -1184,20 +1425,235 @@ function isSessionCleanlyFinished(sessionId, agentDir = 'main') {
   return stopReason === 'end_turn';
 }
 
+// Outcomes of the label mark helpers below. A terminal outcome is reported
+// (stdout, a failing exit code) only once the ledger holds it: MARK_RECORDED.
+// Anything else keeps the watcher monitoring (see deferTerminalOutcome).
+const MARK_RECORDED = 'recorded';
+// Another retry path holds a live 529 claim on the row: nothing was written,
+// and the continuation it is sending is still to be reconciled.
+const MARK_BLOCKED = 'blocked';
+// The ledger could not be saved: nothing reached disk.
+const MARK_FAILED = 'failed';
+// The label is no longer the row the reply was selected from (another run or
+// retry attempt, or a new outcome): nothing was written.
+const MARK_CHANGED = 'changed';
+
+// -- The row a terminal reply is selected from --------------------------------
+//
+// The watcher picks the reply it delivers (from status, the transcript or
+// `result`) from what it read at the start of a poll, and records done only
+// after `result` and the verify command return. A 529 retry claimed in
+// between (529-recovery sending a continuation for a failure recorded after
+// the read) owns the row: writing done over it would bump the outcome
+// revision, so the sender could not reconcile its continuation, and the
+// previous attempt's reply would be delivered while the continuation runs.
+// So every status read that can lead to a delivery also snapshots the label
+// row (retryExpectation: run, retry attempt, status, error, outcome revision),
+// and the done write, with the recovery-counter resets it carries, happens only
+// while the row is still that one and no other retry path holds a live claim.
+// The same holds for every error or interrupted mark the watcher reports from
+// what it read: none lands on a row that moved on since.
+//
+// The snapshot comes with the status response itself (`retryExpectation`, of
+// the very row the response describes): a ledger read made after `status`
+// returns can already belong to a replacement run.
+
 /**
- * Update labels.json to mark the watched label as done (best-effort, atomic write).
- * Called before exit to ensure labels.json is reconciled even if sync fails.
+ * A reply selection that cannot be tied to the row `status` inspected (the
+ * read failed, the label was not found, the response's snapshot is malformed,
+ * or the ledger row read in its absence belongs to another run). Every write
+ * fenced on it is refused as MARK_CHANGED, so the watcher stays pending.
  */
-function markLabelDone(label, summary) {
+const UNTIED_REPLY_SELECTION = Object.freeze({ untied: true });
+
+let replySelection = null;
+
+/** True for a well-formed retryExpectation snapshot (as `status` returns it). */
+function isRetryExpectationSnapshot(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && Boolean(value.attempt) && typeof value.attempt === 'object' && !Array.isArray(value.attempt);
+}
+
+/**
+ * The reply selection for a status response: the snapshot it returns of the
+ * row it inspected. A response without that field (an index that predates it)
+ * falls back to reading the ledger now, unless that row is visibly another
+ * run than the one the response reports (its session key or run id differs).
+ */
+function replySelectionFromStatus(label, status) {
+  if (!status || typeof status !== 'object' || status.ok === false || status.found === false) {
+    return UNTIED_REPLY_SELECTION;
+  }
+  if (Object.hasOwn(status, 'retryExpectation')) {
+    return isRetryExpectationSnapshot(status.retryExpectation) ? status.retryExpectation : UNTIED_REPLY_SELECTION;
+  }
+  const entry = getLabelEntry(label);
+  if (!entry) return UNTIED_REPLY_SELECTION;
+  for (const field of ['sessionKey', 'runId']) {
+    if (Object.hasOwn(status, field) && (status[field] ?? null) !== (entry[field] ?? null)) {
+      return UNTIED_REPLY_SELECTION;
+    }
+  }
+  return retryExpectation(entry);
+}
+
+/**
+ * Read the label's status and record the snapshot of the label row a reply
+ * would be selected from (see above). Returns the status.
+ */
+function readStatusForReply(label) {
+  // A read that throws leaves no stale snapshot of an earlier read behind.
+  replySelection = UNTIED_REPLY_SELECTION;
+  const status = dispatch('status', ['--label', label]);
+  replySelection = replySelectionFromStatus(label, status);
+  return status;
+}
+
+/**
+ * True while `entry` is still the row `selected` describes (a reply selection,
+ * see readStatusForReply). No selection means the write is not fenced.
+ */
+function isSelectedRow(entry, selected) {
+  if (!selected) return true;
+  if (selected === UNTIED_REPLY_SELECTION) return false;
+  return matchesRetryExpectation(entry, selected);
+}
+
+/**
+ * For a row that already records done: true while it is the done outcome the
+ * reply was selected from, the same run and retry attempt at the same outcome
+ * revision. A done recorded after the selection (by another attempt, or by
+ * cmdDone with a newer summary or completion) holds a newer reply.
+ */
+function isSelectedDoneOutcome(entry, selected) {
+  if (!selected) return true;
+  if (selected === UNTIED_REPLY_SELECTION) return false;
+  if (!isSameRetryAttempt(entry, selected.attempt)) return false;
+  const revision = Number.isInteger(selected.outcomeRevision) ? selected.outcomeRevision : 0;
+  return terminalOutcomeRevision(entry) === revision;
+}
+
+// Counters of transient recovery (529 retries, gateway-restart and interrupted
+// redispatches) that an authoritative successful completion clears.
+const RECOVERY_COUNTER_FIELDS = Object.freeze(['retryCount', 'gwRestartRetryCount', 'interruptRetryCount']);
+
+/** Zero the row's recovery counters; returns what was cleared, for the log. */
+function clearRecoveryCounters(entry) {
+  const cleared = [];
+  for (const field of RECOVERY_COUNTER_FIELDS) {
+    if ((entry[field] || 0) > 0) {
+      cleared.push(`${field}=${entry[field]}`);
+      entry[field] = 0;
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Update labels.json to mark the watched label as done (atomic write), and
+ * clear its recovery counters in the same write. Called before exit to ensure
+ * labels.json is reconciled even if sync fails.
+ *
+ * `selected` is the snapshot of the row the reply was selected from (see
+ * readStatusForReply). The write happens only while the row is still that
+ * one and no other retry path holds a live 529 claim on it; a row that already
+ * records done counts as recorded only while it is the done outcome the reply
+ * was selected from: the same run and attempt at the same outcome revision (a
+ * later attempt's done, or a newer summary or completion cmdDone recorded
+ * meanwhile, holds a newer reply, which another poll selects).
+ *
+ * Returns { outcome, recorded }: outcome is MARK_RECORDED, MARK_BLOCKED (a
+ * live claim), MARK_CHANGED (the row moved on) or MARK_FAILED (the save did
+ * not reach disk), and recorded a copy of the done row as written (null when
+ * nothing is recorded, or the label is gone).
+ */
+function markLabelDone(label, summary, selected = null) {
+  let outcome = MARK_RECORDED;
+  let recorded = null;
+  let cleared = [];
   try {
     updateExistingLabel(label, (entry) => {
-      if (entry.status === 'done') return false;
+      if (entry.status === 'done') {
+        if (!isSelectedDoneOutcome(entry, selected)) {
+          outcome = MARK_CHANGED;
+          return false;
+        }
+        cleared = clearRecoveryCounters(entry);
+        recorded = { ...entry };
+        return cleared.length > 0;
+      }
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
+      if (!isSelectedRow(entry, selected)) {
+        outcome = MARK_CHANGED;
+        return false;
+      }
+      cleared = clearRecoveryCounters(entry);
       entry.status = 'done';
       entry.summary = summary || entry.summary || null;
+      noteTerminalOutcome(entry);
+      recorded = { ...entry };
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelDone failed: ${e.message}\n`);
+    return { outcome: MARK_FAILED, recorded: null };
   }
+  if (outcome === MARK_CHANGED) {
+    process.stderr.write(`[watcher] [${label}] changed since its reply was selected; not recording done over it\n`);
+  }
+  if (outcome === MARK_RECORDED && cleared.length > 0) {
+    process.stderr.write(`[watcher] [${label}] completed; reset ${cleared.join(', ')}\n`);
+  }
+  return { outcome, recorded };
+}
+
+/**
+ * Record completion-delivery bookkeeping (completionDeliveredAt and `fields`)
+ * on the done outcome `recorded` (markLabelDone's row), only while the label
+ * still holds it: the same run and attempt, done at the same outcome
+ * revision. A replacement run or a newer outcome keeps what it holds.
+ * Returns MARK_RECORDED when written, MARK_CHANGED when the row moved on and
+ * MARK_FAILED when the save did not reach disk.
+ */
+function recordCompletionDeliveredAt(label, recorded, fields = {}) {
+  let outcome = MARK_CHANGED;
+  try {
+    updateExistingLabel(label, (entry) => {
+      if (recorded && (
+        entry.status !== 'done'
+        || !isSameRetryAttempt(entry, retryAttemptIdentity(recorded))
+        || terminalOutcomeRevision(entry) !== terminalOutcomeRevision(recorded)
+      )) return false;
+      entry.completionDeliveredAt = new Date().toISOString();
+      Object.assign(entry, fields);
+      outcome = MARK_RECORDED;
+    });
+  } catch (e) {
+    process.stderr.write(`[watcher] could not record the completion delivery of [${label}]: ${e.message}\n`);
+    return MARK_FAILED;
+  }
+  return outcome;
+}
+
+/**
+ * True (and logged) when another retry path holds a live in-flight 529 claim
+ * on `entry`, read under the labels lock. Every error or interrupted mark this
+ * watcher writes comes from something it observed earlier (a status poll, a
+ * stall, a timeout); a claim made since then owns the row until its
+ * continuation is reconciled, and a new outcome written over it would bump the
+ * outcome revision and leave that continuation unreconciled. The mark is
+ * skipped instead, as the false spawn-failure recovery in index.mjs does. A
+ * claim this watcher made itself does not block its own marks.
+ */
+function claimedByAnotherRetry(label, entry) {
+  const claim = activeRetryInFlight(entry);
+  if (!claim || claim.owner === WATCHER_RETRY_CLAIM_OWNER) return false;
+  process.stderr.write(
+    `[watcher] [${label}] holds a live 529 retry claim (${claim.owner || 'unknown owner'}); not recording an outcome over it\n`
+  );
+  return true;
 }
 
 /**
@@ -1205,31 +1661,102 @@ function markLabelDone(label, summary) {
  * Used instead of markLabelDone for sessions that did NOT complete
  * successfully: gateway-restart-kill, timeout with no result, spawn failure.
  * This ensures the scheduler run status reflects the true failure outcome.
+ * A label that already records this very error (a watcher re-reporting the
+ * status it just read, e.g. on SIGTERM) is left as is: writing it again would
+ * bump the outcome revision and invalidate a live 529 retry claim without any
+ * new failure, so the sender could not reconcile its continuation. For the
+ * same reason a row another retry path claimed is left alone (see
+ * claimedByAnotherRetry), even one that already reads as this error.
+ *
+ * Returns MARK_RECORDED when the ledger holds a terminal outcome for the label
+ * (written now, already recorded, or done), MARK_BLOCKED when another retry
+ * path holds a live claim on it, MARK_CHANGED when `selected` is given and the
+ * row is no longer that one, and MARK_FAILED when the write did not reach
+ * disk. Only MARK_RECORDED may be reported as terminal.
  */
-function markLabelError(label, errorSummary) {
+function markLabelError(label, errorSummary, selected = null) {
+  const error = errorSummary || 'failed without result';
+  let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
+      // With `selected` (the snapshot of the status read this failure was
+      // observed with): only on that row, as markLabelDone.
+      if (!isSelectedRow(entry, selected)) {
+        outcome = MARK_CHANGED;
+        return false;
+      }
+      if (recordsTerminalOutcome(entry, 'error', { error })) return false;
       entry.status = 'error';
-      entry.error = errorSummary || 'failed without result';
-      entry.summary = errorSummary || 'failed without result';
+      entry.error = error;
+      entry.summary = error;
+      noteTerminalOutcome(entry);
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelError failed: ${e.message}\n`);
+    return MARK_FAILED;
   }
+  return outcome;
 }
 
-function markLabelInterrupted(label, summary) {
+/** As markLabelError, for an interrupted outcome; returns the same outcomes. */
+function markLabelInterrupted(label, summary, selected = null) {
+  const interruptedSummary = summary || 'interrupted before clean completion';
+  let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
+      if (!isSelectedRow(entry, selected)) {
+        outcome = MARK_CHANGED;
+        return false;
+      }
+      // Already recorded: no new outcome (see markLabelError).
+      if (recordsTerminalOutcome(entry, 'interrupted', { summary: interruptedSummary, error: null })) return false;
       entry.status = 'interrupted';
-      entry.summary = summary || 'interrupted before clean completion';
+      entry.summary = interruptedSummary;
       delete entry.error;
+      noteTerminalOutcome(entry);
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelInterrupted failed: ${e.message}\n`);
+    return MARK_FAILED;
   }
+  return outcome;
+}
+
+// How a terminal outcome that was not recorded is deferred. 'exit' (once
+// mode, and everywhere outside the polling loop) ends the run as a pending
+// tick: empty stdout, WATCHER_PENDING on stderr, exit 0, so the completion
+// watcher job is not finalized while the label is still being retried or its
+// write is still to land. 'return' (inside the polling loop) hands control
+// back to the loop, which polls again.
+let terminalDeferral = 'exit';
+
+/**
+ * Keep monitoring instead of reporting a terminal outcome the ledger does not
+ * hold (`markOutcome` is MARK_BLOCKED, MARK_CHANGED or MARK_FAILED). Exits as pending, or,
+ * inside the polling loop, returns false for the caller to poll again.
+ */
+function deferTerminalOutcome(label, markOutcome, reasonOverride = null) {
+  const reason = reasonOverride || (markOutcome === MARK_BLOCKED
+    ? 'another 529 retry holds the label; terminal outcome not recorded'
+    : markOutcome === MARK_CHANGED
+      ? 'label changed since the reply was selected; terminal outcome not recorded'
+      : 'terminal outcome could not be saved to labels.json');
+  if (terminalDeferral === 'return') {
+    process.stderr.write(`[watcher] [${label}] ${reason}; not reporting it\n`);
+    return false;
+  }
+  markWatcherPending(label, reason);
+  return false;
 }
 
 function getLabelEntry(label) {
@@ -1268,16 +1795,26 @@ let exitZeroOnTerminal = false;
  * If the label has a verifyCmd stored, it is run first.
  * If the verify command exits non-zero, the job is marked as error and
  * an alert is written to stdout (delivery target receives the failure notice).
+ *
+ * Every outcome is reported only once the ledger holds it: when the done or
+ * error mark is blocked by another retry path's live claim, finds the label
+ * changed since the reply was selected (readStatusForReply) or is not saved,
+ * nothing is reported (see deferTerminalOutcome); inside the polling loop it
+ * then returns false and the loop polls again. It never returns otherwise.
  */
 function deliverResult(label, lastReply, fallbackSummary, completionPayload = null) {
   // -- verify-cmd check -----------------------------------------------------
   // Run the stored verify-cmd (if any) before declaring the job done.
   // A non-zero exit flips the job to error state and sends an alert instead.
   const entry = getLabelEntry(label);
+  // The row the reply was selected from: the snapshot taken with the status
+  // read that led here (falls back to this read).
+  const selected = replySelection ?? (entry ? retryExpectation(entry) : null);
   const verify = runVerifyCmd(label, entry);
   if (verify.configured && !verify.ok) {
     const errMsg = `verify-cmd failed: ${verify.message || 'non-zero exit'}`;
-    markLabelError(label, errMsg);
+    const verifyMark = markLabelError(label, errMsg, selected);
+    if (verifyMark !== MARK_RECORDED) return deferTerminalOutcome(label, verifyMark);
     // Output failure notice -- scheduler delivers this to the delivery target
     process.stdout.write(
       `🌶️ *dispatch* [${label}] ⚠️ VERIFICATION FAILED\n\n` +
@@ -1289,27 +1826,25 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
     process.exit(exitZeroOnTerminal ? 0 : 1);
   }
 
-  // Every authoritative successful completion clears transient recovery debt.
-  // Keeping this at the delivery boundary covers normal polling, once mode,
-  // and the exact-deadline path uniformly.
-  const retryCount = getRetryCount(label);
-  if (retryCount > 0) setRetryCount(label, 0);
-  const gatewayRetryCount = getGwRestartRetryCount(label);
-  if (gatewayRetryCount > 0) setGwRestartRetryCount(label, 0);
-  const interruptRetryCount = getInterruptRetryCount(label);
-  if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
-
-  // Update labels.json before exiting -- prevents stuck detector false positives
+  // Update labels.json before exiting -- prevents stuck detector false positives.
+  // Every authoritative successful completion clears transient recovery debt:
+  // the done write resets the recovery counters itself, so neither lands on a
+  // row a retry claimed after the reply was selected. Keeping this at the
+  // delivery boundary covers normal polling, once mode, and the exact-deadline
+  // path uniformly.
   const completion = resolveCompletionDelivery({
     lastReply,
     completion: completionPayload,
     fallbackSummary,
     runId: labelCompletionIdentity(label, entry).runId,
   });
-  markLabelDone(label, completion.summary);
+  const { outcome: doneMark, recorded: doneRow } = markLabelDone(label, completion.summary, selected);
+  if (doneMark !== MARK_RECORDED) return deferTerminalOutcome(label, doneMark);
 
   if (completion.deliveryText) {
-    const claimEntry = getLabelEntry(label);
+    // The done row as recorded: a replacement run taking the label over after
+    // the done write must not lend its route or identity to this completion.
+    const claimEntry = doneRow ?? getLabelEntry(label);
     // A run adopted from an agent's sessions_spawn call keeps the completion
     // scope recorded at prepare, which the done signal also claims under.
     const identity = labelCompletionIdentity(label, claimEntry);
@@ -1337,11 +1872,18 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
         },
       });
       if (deliveryResult.ok) {
-        updateExistingLabel(label, (entry) => {
-          entry.completionDeliveredAt = new Date().toISOString();
-          entry.completionDeliverySource = completion.source || 'watcher';
-          entry.completionOutboxIds = deliveryResult.outboxIds;
+        // The completion is durable in the outbox (deduplicated by run), so a
+        // bookkeeping write that does not land is not fatal: stay pending and
+        // the next tick finds it already delivered.
+        const deliveredMark = recordCompletionDeliveredAt(label, doneRow, {
+          completionDeliverySource: completion.source || 'watcher',
+          completionOutboxIds: deliveryResult.outboxIds,
         });
+        if (deliveredMark !== MARK_RECORDED) {
+          return deferTerminalOutcome(label, deliveredMark, deliveredMark === MARK_FAILED
+            ? 'completion enqueued, but its delivery could not be saved to labels.json'
+            : 'completion enqueued, but the label changed before its delivery was recorded');
+        }
       }
       if (
         deliveryResult.ok
@@ -1369,20 +1911,23 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
     })) {
       markWatcherAlreadyDelivered(label);
     }
-    updateExistingLabel(label, (entry) => {
-      entry.completionDeliveredAt = new Date().toISOString();
-      entry.completionDeliverySource = completion.source || 'watcher';
-    });
-    const deliveredEntry = getLabelEntry(label);
-    const deliveredIdentity = labelCompletionIdentity(label, deliveredEntry);
+    // This watcher now holds the delivery claim, which a later tick cannot
+    // take again: the completion is printed even when the bookkeeping below
+    // does not land (a replacement run took the label, or the save failed).
+    // Only the preflight shortcut is lost then; the claim still dedupes.
+    if (recordCompletionDeliveredAt(label, doneRow, {
+      completionDeliverySource: completion.source || 'watcher',
+    }) === MARK_CHANGED) {
+      process.stderr.write(`[watcher] [${label}] changed after done was recorded; completion delivery not noted on it\n`);
+    }
     recordCompletionDelivered({
       label,
-      sessionKey: deliveredIdentity.sessionKey,
-      runId: deliveredIdentity.runId,
-      deliveryScope: deliveredIdentity.deliveryScope,
+      sessionKey: identity.sessionKey,
+      runId: identity.runId,
+      deliveryScope: identity.deliveryScope,
       metadata: {
         delivery_source: completion.source || 'watcher',
-        last_label_status: deliveredEntry?.status || 'done',
+        last_label_status: 'done',
       },
     });
     process.stdout.write(formatCompletionStdout(label, completion.deliveryText, {
@@ -1395,7 +1940,8 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
 
   const failureSummary = 'completed without a clean user-facing completion';
   process.stderr.write(`[watcher] [${label}] completion delivery suppressed (no meaningful reply or summary)\n`);
-  markLabelError(label, failureSummary);
+  const failureMark = markLabelError(label, failureSummary, selected);
+  if (failureMark !== MARK_RECORDED) return deferTerminalOutcome(label, failureMark);
   const failedEntry = getLabelEntry(label);
   const failedIdentity = labelCompletionIdentity(label, failedEntry);
   recordCompletionDeliveryDebt({
@@ -1484,6 +2030,16 @@ function respawnInterrupted(label) {
 function emitInterruptedOutcome(label, summary, result = null) {
   process.stderr.write(`[watcher] [${label}] session auto-resolved as interrupted -- work may be incomplete\n`);
   const entry = getLabelEntry(label);
+  // The row the redispatch below is decided on is the snapshot taken with the
+  // status read that led here, never this later read: by now the label can
+  // belong to a replacement run (one that recorded done while `result` was
+  // read), and scheduling a redispatch on it would flip that row back to
+  // running. A label that is no longer that row is left for the next poll,
+  // before the verify command runs or anything is scheduled.
+  if (!isSelectedRow(entry, replySelection)) return deferTerminalOutcome(label, MARK_CHANGED);
+  // The redispatch is scheduled only while the label is still this row (see
+  // scheduleInterruptRedispatch).
+  const inspected = replySelection ?? retryExpectation(entry);
   const verify = runVerifyCmd(label, entry);
   const statusLike = result?.sessionKey
     ? {
@@ -1504,7 +2060,8 @@ function emitInterruptedOutcome(label, summary, result = null) {
         verify_cmd: entry.verifyCmd,
       },
     });
-    deliverResult(
+    // Returns only when the outcome was not recorded (polling loop).
+    return deliverResult(
       label,
       recoveredReply,
       'completed after interrupted session; verify-cmd passed',
@@ -1557,17 +2114,14 @@ function emitInterruptedOutcome(label, summary, result = null) {
     if (!retryAfterMs) {
       // First tick: persist the intent (counter + backoff window) and defer the
       // respawn to the tick after the delay, mirroring the 529 once-mode path.
-      setInterruptRetryCount(label, interruptDecision.newRetryCount);
-      updateExistingLabel(label, (current) => {
-        current.watcherRetryAfter = new Date(Date.now() + interruptDecision.delayMs).toISOString();
-        // Reset the label to non-terminal while the redispatch is pending. The
-        // production auto-resolve path (dispatch/index.mjs) persists status
-        // 'interrupted' BEFORE this watcher runs, so without this the label
-        // stays terminal and check-ins report an interrupted run even though a
-        // redispatch is scheduled. (Copilot r4084521899.)
-        current.status = 'running';
-        delete current.error;
-      });
+      // The label is reset to non-terminal while the redispatch is pending: the
+      // production auto-resolve path (dispatch/index.mjs) persists status
+      // 'interrupted' BEFORE this watcher runs, so without this the label
+      // stays terminal and check-ins report an interrupted run even though a
+      // redispatch is scheduled. (Copilot r4084521899.)
+      if (!scheduleInterruptRedispatch(label, inspected, interruptDecision.retryCount, interruptDecision.newRetryCount, interruptDecision.delayMs)) {
+        markWatcherPending(label, 'interrupted redispatch not scheduled: label changed since it was read, or the write failed');
+      }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch ${interruptDecision.newRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
         `scheduled in ${interruptDecision.delayMs / 1000}s\n`
@@ -1596,15 +2150,12 @@ function emitInterruptedOutcome(label, summary, result = null) {
     if (failedRetryCount < MAX_INTERRUPT_RETRIES) {
       const nextRetryCount = failedRetryCount + 1;
       const nextDelayMs = INTERRUPT_RETRY_BASE_DELAY_MS * nextRetryCount;
-      setInterruptRetryCount(label, nextRetryCount);
-      updateExistingLabel(label, (current) => {
-        current.watcherRetryAfter = new Date(Date.now() + nextDelayMs).toISOString();
-        // Keep the label non-terminal while a retry is pending (same reset as
-        // the first-tick branch; production auto-resolve persists 'interrupted'
-        // before this watcher runs). (Copilot r4084521899.)
-        current.status = 'running';
-        delete current.error;
-      });
+      // Keep the label non-terminal while a retry is pending (same reset as
+      // the first-tick branch; production auto-resolve persists 'interrupted'
+      // before this watcher runs). (Copilot r4084521899.)
+      if (!scheduleInterruptRedispatch(label, inspected, failedRetryCount, nextRetryCount, nextDelayMs)) {
+        markWatcherPending(label, 'interrupted redispatch failed, and its retry was not scheduled (the label changed or the write failed); leaving it as it is');
+      }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch failed -- retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
         `scheduled in ${nextDelayMs / 1000}s\n`
@@ -1612,7 +2163,8 @@ function emitInterruptedOutcome(label, summary, result = null) {
       markWatcherPending(label, `interrupted redispatch failed; retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} scheduled in ${nextDelayMs / 1000}s`);
     }
     const exhaustedSummary = artifactSummary || summary || 'interrupted: session went idle without calling done';
-    markLabelInterrupted(label, exhaustedSummary);
+    const exhaustedMark = markLabelInterrupted(label, exhaustedSummary, replySelection);
+    if (exhaustedMark !== MARK_RECORDED) return deferTerminalOutcome(label, exhaustedMark);
     process.stdout.write(
       `⚠️ dispatch [${label}] interrupted -- re-dispatch failed and retry budget exhausted\n` +
       `Summary: ${exhaustedSummary}\n`
@@ -1623,11 +2175,10 @@ function emitInterruptedOutcome(label, summary, result = null) {
   // Budget exhausted (or redispatch disabled). An artifact-interrupt is an
   // "interrupted" state (the work is on disk, the transcript is readable), so
   // preserve the artifact summary; a plain idle is an "error".
-  if (artifactSummary) {
-    markLabelInterrupted(label, artifactSummary);
-  } else {
-    markLabelError(label, summary || 'interrupted: session went idle without calling done');
-  }
+  const finalMark = artifactSummary
+    ? markLabelInterrupted(label, artifactSummary, replySelection)
+    : markLabelError(label, summary || 'interrupted: session went idle without calling done', replySelection);
+  if (finalMark !== MARK_RECORDED) return deferTerminalOutcome(label, finalMark);
   process.stdout.write(
     `⚠️ dispatch [${label}] session went idle before completing -- work may be incomplete` +
     `${formatDiagnosticSnippet(result?.diagnosticReply || result?.lastReply || null)}\n`
@@ -1635,7 +2186,13 @@ function emitInterruptedOutcome(label, summary, result = null) {
   process.exit(exitZeroOnTerminal ? 0 : 1);
 }
 
-function emitTimeoutOutcome(label, message, result = null) {
+/**
+ * Report a timeout, recorded as `markOutcome` (markLabelError's result). Only
+ * called after the polling loop: an outcome the ledger does not hold exits as
+ * pending instead (see deferTerminalOutcome).
+ */
+function emitTimeoutOutcome(label, markOutcome, message, result = null) {
+  if (markOutcome !== MARK_RECORDED) deferTerminalOutcome(label, markOutcome);
   process.stdout.write(`${message}${formatDiagnosticSnippet(result?.diagnosticReply || result?.lastReply || null)}\n`);
   process.exit(exitZeroOnTerminal ? 0 : 1);
 }
@@ -1689,7 +2246,11 @@ function getCleanTerminalReply(status) {
   const entry = getSessionStoreEntry(status.sessionKey);
   const sessionId = entry?.sessionId || null;
   const sessionAgent = agentFromSessionKey(status.sessionKey);
-  const terminalJsonlReply = sessionId ? getSessionTerminalReply(sessionId, sessionAgent) : null;
+  // A reply from before the current 529 retry (by its own time) is the
+  // retried attempt's, not the continuation's.
+  const terminalJsonlReply = sessionId
+    ? getSessionTerminalReply(sessionId, sessionAgent, currentRetryBoundMs(status))
+    : null;
   if (!sessionId || !terminalJsonlReply) return null;
   return isSessionCleanlyFinished(sessionId, sessionAgent) ? terminalJsonlReply : null;
 }
@@ -1729,13 +2290,63 @@ function clearWatcherRetryAfter(label) {
   });
 }
 
+/**
+ * Record that the 529 continuation this watcher claimed (`claim`, from
+ * respawnSession) could not be sent or replaced by a fresh session, only while
+ * the row is still that claimed attempt: a row that completed, failed anew or
+ * was taken by a replacement run meanwhile (a fallback enqueue that reserved
+ * its spawn before failing) keeps what it holds. Drops this watcher's claim
+ * with it. Returns true only when the failure was written and saved: when the
+ * save fails, nothing reached disk (the claim is still live), so the caller
+ * stays pending and a later tick recovers.
+ */
+function recordRetrySendFailed(label, claim, error) {
+  let written = false;
+  try {
+    updateExistingLabel(label, (entry) => {
+      if (!isClaimedRetryableError(entry, claim)) return false;
+      entry.status = 'error';
+      entry.error = error;
+      entry.summary = error;
+      clearRetryInFlight(entry);
+      noteTerminalOutcome(entry);
+      written = true;
+    });
+  } catch (err) {
+    process.stderr.write(`[watcher] could not record the failed 529 retry for [${label}]: ${err.message}\n`);
+    return false;
+  }
+  return written;
+}
+
 function handleOnce529(label, errorMsg) {
   const labels = loadLabels();
   const entry = labels[label] || {};
-  const retryCount = getRetryCount(label);
+
+  // This read comes after `status`: decide only while it is still the row the
+  // status response described (its snapshot), not a replacement run that took
+  // the label in between.
+  if (!isSelectedRow(labels[label], replySelection)) {
+    markWatcherPending(label, 'label changed since its status was read; 529 retry not decided');
+  }
+
+  // A continuation for this error is already being sent (or was sent and its
+  // row never reconciled): neither send another nor give up on it.
+  if (activeRetryInFlight(entry)) {
+    markWatcherPending(label, '529 retry in flight; waiting for it to be reconciled');
+  }
+
+  // Every decision below (give up, schedule a retry) is made from this one
+  // read, retry count included, and written only while the row is still this
+  // one with no live in-flight claim: a retry claimed after this read is
+  // waited on, not overwritten.
+  const inspected = retryExpectation(entry, { withRetryCount: true });
+  const retryCount = entry.retryCount || 0;
 
   if (retryCount >= MAX_529_RETRIES) {
-    markLabelError(label, `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`);
+    if (recordRetryBudgetExhausted(label, inspected, errorMsg) !== 'exhausted') {
+      markWatcherPending(label, '529 retry state changed since it was read; not recording max retries');
+    }
     process.stdout.write(
       `🌶️ *dispatch* [${label}] failed after ${MAX_529_RETRIES} retries (529 overload)\n` +
       `Error: ${errorMsg}\n`
@@ -1745,11 +2356,10 @@ function handleOnce529(label, errorMsg) {
 
   const retryAfterMs = parseTimestampMs(entry.watcherRetryAfter);
   if (!retryAfterMs) {
-    const retryResult = attempt529Retry(label, retryCount, errorMsg);
-    if (!retryResult.retry) return handleOnce529(label, errorMsg);
-    updateExistingLabel(label, (current) => {
-      current.watcherRetryAfter = new Date(Date.now() + retryResult.delayMs).toISOString();
-    });
+    const retryResult = attempt529Retry(label, inspected, errorMsg);
+    if (!retryResult.retry) {
+      markWatcherPending(label, '529 retry state changed since it was read; retry not scheduled');
+    }
     markWatcherPending(label, `529 retry scheduled for future tick (${retryResult.delayMs / 1000}s)`);
   }
 
@@ -1757,12 +2367,24 @@ function handleOnce529(label, errorMsg) {
     markWatcherPending(label, '529 retry backoff active');
   }
 
-  if (respawnSession(label)) {
+  const { outcome, claim } = respawnSession(label, claimedRetryState(entry));
+  if (outcome === 'dispatched') {
     clearWatcherRetryAfter(label);
     markWatcherPending(label, '529 retry dispatched');
   }
+  if (outcome === 'skipped') {
+    markWatcherPending(label, '529 retry skipped: label changed since the retry was decided');
+  }
+  if (outcome === 'deferred') {
+    markWatcherPending(label, '529 retry deferred: attempt boundary not recorded');
+  }
+  if (outcome === 'in-flight') {
+    markWatcherPending(label, '529 retry in flight; not sending another continuation');
+  }
 
-  markLabelError(label, `529 retry failed -- could not respawn session: ${errorMsg}`);
+  if (!recordRetrySendFailed(label, claim, `529 retry failed -- could not respawn session: ${errorMsg}`)) {
+    markWatcherPending(label, '529 retry failed, but its failure was not recorded (the label changed or the write failed); leaving it as it is');
+  }
   process.stdout.write(
     `🌶️ *dispatch* [${label}] 529 retry failed -- could not respawn session\n` +
     `Error: ${errorMsg}\n`
@@ -1782,7 +2404,7 @@ function runOnceAndExit() {
     markWatcherAlreadyDelivered(label);
   }
 
-  const status = dispatch('status', ['--label', label]);
+  const status = readStatusForReply(label);
   if (!status?.ok) {
     markWatcherPending(label, 'status unavailable');
   }
@@ -1821,12 +2443,8 @@ function runOnceAndExit() {
     const terminalCompletion = terminalResult?.completion || status?.completion || null;
 
     if (status.status === 'done') {
-      const currentRetryCount = getRetryCount(label);
-      if (currentRetryCount > 0) setRetryCount(label, 0);
-      const gwRetryCount = getGwRestartRetryCount(label);
-      if (gwRetryCount > 0) setGwRestartRetryCount(label, 0);
-      const interruptRetryCount = getInterruptRetryCount(label);
-      if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
+      // The done write resets the recovery counters, fenced against the row
+      // read with this status.
       deliverResult(label, terminalResult?.lastReply, status.summary, terminalCompletion);
     }
 
@@ -1835,7 +2453,10 @@ function runOnceAndExit() {
     }
 
     const summary = status.error || status.summary || `terminal failure (${status.status || 'unknown'})`;
-    markLabelError(label, summary);
+    // Reported only once recorded: a retry another path claimed after the
+    // status read, or a failed save, keeps this job pending.
+    const failureMark = markLabelError(label, summary, replySelection);
+    if (failureMark !== MARK_RECORDED) deferTerminalOutcome(label, failureMark);
     process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
     process.exit(0);
   }
@@ -1893,7 +2514,8 @@ function runOnceAndExit() {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason, replySelection);
+        if (stallMark !== MARK_RECORDED) deferTerminalOutcome(label, stallMark);
         process.stdout.write(
           `❌ *dispatch* [${label}] failed\n` +
           `Summary: ${stallReason}\n`
@@ -1949,7 +2571,7 @@ process.on('SIGTERM', () => {
 
   let latestStatus = null;
   try {
-    latestStatus = dispatch('status', ['--label', label]);
+    latestStatus = readStatusForReply(label);
   } catch {}
 
   try {
@@ -1958,21 +2580,24 @@ process.on('SIGTERM', () => {
     if (result?.completion) lastKnownCompletion = result.completion;
   } catch {}
 
+  // An outcome that is not recorded (another retry path claimed the label, or
+  // the save failed) is not reported: the label is handed off below instead.
+  terminalDeferral = 'return';
   if (latestStatus?.status === 'done') {
+    // Returns only when the done outcome was not recorded.
     deliverResult(label, lastKnownReply, latestStatus.summary || null, lastKnownCompletion || latestStatus?.completion || null);
-  }
-
-  if (latestStatus?.status === 'interrupted') {
-    markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done');
-    process.exit(1);
-  }
-
-  if (latestStatus?.status && latestStatus.status !== 'running' && latestStatus.status !== 'awaiting-spawn') {
+  } else if (latestStatus?.status === 'interrupted') {
+    if (markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done', replySelection) === MARK_RECORDED) {
+      process.exit(1);
+    }
+  } else if (latestStatus?.status && latestStatus.status !== 'running' && latestStatus.status !== 'awaiting-spawn') {
     const summary = latestStatus.error || latestStatus.summary || `terminal failure (${latestStatus.status})`;
-    markLabelError(label, summary);
-    process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
-    process.exit(1);
+    if (markLabelError(label, summary, replySelection) === MARK_RECORDED) {
+      process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
+      process.exit(1);
+    }
   }
+  terminalDeferral = 'exit';
 
   const handoff = dispatch('watcher-handoff', ['--label', label, '--reason', 'sigterm']);
   if (handoff?.ok && (handoff.scheduled || handoff.reason === 'label already terminal' || handoff.reason === 'delivery disabled for this label')) {
@@ -1981,7 +2606,8 @@ process.on('SIGTERM', () => {
   }
 
   const failureSummary = 'interrupted by watcher timeout (handoff failed)';
-  markLabelError(label, failureSummary);
+  const handoffFailureMark = markLabelError(label, failureSummary, replySelection);
+  if (handoffFailureMark !== MARK_RECORDED) deferTerminalOutcome(label, handoffFailureMark);
   process.stdout.write(`⚠️ dispatch [${label}] watcher interrupted and handoff failed\nSummary: ${failureSummary}\n`);
   process.exit(1);
 });
@@ -2018,8 +2644,11 @@ function tryExtendDeadline(reason) {
 // completions (session appeared, ran, then cleaned up).
 let sessionEverFound = false;
 
+// Inside the loop, a terminal outcome that is not recorded is not reported:
+// the loop polls again (see deferTerminalOutcome).
+terminalDeferral = 'return';
 while (Date.now() < deadline) {
-  const status = dispatch('status', ['--label', label]);
+  const status = readStatusForReply(label);
 
   if (!status?.ok) {
     consecutiveFailures++;
@@ -2092,9 +2721,40 @@ while (Date.now() < deadline) {
   // -- Path 0b: 529/overload auto-retry ----------------------
   if (status.status === 'error') {
     const errorMsg = status.error || status.summary || '';
+    const retryEntry = is529Error(errorMsg) ? getLabelEntry(label) : null;
+    if (is529Error(errorMsg) && !isSelectedRow(retryEntry, replySelection)) {
+      // This read comes after `status`: a row that is no longer the one the
+      // status response described (a replacement run, a claimed retry) is not
+      // the 529 this poll saw; the next poll sees its new state.
+      process.stderr.write(`[watcher] [${label}] changed since its status was read; 529 retry not decided\n`);
+      await sleep(pollS * 1000);
+      continue;
+    }
+    if (retryEntry && activeRetryInFlight(retryEntry)) {
+      // A continuation for this error is already being sent (or was sent and
+      // the row never reconciled): not a dead row, and not ours to resend.
+      process.stderr.write(`[watcher] [${label}] 529 retry in flight; waiting for it to be reconciled\n`);
+      await sleep(pollS * 1000);
+      continue;
+    }
     if (is529Error(errorMsg)) {
-      const retryCount = getRetryCount(label);
-      const retryResult = attempt529Retry(label, retryCount, errorMsg);
+      // The row this retry is decided on: the send after the backoff goes
+      // ahead only while the label is still this run's same 529 error. The
+      // retry count comes from the same read as the in-flight check above, and
+      // any decision taken from it (including giving up) is written only while
+      // the row is still this one with no live claim.
+      const retryState = claimedRetryState(retryEntry);
+      const inspected = retryExpectation(retryEntry, { withRetryCount: true });
+      // The budget is charged in the boundary write (respawnSession), not
+      // here: a retry deferred or skipped before sending costs nothing.
+      const retryResult = attempt529Retry(label, inspected, errorMsg, { persist: false });
+
+      if (retryResult.pending) {
+        // Another retry path claimed the row (or it moved on) after it was
+        // read: nothing was recorded; the next poll sees its new state.
+        await sleep(pollS * 1000);
+        continue;
+      }
 
       if (!retryResult.retry) {
         // Max retries exceeded -- deliver error
@@ -2108,14 +2768,29 @@ while (Date.now() < deadline) {
       // Wait with backoff then respawn
       await sleep(retryResult.delayMs);
 
-      if (respawnSession(label)) {
+      const { outcome, claim } = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
+      if (outcome === 'dispatched') {
         // Session respawned -- reset consecutive failures for the fresh session
         consecutiveFailures = 0;
         process.stderr.write(`[watcher] [${label}] retry ${retryResult.newRetryCount} dispatched, continuing poll...\n`);
         await sleep(pollS * 1000);
         continue;
+      } else if (outcome === 'skipped' || outcome === 'deferred' || outcome === 'in-flight') {
+        // Nothing was sent: the label changed (its new state is handled on the
+        // next poll), the boundary could not be saved (retried next poll), or
+        // another retry of this attempt is in flight.
+        await sleep(pollS * 1000);
+        continue;
       } else {
-        // Respawn failed -- deliver error
+        // Respawn failed -- record it (dropping this watcher's claim) and
+        // deliver the error. A label that changed during the attempt, or a
+        // record that was not saved, is not reported: the next poll sees the
+        // label as it is.
+        if (!recordRetrySendFailed(label, claim, `529 retry failed -- could not respawn session: ${errorMsg}`)) {
+          process.stderr.write(`[watcher] [${label}] 529 retry failed, but its failure was not recorded; polling again\n`);
+          await sleep(pollS * 1000);
+          continue;
+        }
         process.stdout.write(
           `🌶️ *dispatch* [${label}] 529 retry failed -- could not respawn session\n` +
           `Error: ${errorMsg}\n`
@@ -2146,7 +2821,12 @@ while (Date.now() < deadline) {
         `[dispatch] SPAWN FAILURE: session ${status.sessionKey || '(unknown)'} never appeared ` +
         `in gateway -- spawn likely failed (auth timeout, quota, or gateway error). Label: ${label}`;
       process.stderr.write(spawnErrMsg + '\n');
-      markLabelError(label, `spawn-failure: session never appeared in gateway`);
+      const spawnMark = markLabelError(label, `spawn-failure: session never appeared in gateway`, replySelection);
+      if (spawnMark !== MARK_RECORDED) {
+        deferTerminalOutcome(label, spawnMark);
+        await sleep(pollS * 1000);
+        continue;
+      }
       process.stdout.write(
         `🌶️ *dispatch* [${label}] SPAWN FAILURE: session never appeared in gateway -- ` +
         `spawn likely failed (auth timeout, quota, or gateway error)\n`
@@ -2170,8 +2850,13 @@ while (Date.now() < deadline) {
         // No result captured -- session was killed before completing
         const retryCount = getGwRestartRetryCount(label);
         if (retryCount >= MAX_GW_RESTART_RETRIES) {
-          markLabelError(label,
-            `gateway-restart-kill: max retries exceeded (${retryCount}x -- ${status.summary})`);
+          const gwMaxMark = markLabelError(label,
+            `gateway-restart-kill: max retries exceeded (${retryCount}x -- ${status.summary})`, replySelection);
+          if (gwMaxMark !== MARK_RECORDED) {
+            deferTerminalOutcome(label, gwMaxMark);
+            await sleep(pollS * 1000);
+            continue;
+          }
           notify(`🌶️ Dispatch: [${label}] gateway-restart-kill: max retries exceeded (${MAX_GW_RESTART_RETRIES}x)`);
           process.stdout.write(
             `🌶️ *dispatch* [${label}] failed: session killed by gateway restart, ` +
@@ -2197,8 +2882,13 @@ while (Date.now() < deadline) {
           await sleep(pollS * 1000);
           continue;
         } else {
-          markLabelError(label,
-            `gateway-restart-kill: respawn failed (attempt ${newRetryCount})`);
+          const gwRespawnMark = markLabelError(label,
+            `gateway-restart-kill: respawn failed (attempt ${newRetryCount})`, replySelection);
+          if (gwRespawnMark !== MARK_RECORDED) {
+            deferTerminalOutcome(label, gwRespawnMark);
+            await sleep(pollS * 1000);
+            continue;
+          }
           process.stdout.write(
             `🌶️ *dispatch* [${label}] failed: session killed by gateway restart, respawn failed\n`
           );
@@ -2206,15 +2896,6 @@ while (Date.now() < deadline) {
         }
       }
       // lastReply or completion payload present -- session completed before/during kill; fall through to normal delivery
-    }
-
-    // Reset gw-restart retry count on successful completion
-    const gwRetryCount = getGwRestartRetryCount(label);
-    if (gwRetryCount > 0) {
-      setGwRestartRetryCount(label, 0);
-      process.stderr.write(
-        `[watcher] [${label}] completed after ${gwRetryCount} gw-restart retry(ies), reset gwRestartRetryCount\n`
-      );
     }
 
     // -- Interrupted: session auto-resolved as incomplete ------------------
@@ -2225,23 +2906,19 @@ while (Date.now() < deadline) {
     // NOTE: Always resolve as 'interrupted', never 'done'. Only agent-side cmdDone may set status=done.
     if (status.status === 'interrupted') {
       const interruptedResult = dispatch('result', ['--label', label]);
-      emitInterruptedOutcome(label, status.summary, interruptedResult);
+      if (emitInterruptedOutcome(label, status.summary, interruptedResult) === false) {
+        // Returns only when the outcome was not recorded: poll again.
+        await sleep(pollS * 1000);
+        continue;
+      }
     }
 
-    // Reset 529 retryCount on successful completion
-    if (status.status === 'done') {
-      const currentRetryCount = getRetryCount(label);
-      if (currentRetryCount > 0) {
-        setRetryCount(label, 0);
-        process.stderr.write(`[watcher] [${label}] completed after ${currentRetryCount} retry(ies), reset retryCount\n`);
-      }
-      const interruptRetryCount = getInterruptRetryCount(label);
-      if (interruptRetryCount > 0) {
-        setInterruptRetryCount(label, 0);
-        process.stderr.write(`[watcher] [${label}] completed after ${interruptRetryCount} interrupted redispatch(es), reset interruptRetryCount\n`);
-      }
-    }
+    // The recovery counters (529, gateway-restart and interrupted) are reset
+    // by the done write itself, fenced against the row this poll read.
+    // Returns only when the outcome was not recorded: poll again.
     deliverResult(label, terminalResult?.lastReply, status.summary, terminalCompletion);
+    await sleep(pollS * 1000);
+    continue;
   }
 
   // -- Path 2a: stop_reason early delivery (clean end_turn) --
@@ -2252,15 +2929,18 @@ while (Date.now() < deadline) {
     const _e2a = getSessionStoreEntry(status.sessionKey);
     const _sid2a = _e2a?.sessionId || null;
     const _adir2a = agentFromSessionKey(status.sessionKey);
-    const terminalJsonlReply = _sid2a ? getSessionTerminalReply(_sid2a, _adir2a) : null;
+    const terminalJsonlReply = _sid2a ? getSessionTerminalReply(_sid2a, _adir2a, currentRetryBoundMs(status)) : null;
     if (_sid2a && terminalJsonlReply && isSessionCleanlyFinished(_sid2a, _adir2a)) {
       process.stderr.write(`[watcher] stop_reason=end_turn detected -- delivering early\n`);
       const result = dispatch('result', ['--label', label]);
       if (hasStructuredCompletion(result)) {
         deliverResult(label, result?.lastReply || terminalJsonlReply, 'completed (stop_reason=end_turn)', result?.completion || null);
-        // deliverResult exits
+      } else {
+        deliverResult(label, terminalJsonlReply, 'completed (stop_reason=end_turn)', null);
       }
-      deliverResult(label, terminalJsonlReply, 'completed (stop_reason=end_turn)', null);
+      // deliverResult exits, unless the outcome was not recorded: poll again.
+      await sleep(pollS * 1000);
+      continue;
     }
   }
 
@@ -2275,13 +2955,19 @@ while (Date.now() < deadline) {
   const idleResultCheckMs = livenessPolicy.idleProbeMs;
   const idleFailureMs = livenessPolicy.idleFailureMs;
   if (ageMs != null && ageMs >= idleResultCheckMs) {
+    // deliverResult and emitInterruptedOutcome exit, unless the outcome was
+    // not recorded: then poll again.
     const result = dispatch('result', ['--label', label]);
     if (hasStructuredCompletion(result)) {
       deliverResult(label, result?.lastReply || null, null, result?.completion || null);
+      await sleep(pollS * 1000);
+      continue;
     }
     const terminalReply = getStrictTerminalReply(result, status);
     if (terminalReply) {
       deliverResult(label, terminalReply, 'completed (stop_reason=end_turn)', null);
+      await sleep(pollS * 1000);
+      continue;
     }
 
     const turnAbortReason = getSessionTurnAbortReason(status);
@@ -2291,6 +2977,8 @@ while (Date.now() < deadline) {
         sessionKey: status.sessionKey,
         artifactEvidence: result?.artifactEvidence || getSessionArtifactEvidence(status),
       });
+      await sleep(pollS * 1000);
+      continue;
     }
 
     const stallReason = ageMs >= idleFailureMs
@@ -2300,17 +2988,25 @@ while (Date.now() < deadline) {
       const artifactEvidence = result?.artifactEvidence || getSessionArtifactEvidence(status);
       if (artifactEvidence?.found) {
         // Artifact-backed stall: route to the interrupted (redispatchable)
-        // outcome instead of error. emitInterruptedOutcome always exits.
+        // outcome instead of error. emitInterruptedOutcome exits, unless the
+        // outcome was not recorded: then poll again.
         emitInterruptedOutcome(label, stallReason, {
           ...result,
           sessionKey: status.sessionKey,
           artifactEvidence,
         });
+        await sleep(pollS * 1000);
+        continue;
       } else {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason, replySelection);
+        if (stallMark !== MARK_RECORDED) {
+          deferTerminalOutcome(label, stallMark);
+          await sleep(pollS * 1000);
+          continue;
+        }
         process.stdout.write(
           `❌ *dispatch* [${label}] failed\n` +
           `Summary: ${stallReason}\n`
@@ -2323,10 +3019,12 @@ while (Date.now() < deadline) {
 
   await sleep(pollS * 1000);
 }
+terminalDeferral = 'exit';
 
-// Timed out -- try one last result check
+// Timed out -- try one last result check (status first: the reply is
+// selected from the row read with it).
+const finalStatus = readStatusForReply(label);
 const finalResult = dispatch('result', ['--label', label]);
-const finalStatus = dispatch('status', ['--label', label]);
 if (hasStructuredCompletion(finalResult)) {
   deliverResult(
     label,
@@ -2336,8 +3034,6 @@ if (hasStructuredCompletion(finalResult)) {
   );
 }
 if (finalStatus?.status === 'done') {
-  const rc = getRetryCount(label);
-  if (rc > 0) setRetryCount(label, 0);
   deliverResult(
     label,
     finalResult?.lastReply || null,
@@ -2365,7 +3061,7 @@ function getTokenCount(sessionKey) {
   } catch { return null; }
 }
 
-const statusAtDeadline = dispatch('status', ['--label', label]);
+const statusAtDeadline = readStatusForReply(label);
 let tokenSessionKey = statusAtDeadline?.sessionKey || recoverySessionKey || null;
 let baselineTokens = getTokenCount(tokenSessionKey);
 let flatSince = Date.now();
@@ -2387,12 +3083,6 @@ if (sessionInternalId) {
 if (statusAtDeadline?.status === 'done' || baselineTokens === null) {
   const r = dispatch('result', ['--label', label]);
   if (statusAtDeadline?.status === 'done') {
-    const retryCount = getRetryCount(label);
-    if (retryCount > 0) setRetryCount(label, 0);
-    const gatewayRetryCount = getGwRestartRetryCount(label);
-    if (gatewayRetryCount > 0) setGwRestartRetryCount(label, 0);
-    const interruptRetryCount = getInterruptRetryCount(label);
-    if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
     // Route the authoritative deadline completion through the same durable
     // outbox path as every other watcher completion, even without a structured
     // payload. deliverResult exits after enqueueing or explicit fallback.
@@ -2413,8 +3103,8 @@ if (statusAtDeadline?.status === 'done' || baselineTokens === null) {
     if (!entry) {
       // Session truly not found -- telemetry unavailable, exit
       process.stderr.write(`[watcher] token telemetry unavailable for ${label}; session not in store\n`);
-      markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`);
-      emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry unavailable; no steer/kill attempted`, r);
+      const unavailableMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`, replySelection);
+      emitTimeoutOutcome(label, unavailableMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry unavailable; no steer/kill attempted`, r);
     }
     // Session IS in store but no tokens -- mid-tool-call, fall through to activity window
     // Use updatedAt as activity signal instead of tokens
@@ -2427,7 +3117,7 @@ while (Date.now() - flatSince < FLAT_WINDOW_MS) {
   await sleep(ACTIVITY_POLL_MS);
 
   // Delivered?
-  const st = dispatch('status', ['--label', label]);
+  const st = readStatusForReply(label);
   if (st?.sessionKey && !tokenSessionKey) tokenSessionKey = st.sessionKey;
   if (st?.status === 'done') {
     const r = dispatch('result', ['--label', label]);
@@ -2447,9 +3137,9 @@ while (Date.now() - flatSince < FLAT_WINDOW_MS) {
     const entry = getSessionStoreEntry(tokenSessionKey);
     if (!entry) {
       process.stderr.write(`[watcher] token telemetry lost for ${label}; session gone from store\n`);
-      markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`);
+      const lostMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`, replySelection);
       const tokenLostResult = dispatch('result', ['--label', label]);
-      emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry lost; no steer/kill attempted`, tokenLostResult);
+      emitTimeoutOutcome(label, lostMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry lost; no steer/kill attempted`, tokenLostResult);
     }
     // Still in store -- check if updatedAt advanced (tool call still running)
     // Normalize: updatedAt may be seconds or milliseconds depending on agent framework version
@@ -2522,7 +3212,7 @@ if (sessionInternalId) {
       await sleep(ACTIVITY_POLL_MS);
 
       // Check for completion
-      const stExt = dispatch('status', ['--label', label]);
+      const stExt = readStatusForReply(label);
       if (stExt?.status === 'done') {
         const rExt = dispatch('result', ['--label', label]);
         // deliverResult calls process.exit(0) internally
@@ -2575,11 +3265,13 @@ const steerRounds = [
 for (const round of steerRounds) {
   if (round.msg && steerSessionKey) {
     process.stderr.write(`[watcher] steering ${label}: "${round.msg.slice(0, 60)}..."\n`);
-    await steerSession(steerSessionKey, round.msg);
+    if (!steerSession(steerSessionKey, round.msg)) {
+      process.stderr.write(`[watcher] steer for ${label} was not confirmed; the gateway may still have accepted it\n`);
+    }
   }
   await sleep(round.waitMs);
 
-  const st2 = dispatch('status', ['--label', label]);
+  const st2 = readStatusForReply(label);
   if (st2?.status === 'done') {
     const r3 = dispatch('result', ['--label', label]);
     // deliverResult calls process.exit(0) internally
@@ -2593,24 +3285,26 @@ for (const round of steerRounds) {
 
   if (!round.msg && steerSessionKey) {
     process.stderr.write(`[watcher] killing stuck session ${label}\n`);
-    await killSession(steerSessionKey);
+    if (!killSession(steerSessionKey)) {
+      process.stderr.write(`[watcher] kill for ${label} was not confirmed; the session may still be running\n`);
+    }
     // Wait up to 30s for confirmation
     for (let i = 0; i < 6; i++) {
       await sleep(5000);
-      const st3 = dispatch('status', ['--label', label]);
+      const st3 = readStatusForReply(label);
       if (st3?.status === 'done') {
         // Check if a result was captured before marking as error
         const r4 = dispatch('result', ['--label', label]);
         if (hasStructuredCompletion(r4)) {
           deliverResult(label, r4?.lastReply || null, st3.summary, r4?.completion || st3?.completion || null); // deliverResult calls process.exit(0)
         }
-        markLabelError(label, 'timed out -- killed after steer attempts (no result captured)');
-        emitTimeoutOutcome(label, `⏱ dispatch [${label}] killed after steer attempts -- no result captured`, r4);
+        const killedMark = markLabelError(label, 'timed out -- killed after steer attempts (no result captured)', replySelection);
+        emitTimeoutOutcome(label, killedMark, `⏱ dispatch [${label}] killed after steer attempts -- no result captured`, r4);
       }
     }
   }
 }
 
-markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`);
+const timeoutMark = markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`, replySelection);
 const timeoutResult = dispatch('result', ['--label', label]);
-emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- session killed after steer attempts`, timeoutResult);
+emitTimeoutOutcome(label, timeoutMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- session killed after steer attempts`, timeoutResult);

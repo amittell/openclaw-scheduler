@@ -25,6 +25,8 @@ No scheduler DB dependency. No dispatcher tick delay. Sessions start instantly.
 | `chilisaus.mjs` | Branded chilisaus wrapper over this dispatch engine |
 | `gateway-rpc.mjs` | Gateway CLI parsing and RPC error-envelope validation |
 | `session-store.mjs` | Read-only SQLite-first session/transcript compatibility layer |
+| `overload.mjs` | Shared 529/overload classifier and the `send` outcome used by the 529 retry |
+| `openclaw-env.mjs` | OpenClaw gateway token and gateway log path (honors `OPENCLAW_STATE_DIR` / `OPENCLAW_CONFIG_PATH`) |
 | `config.example.json` | Example config |
 | `chilisaus.config.example.json` | Chilisaus branding config example |
 | `~/.openclaw/scheduler/dispatch/labels.json` | Durable label→session ledger |

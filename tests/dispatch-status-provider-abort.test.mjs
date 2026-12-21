@@ -2,11 +2,12 @@ import './isolate-environment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
+import { matchesRetryExpectation } from '../dispatch/overload.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(__dirname, '..');
@@ -215,6 +216,13 @@ test('(1) status auto-resolves a provider-aborted session as interrupted immedia
     assert.equal(status.status, 'interrupted', 'provider-abort signature must resolve the label as interrupted on a direct status poll');
     assert.match(status.syncAction || '', /auto-resolved as interrupted/, 'syncAction must name the auto-resolution');
     assert.match(status.summary || '', /turn_aborted observed/, 'summary must carry the abort reason');
+    // The response carries the snapshot of the row it describes, so a watcher
+    // fences what it records on this response against that row.
+    assert.equal(status.retryExpectation.status, 'interrupted');
+    assert.equal(status.retryExpectation.attempt.sessionKey, SESSION_KEY);
+    assert.equal(status.retryExpectation.outcomeRevision, 1, 'the auto-resolved outcome');
+    const row = JSON.parse(readFileSync(fixture.labelsPath, 'utf8'))['provider-abort-x'];
+    assert.ok(matchesRetryExpectation(row, status.retryExpectation), 'the snapshot is the row as written');
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -250,6 +258,9 @@ test('(2) status keeps a clean end_turn session running (no false abort)', () =>
     const status = runStatus(fixture, 'provider-abort-clean');
     assert.equal(status.status, 'running', 'a non-aborted session must NOT be classified as interrupted by status');
     assert.equal(status.syncAction, undefined, 'no auto-resolution action expected');
+    assert.equal(status.retryExpectation.status, 'running');
+    assert.equal(status.retryExpectation.attempt.sessionKey, SESSION_KEY);
+    assert.equal(status.retryExpectation.outcomeRevision, 0);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
