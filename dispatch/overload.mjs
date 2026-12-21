@@ -1,6 +1,7 @@
 /**
- * Shared 529/overload classification and the `send` outcome the 529 retry
- * paths rely on (watcher.mjs, 529-recovery.mjs, index.mjs).
+ * Shared 529/overload classification, the `send` outcome the 529 retry
+ * paths rely on, and the current retry attempt boundary (watcher.mjs,
+ * 529-recovery.mjs, index.mjs).
  *
  * A bare /529/ also matches ids, ports and byte counts, and a false match
  * starts an automatic "continue" (and possibly a fresh session), so the status
@@ -65,4 +66,64 @@ export function classifySendFailure(error) {
     return 'not-delivered';
   }
   return 'unknown';
+}
+
+// -- The current 529 retry attempt -----------------------------------------
+//
+// A 529 retry sends a continuation into the same session. Until the
+// continuation writes something, every signal for that session (store row,
+// transcript tail, lane errors, liveness age) still describes the attempt
+// being retried. Both retry paths record `retryAttemptAt` before sending; the
+// helpers below are the one place that boundary is read.
+
+function timestampMs(value) {
+  if (value == null || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    return value < 1e12 ? value * 1000 : value;
+  }
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * When the current 529 retry was sent for this label row, in ms, or 0 when
+ * there is none. A value left from before this run's spawn (a fresh fallback,
+ * or an older run) is ignored.
+ */
+export function retryAttemptBoundMs(entry) {
+  const attemptMs = timestampMs(entry?.retryAttemptAt);
+  const spawnedMs = timestampMs(entry?.spawnedAt);
+  if (!attemptMs || (spawnedMs && attemptMs <= spawnedMs)) return 0;
+  return attemptMs;
+}
+
+/** True when an observation made at `atMs` predates the retry bound `boundMs`. */
+export function predatesRetryAttempt(atMs, boundMs) {
+  const at = timestampMs(atMs);
+  return Number.isFinite(boundMs) && boundMs > 0 && at !== null && at < boundMs;
+}
+
+// The run (and retry attempt) a label row belongs to. A new run of the label
+// (a fresh or --force-retry enqueue, an adopt) changes the run fields; another
+// retry changes retryAttemptAt.
+const RETRY_ATTEMPT_IDENTITY_FIELDS = Object.freeze([
+  'sessionKey', 'runId', 'spawnedAt', 'preparedAt', 'retryAttemptAt',
+]);
+
+/** Snapshot of the run and retry attempt a label row belongs to. */
+export function retryAttemptIdentity(entry) {
+  const identity = {};
+  for (const field of RETRY_ATTEMPT_IDENTITY_FIELDS) identity[field] = entry?.[field] ?? null;
+  return identity;
+}
+
+/**
+ * True while a label row still belongs to the run and retry attempt captured
+ * by retryAttemptIdentity, so a write made after an async send cannot land on
+ * a replacement run or a later retry.
+ */
+export function isSameRetryAttempt(entry, identity) {
+  if (!entry || !identity) return false;
+  return RETRY_ATTEMPT_IDENTITY_FIELDS.every((field) => (entry[field] ?? null) === identity[field]);
 }

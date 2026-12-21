@@ -16,6 +16,8 @@
  * entry "This operation was aborted".
  */
 
+import { predatesRetryAttempt } from './overload.mjs';
+
 export function contentHasTurnAbortMarker(content) {
   if (!content) return false;
   if (typeof content === 'string') return content.includes('<turn_aborted>');
@@ -103,12 +105,30 @@ export function entryStartsPostAbortActivity(entry) {
   ].includes(payloadType);
 }
 
-export function getJsonlTurnAbortReason(entries) {
+function entryTimestamp(entry) {
+  return entry?.timestamp
+    ?? entry?.message?.timestamp
+    ?? entry?.payload?.timestamp
+    ?? entry?.payload?.message?.timestamp
+    ?? null;
+}
+
+/**
+ * The turn abort at the end of a transcript tail, or null.
+ *
+ * With `notBeforeMs` (the current 529 retry attempt, see retryAttemptBoundMs
+ * in overload.mjs) an abort from before that boundary belongs to the attempt
+ * being retried, not to the continuation, and is ignored. The abort entry's
+ * own timestamp decides; without one, `transcriptUpdatedAtMs` (the transcript's
+ * last write) does. An abort neither can date is kept.
+ */
+export function getJsonlTurnAbortReason(entries, { notBeforeMs = 0, transcriptUpdatedAtMs = null } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
 
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entryHasTurnAborted(entry)) {
+      if (predatesRetryAttempt(entryTimestamp(entry) ?? transcriptUpdatedAtMs, notBeforeMs)) return null;
       const reason = entry?.payload?.reason || entry?.reason || 'interrupted';
       return `turn_aborted observed in session JSONL (${reason})`;
     }

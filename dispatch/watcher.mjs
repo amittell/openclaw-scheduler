@@ -59,7 +59,15 @@ import { resolveContainedFilePath, resolveLabelsPath } from './paths.mjs';
 import { assertRouteMatchesSource, effectiveDeliveryTarget, parseOriginRoute, parseSourceContext } from './source-context.mjs';
 import { callGatewayRpc, killSessionViaGateway, steerSessionViaGateway } from './gateway-rpc.mjs';
 import { resolveOpenClawGatewayToken } from './openclaw-env.mjs';
-import { classifySendFailure, isOverloadError, isRateLimitError } from './overload.mjs';
+import {
+  classifySendFailure,
+  isOverloadError,
+  isRateLimitError,
+  isSameRetryAttempt,
+  predatesRetryAttempt,
+  retryAttemptBoundMs,
+  retryAttemptIdentity,
+} from './overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
   readOpenClawSessionStore,
@@ -587,19 +595,23 @@ function attempt529Retry(label, retryCount, errorMsg) {
  */
 /**
  * Set a label back to running after a 529 continuation was (or may have been)
- * sent. The continuation can finish and record `done` while `send` is still
- * waiting; that completion is kept, so the done-only completion paths still
- * see it.
+ * sent. Only the run and retry attempt captured before sending is reconciled:
+ * a fresh `enqueue --force-retry` can prepare or spawn a replacement run while
+ * `send` is still waiting, and that row is left as written. The continuation
+ * can also finish and record `done` meanwhile; that completion is kept, so the
+ * done-only completion paths still see it.
  */
-function markRetryDispatched(label) {
+function markRetryDispatched(label, attempt) {
   updateExistingLabel(label, (entry) => {
     if (entry.status === 'done') return false;
+    if (!isSameRetryAttempt(entry, attempt)) return false;
     entry.status = 'running';
     entry.error = null;
   });
 }
 
 function respawnSession(label) {
+  let attempt = null;
   try {
     // Reset the label status to 'running' so the re-enqueue can proceed
     const labels = loadLabels();
@@ -610,13 +622,20 @@ function respawnSession(label) {
     // is preserved and we send a continuation message.
     const continuationMsg = `[Auto-retry after 529 overload] Please continue your previous task. Pick up where you left off.`;
 
-    // Attempt boundary, recorded before sending: `status` ignores lane errors
-    // logged before it, so the 529 being retried cannot fail the continuation.
-    // A failure to record it must not be mistaken for a failed send below.
+    // Attempt boundary, recorded before sending: `status` ignores lane errors,
+    // transcript aborts and terminal store rows from before it, so the 529
+    // being retried cannot fail the continuation. The run and attempt it
+    // belongs to are captured with it, so the reconcile below cannot land on
+    // a replacement run. A failure to record it must not be mistaken for a
+    // failed send below.
+    attempt = retryAttemptIdentity(entry);
     try {
+      let recorded = null;
       updateExistingLabel(label, (current) => {
         current.retryAttemptAt = new Date().toISOString();
+        recorded = retryAttemptIdentity(current);
       });
+      if (recorded) attempt = recorded;
     } catch (markErr) {
       process.stderr.write(`[watcher] could not record the retry attempt for [${label}]: ${markErr.message}\n`);
     }
@@ -637,7 +656,7 @@ function respawnSession(label) {
     });
 
     // Reload labels after execFileSync (child may have modified labels.json)
-    markRetryDispatched(label);
+    markRetryDispatched(label, attempt);
 
     process.stderr.write(`[watcher] respawned [${label}] via send (reuse session)\n`);
     return true;
@@ -652,7 +671,7 @@ function respawnSession(label) {
     if (classifySendFailure(err) !== 'not-delivered') {
       process.stderr.write(`[watcher] send outcome for [${label}] unknown; not starting a fresh session\n`);
       try {
-        markRetryDispatched(label);
+        markRetryDispatched(label, attempt);
       } catch (markErr) {
         process.stderr.write(`[watcher] could not mark [${label}] running after unconfirmed send: ${markErr.message}\n`);
       }
@@ -1098,6 +1117,9 @@ function getRunningSessionStallReason(status, thresholdMs) {
 
   const jsonlMtime = sessionId ? getSessionJsonlMtime(sessionId, sessionAgent) : null;
   if (typeof jsonlMtime === 'number') activityTimes.push(jsonlMtime);
+  // The current 529 retry send is activity until the continuation writes.
+  const retryBoundMs = currentRetryBoundMs(status);
+  if (retryBoundMs > 0) activityTimes.push(retryBoundMs);
 
   if (typeof status?.liveness?.ageMs === 'number' && status.liveness.ageMs < thresholdMs) {
     return null;
@@ -1134,8 +1156,34 @@ function getSessionJsonlEntriesFromStatus(status, maxLines = 200) {
   return sessionId ? readJsonlTailEntries(sessionId, sessionAgent, maxLines) : null;
 }
 
+/** The current 529 retry attempt of the watched label (see retryAttemptBoundMs). */
+function currentRetryBoundMs(status) {
+  return retryAttemptBoundMs(getLabelEntry(status?.label || label));
+}
+
+/**
+ * True when the transcript has not been written since the current 529 retry:
+ * its tail (a terminal reply included) belongs to the attempt being retried,
+ * and the continuation has not replied yet.
+ */
+function transcriptPredatesRetry(sessionId, agentDir, status) {
+  const boundMs = currentRetryBoundMs(status);
+  return boundMs > 0 && predatesRetryAttempt(getSessionJsonlMtime(sessionId, agentDir), boundMs);
+}
+
 function getSessionTurnAbortReason(status) {
-  return getJsonlTurnAbortReason(getSessionJsonlEntriesFromStatus(status, 80));
+  // An abort from before the current 529 retry ended the retried attempt, not
+  // the continuation sent into the same session.
+  const notBeforeMs = currentRetryBoundMs(status);
+  let transcriptUpdatedAtMs = null;
+  if (notBeforeMs > 0 && status?.sessionKey) {
+    const sessionId = getSessionStoreEntry(status.sessionKey)?.sessionId || status?.liveness?.sessionId || null;
+    transcriptUpdatedAtMs = getSessionJsonlMtime(sessionId, agentFromSessionKey(status.sessionKey));
+  }
+  return getJsonlTurnAbortReason(getSessionJsonlEntriesFromStatus(status, 80), {
+    notBeforeMs,
+    transcriptUpdatedAtMs,
+  });
 }
 
 function getSessionArtifactEvidence(status) {
@@ -1701,6 +1749,7 @@ function getCleanTerminalReply(status) {
   const sessionAgent = agentFromSessionKey(status.sessionKey);
   const terminalJsonlReply = sessionId ? getSessionTerminalReply(sessionId, sessionAgent) : null;
   if (!sessionId || !terminalJsonlReply) return null;
+  if (transcriptPredatesRetry(sessionId, sessionAgent, status)) return null;
   return isSessionCleanlyFinished(sessionId, sessionAgent) ? terminalJsonlReply : null;
 }
 
@@ -2263,7 +2312,8 @@ while (Date.now() < deadline) {
     const _sid2a = _e2a?.sessionId || null;
     const _adir2a = agentFromSessionKey(status.sessionKey);
     const terminalJsonlReply = _sid2a ? getSessionTerminalReply(_sid2a, _adir2a) : null;
-    if (_sid2a && terminalJsonlReply && isSessionCleanlyFinished(_sid2a, _adir2a)) {
+    if (_sid2a && terminalJsonlReply && !transcriptPredatesRetry(_sid2a, _adir2a, status)
+      && isSessionCleanlyFinished(_sid2a, _adir2a)) {
       process.stderr.write(`[watcher] stop_reason=end_turn detected -- delivering early\n`);
       const result = dispatch('result', ['--label', label]);
       if (hasStructuredCompletion(result)) {

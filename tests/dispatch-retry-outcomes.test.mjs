@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,8 +26,12 @@ import {
   classifySendFailure,
   isOverloadError,
   isRateLimitError,
+  isSameRetryAttempt,
+  retryAttemptBoundMs,
+  retryAttemptIdentity,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from '../dispatch/overload.mjs';
+import { getJsonlTurnAbortReason } from '../dispatch/turn-abort.mjs';
 import {
   resolveOpenClawGatewayErrLogPath,
   resolveOpenClawGatewayToken,
@@ -37,6 +42,7 @@ const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
 const WATCHER_PATH = join(REPO_DIR, 'dispatch', 'watcher.mjs');
 const RECOVERY_PATH = join(REPO_DIR, 'dispatch', '529-recovery.mjs');
 const SESSION_KEY = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
+const SESSION_ID = '9a8b7c6d-1111-4222-8333-444455556666';
 
 function makeRoot(t, name) {
   const root = mkdtempSync(join(tmpdir(), `dispatch-retry-${name}-`));
@@ -499,7 +505,12 @@ test('gateway token and error log follow a relocated OpenClaw state dir', (t) =>
   );
 });
 
-function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttemptAtMs = null, storeRow = null } = {}) {
+function statusFixture(t, logLineAtMs, {
+  alsoInDefaultHome = false,
+  retryAttemptAtMs = null,
+  storeRow = null,
+  transcript = null,
+} = {}) {
   const root = makeRoot(t, 'lane');
   const stateDir = join(root, 'openclaw-state');
   const dispatchState = join(root, 'dispatch-state');
@@ -514,6 +525,13 @@ function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttempt
     join(stateDir, 'agents', 'main', 'sessions', 'sessions.json'),
     JSON.stringify(storeRow ? { [SESSION_KEY]: storeRow(spawnedAtMs) } : {}),
   );
+  if (transcript) {
+    // Legacy JSONL transcript: its mtime is the transcript's last write.
+    const transcriptPath = join(stateDir, 'agents', 'main', 'sessions', `${SESSION_ID}.jsonl`);
+    writeFileSync(transcriptPath, transcript.entries(spawnedAtMs).map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    const writtenAt = new Date(transcript.writtenAtMs(spawnedAtMs));
+    utimesSync(transcriptPath, writtenAt, writtenAt);
+  }
   writeFileSync(join(binDir, 'openclaw'), [
     '#!/usr/bin/env node',
     "process.stdout.write(JSON.stringify({ ok: true, sessions: [] }));",
@@ -640,4 +658,214 @@ test('a failed store row written after the current retry attempt still interrupt
   assert.equal(sync.details[0].to, 'interrupted');
   const status = runStatus(fix);
   assert.equal(status.status, 'interrupted', JSON.stringify(status));
+});
+
+// -- 529 continuation: everything else the retried attempt left behind -------
+
+test('the retry boundary helpers date observations and identify the attempt', () => {
+  const now = Date.now();
+  const row = {
+    sessionKey: SESSION_KEY,
+    spawnedAt: new Date(now - 10 * 60_000).toISOString(),
+    retryAttemptAt: new Date(now - 30_000).toISOString(),
+  };
+  assert.equal(retryAttemptBoundMs(row), now - 30_000);
+  assert.equal(retryAttemptBoundMs({ ...row, retryAttemptAt: new Date(now - 60 * 60_000).toISOString() }), 0,
+    'a retry from before this run spawned is not a boundary');
+
+  const abortAt = (atMs) => [{ role: 'assistant', stopReason: 'aborted', content: [], timestamp: new Date(atMs).toISOString() }];
+  const bound = retryAttemptBoundMs(row);
+  assert.match(getJsonlTurnAbortReason(abortAt(now - 60_000)), /turn_aborted/, 'no boundary: unchanged');
+  assert.equal(getJsonlTurnAbortReason(abortAt(now - 60_000), { notBeforeMs: bound }), null);
+  assert.match(getJsonlTurnAbortReason(abortAt(now - 5_000), { notBeforeMs: bound }), /turn_aborted/);
+  const undated = [{ type: 'turn_aborted', reason: 'stopped' }];
+  assert.equal(getJsonlTurnAbortReason(undated, { notBeforeMs: bound, transcriptUpdatedAtMs: now - 60_000 }), null);
+  assert.match(getJsonlTurnAbortReason(undated, { notBeforeMs: bound, transcriptUpdatedAtMs: now }), /stopped/);
+  assert.match(getJsonlTurnAbortReason(undated, { notBeforeMs: bound }), /stopped/, 'an abort nothing dates is kept');
+
+  const attempt = retryAttemptIdentity({ ...row, status: 'error', error: '529' });
+  assert.equal(isSameRetryAttempt({ ...row, status: 'running', sessionId: 'refreshed' }, attempt), true);
+  assert.equal(isSameRetryAttempt({ ...row, retryAttemptAt: new Date(now).toISOString() }, attempt), false,
+    'another retry is another attempt');
+  assert.equal(isSameRetryAttempt({
+    ...row, status: 'awaiting-spawn', sessionKey: null, spawnedAt: null, preparedAt: new Date(now).toISOString(),
+  }, attempt), false, 'a prepared replacement run is another run');
+});
+
+// The retried attempt aborted, and that abort is still the transcript's tail:
+// the continuation sent into the same session has not written anything yet.
+function staleAbortFixture(t, { abortAtMs, writtenAtMs, dated = true }) {
+  return statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      sessionId: SESSION_ID,
+      status: 'running',
+      updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
+    }),
+    transcript: {
+      entries: (spawnedAtMs) => [
+        { role: 'user', content: [{ type: 'text', text: 'do the task' }], timestamp: new Date(spawnedAtMs + 60_000).toISOString() },
+        {
+          role: 'assistant',
+          stopReason: 'aborted',
+          errorMessage: 'Request was aborted',
+          content: [],
+          ...(dated ? { timestamp: new Date(abortAtMs(spawnedAtMs)).toISOString() } : {}),
+        },
+      ],
+      writtenAtMs,
+    },
+  });
+}
+
+for (const [name, dated] of [['a timestamped', true], ['an undated', false]]) {
+  test(`${name} transcript abort from before the current retry attempt does not interrupt the continuation`, { timeout: 60_000 }, (t) => {
+    const fix = staleAbortFixture(t, {
+      abortAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+      writtenAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+      dated,
+    });
+    const sync = runStatus(fix, ['sync', '--dry-run']);
+    assert.equal(sync.changes, 0, JSON.stringify(sync));
+    const status = runStatus(fix);
+    assert.equal(status.status, 'running', JSON.stringify(status));
+  });
+}
+
+test('a transcript abort after the current retry attempt still interrupts the continuation', { timeout: 60_000 }, (t) => {
+  const fix = staleAbortFixture(t, {
+    abortAtMs: () => Date.now() - 5_000,
+    writtenAtMs: () => Date.now() - 5_000,
+  });
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 1, JSON.stringify(sync));
+  assert.equal(sync.details[0].to, 'interrupted');
+  const status = runStatus(fix);
+  assert.equal(status.status, 'interrupted', JSON.stringify(status));
+});
+
+test('a running store row with old activity still counts the retry as activity', { timeout: 60_000 }, (t) => {
+  // The row (no status field, so not terminal) was last written 18 min ago;
+  // the retry 30 s ago, with no watcher heartbeat yet.
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({ updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString() }),
+  });
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 0, JSON.stringify(sync));
+  const stuck = runStatus(fix, ['stuck']);
+  assert.equal(stuck.stuck_count, 0, JSON.stringify(stuck));
+  assert.equal(stuck.auto_resolved_count, 0, JSON.stringify(stuck));
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+  assert.ok(status.liveness.ageMs < 5 * 60_000, JSON.stringify(status.liveness));
+});
+
+test('result does not report the retried attempt\'s reply as the continuation\'s', { timeout: 60_000 }, (t) => {
+  // The retried attempt's store row says done and its transcript ends with a
+  // reply, both from before the retry.
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      sessionId: SESSION_ID,
+      status: 'done',
+      updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
+    }),
+    transcript: {
+      entries: (spawnedAtMs) => [
+        { role: 'user', content: [{ type: 'text', text: 'do the task' }] },
+        {
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Migrated the first half of the tables and pushed the branch.' }],
+          timestamp: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
+        },
+      ],
+      writtenAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+    },
+  });
+  const result = runStatus(fix, ['result', '--label', 'reused']);
+  assert.equal(result.lastReply, null, JSON.stringify(result));
+  assert.match(result.diagnosticReply, /first half/, 'the old reply stays available as a diagnostic');
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+});
+
+test('watcher 529 retry: a replacement run prepared during the send is not reconciled', { timeout: 60_000 }, (t) => {
+  for (const sendExit of [0, 1]) {
+    const fix = watcherFixture(t);
+    const preparedAt = new Date().toISOString();
+    const stub = writeIndexStub(fix.root, {
+      sendExit,
+      // A fresh `enqueue --force-retry` from an agent shell prepares the label.
+      patchLabelOnSend: {
+        labelsPath: fix.labelsPath,
+        label: 'busy',
+        patch: { status: 'awaiting-spawn', sessionKey: null, spawnedAt: null, runId: null, error: null, preparedAt },
+      },
+    });
+    const result = runWatcherOnce(fix, stub.stubPath);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /WATCHER_PENDING.*529 retry dispatched/);
+    const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+    assert.equal(label.status, 'awaiting-spawn', `send exit ${sendExit}: ${JSON.stringify(label)}`);
+    assert.equal(label.sessionKey, null);
+    assert.equal(label.preparedAt, preparedAt);
+  }
+});
+
+test('watcher: a clean reply from before the current retry attempt is not delivered', { timeout: 60_000 }, (t) => {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      sessionId: SESSION_ID,
+      status: 'running',
+      updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
+    }),
+    transcript: {
+      entries: () => [
+        { role: 'user', content: [{ type: 'text', text: 'do the task' }] },
+        {
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Migrated the first half of the tables and pushed the branch.' }],
+        },
+      ],
+      writtenAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+    },
+  });
+  const labelsPath = join(fix.dispatchState, 'labels.json');
+  const dbPath = join(fix.root, 'scheduler.db');
+  setDbPath(dbPath);
+  try { applyBundledSchema(); } finally { closeDb(); }
+  const stubPath = join(fix.root, 'status-stub.mjs');
+  writeFileSync(stubPath, `
+const sub = process.argv[2];
+if (sub === 'status') {
+  process.stdout.write(JSON.stringify({ ok: true, found: true, label: 'reused', status: 'running',
+    sessionKey: ${JSON.stringify(SESSION_KEY)} }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ ok: true, label: 'reused', lastReply: null }) + '\\n');
+process.exit(0);
+`);
+  const result = spawnSync(process.execPath, [
+    WATCHER_PATH, '--label', 'reused', '--timeout', '3600', '--poll-interval', '20', '--once',
+  ], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      OPENCLAW_STATE_DIR: fix.stateDir,
+      SCHEDULER_DB: dbPath,
+      DISPATCH_STATE_DIR: fix.dispatchState,
+      DISPATCH_LABELS_PATH: labelsPath,
+      DISPATCH_INDEX_PATH: stubPath,
+      OPENCLAW_SCHEDULER_NOTIFY_DISABLED: '1',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WATCHER_PENDING/);
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).reused;
+  assert.equal(label.status, 'running', JSON.stringify(label));
 });

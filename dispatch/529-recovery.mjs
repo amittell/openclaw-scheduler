@@ -34,7 +34,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { resolveLabelsPath } from './paths.mjs';
 import { withLabelsLock } from './label-lock.mjs';
-import { classifySendFailure, isOverloadError } from './overload.mjs';
+import { classifySendFailure, isOverloadError, isSameRetryAttempt, retryAttemptIdentity } from './overload.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = process.env.HOME || homedir();
@@ -115,7 +115,7 @@ function claimRetry(name) {
     // logged before it (the 529 being retried) no longer fail the session.
     entry.retryAttemptAt = entry.updatedAt;
     saveLabels(labels);
-    return { entry };
+    return { entry, attempt: retryAttemptIdentity(entry) };
   });
 }
 
@@ -127,8 +127,10 @@ function reconcileRetry(name, claim) {
     // label while we dispatched. Reconcile only while it is still the error
     // this process claimed (same retry attempt, same error), so a terminal
     // state, a newer error or another retry is kept; unrelated metadata such
-    // as a refreshed sessionId stays as written.
+    // as a refreshed sessionId stays as written. A replacement run (a fresh
+    // --force-retry enqueue) is a different run and is left alone too.
     if (!entry
+      || !isSameRetryAttempt(entry, claim.attempt)
       || entry.status !== 'error'
       || entry.error !== claim.entry.error
       || entry.retryCount !== claim.entry.retryCount
