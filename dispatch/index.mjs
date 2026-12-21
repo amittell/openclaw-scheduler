@@ -3388,7 +3388,7 @@ function cmdStatus(flags) {
 
   // No session is tracked until adopt, so liveness and auto-resolution do not apply.
   if (entry.status === AWAITING_SPAWN) {
-    out(describeAwaitingSpawn(label, entry));
+    out({ ...describeAwaitingSpawn(label, entry), retryExpectation: retryExpectation(entry) });
     return;
   }
 
@@ -3557,6 +3557,11 @@ function cmdStatus(flags) {
     delivery:   buildDispatchDeliverySurface(current),
     error:      current.error || null,
     liveness,
+    // The row this response describes (run, retry attempt, status, error,
+    // outcome revision): a watcher fences the outcome it records for a reply
+    // selected from this response against it, instead of re-reading the
+    // ledger after the fact (a replacement run may hold the label by then).
+    retryExpectation: retryExpectation(current),
     ...(syncAction ? { syncAction } : {}),
   });
 }

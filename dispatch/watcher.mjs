@@ -1451,18 +1451,86 @@ const MARK_CHANGED = 'changed';
 // row (retryExpectation: run, retry attempt, status, error, outcome revision),
 // and the done write, with the recovery-counter resets it carries, happens only
 // while the row is still that one and no other retry path holds a live claim.
+// The same holds for every error or interrupted mark the watcher reports from
+// what it read: none lands on a row that moved on since.
+//
+// The snapshot comes with the status response itself (`retryExpectation`, of
+// the very row the response describes): a ledger read made after `status`
+// returns can already belong to a replacement run.
+
+/**
+ * A reply selection that cannot be tied to the row `status` inspected (the
+ * read failed, the label was not found, the response's snapshot is malformed,
+ * or the ledger row read in its absence belongs to another run). Every write
+ * fenced on it is refused as MARK_CHANGED, so the watcher stays pending.
+ */
+const UNTIED_REPLY_SELECTION = Object.freeze({ untied: true });
 
 let replySelection = null;
 
+/** True for a well-formed retryExpectation snapshot (as `status` returns it). */
+function isRetryExpectationSnapshot(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && Boolean(value.attempt) && typeof value.attempt === 'object' && !Array.isArray(value.attempt);
+}
+
 /**
- * Read the label's status and snapshot the label row a reply would be
- * selected from (see above). Returns the status.
+ * The reply selection for a status response: the snapshot it returns of the
+ * row it inspected. A response without that field (an index that predates it)
+ * falls back to reading the ledger now, unless that row is visibly another
+ * run than the one the response reports (its session key or run id differs).
+ */
+function replySelectionFromStatus(label, status) {
+  if (!status || typeof status !== 'object' || status.ok === false || status.found === false) {
+    return UNTIED_REPLY_SELECTION;
+  }
+  if (Object.hasOwn(status, 'retryExpectation')) {
+    return isRetryExpectationSnapshot(status.retryExpectation) ? status.retryExpectation : UNTIED_REPLY_SELECTION;
+  }
+  const entry = getLabelEntry(label);
+  if (!entry) return UNTIED_REPLY_SELECTION;
+  for (const field of ['sessionKey', 'runId']) {
+    if (Object.hasOwn(status, field) && (status[field] ?? null) !== (entry[field] ?? null)) {
+      return UNTIED_REPLY_SELECTION;
+    }
+  }
+  return retryExpectation(entry);
+}
+
+/**
+ * Read the label's status and record the snapshot of the label row a reply
+ * would be selected from (see above). Returns the status.
  */
 function readStatusForReply(label) {
+  // A read that throws leaves no stale snapshot of an earlier read behind.
+  replySelection = UNTIED_REPLY_SELECTION;
   const status = dispatch('status', ['--label', label]);
-  const entry = getLabelEntry(label);
-  replySelection = entry ? retryExpectation(entry) : null;
+  replySelection = replySelectionFromStatus(label, status);
   return status;
+}
+
+/**
+ * True while `entry` is still the row `selected` describes (a reply selection,
+ * see readStatusForReply). No selection means the write is not fenced.
+ */
+function isSelectedRow(entry, selected) {
+  if (!selected) return true;
+  if (selected === UNTIED_REPLY_SELECTION) return false;
+  return matchesRetryExpectation(entry, selected);
+}
+
+/**
+ * For a row that already records done: true while it is the done outcome the
+ * reply was selected from, the same run and retry attempt at the same outcome
+ * revision. A done recorded after the selection (by another attempt, or by
+ * cmdDone with a newer summary or completion) holds a newer reply.
+ */
+function isSelectedDoneOutcome(entry, selected) {
+  if (!selected) return true;
+  if (selected === UNTIED_REPLY_SELECTION) return false;
+  if (!isSameRetryAttempt(entry, selected.attempt)) return false;
+  const revision = Number.isInteger(selected.outcomeRevision) ? selected.outcomeRevision : 0;
+  return terminalOutcomeRevision(entry) === revision;
 }
 
 // Counters of transient recovery (529 retries, gateway-restart and interrupted
@@ -1489,8 +1557,10 @@ function clearRecoveryCounters(entry) {
  * `selected` is the snapshot of the row the reply was selected from (see
  * readStatusForReply). The write happens only while the row is still that
  * one and no other retry path holds a live 529 claim on it; a row that already
- * records done counts as recorded only for the run and attempt the reply was
- * selected from (a later attempt's done holds a newer reply).
+ * records done counts as recorded only while it is the done outcome the reply
+ * was selected from: the same run and attempt at the same outcome revision (a
+ * later attempt's done, or a newer summary or completion cmdDone recorded
+ * meanwhile, holds a newer reply, which another poll selects).
  *
  * Returns { outcome, recorded }: outcome is MARK_RECORDED, MARK_BLOCKED (a
  * live claim), MARK_CHANGED (the row moved on) or MARK_FAILED (the save did
@@ -1504,7 +1574,7 @@ function markLabelDone(label, summary, selected = null) {
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') {
-        if (selected && !isSameRetryAttempt(entry, selected.attempt)) {
+        if (!isSelectedDoneOutcome(entry, selected)) {
           outcome = MARK_CHANGED;
           return false;
         }
@@ -1516,7 +1586,7 @@ function markLabelDone(label, summary, selected = null) {
         outcome = MARK_BLOCKED;
         return false;
       }
-      if (selected && !matchesRetryExpectation(entry, selected)) {
+      if (!isSelectedRow(entry, selected)) {
         outcome = MARK_CHANGED;
         return false;
       }
@@ -1614,9 +1684,9 @@ function markLabelError(label, errorSummary, selected = null) {
         outcome = MARK_BLOCKED;
         return false;
       }
-      // With `selected` (deliverResult's checks of a selected reply): only on
-      // the row the reply was selected from, as markLabelDone.
-      if (selected && !matchesRetryExpectation(entry, selected)) {
+      // With `selected` (the snapshot of the status read this failure was
+      // observed with): only on that row, as markLabelDone.
+      if (!isSelectedRow(entry, selected)) {
         outcome = MARK_CHANGED;
         return false;
       }
@@ -1634,7 +1704,7 @@ function markLabelError(label, errorSummary, selected = null) {
 }
 
 /** As markLabelError, for an interrupted outcome; returns the same outcomes. */
-function markLabelInterrupted(label, summary) {
+function markLabelInterrupted(label, summary, selected = null) {
   const interruptedSummary = summary || 'interrupted before clean completion';
   let outcome = MARK_RECORDED;
   try {
@@ -1642,6 +1712,10 @@ function markLabelInterrupted(label, summary) {
       if (entry.status === 'done') return false;
       if (claimedByAnotherRetry(label, entry)) {
         outcome = MARK_BLOCKED;
+        return false;
+      }
+      if (!isSelectedRow(entry, selected)) {
+        outcome = MARK_CHANGED;
         return false;
       }
       // Already recorded: no new outcome (see markLabelError).
@@ -1866,7 +1940,7 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
 
   const failureSummary = 'completed without a clean user-facing completion';
   process.stderr.write(`[watcher] [${label}] completion delivery suppressed (no meaningful reply or summary)\n`);
-  const failureMark = markLabelError(label, failureSummary);
+  const failureMark = markLabelError(label, failureSummary, selected);
   if (failureMark !== MARK_RECORDED) return deferTerminalOutcome(label, failureMark);
   const failedEntry = getLabelEntry(label);
   const failedIdentity = labelCompletionIdentity(label, failedEntry);
@@ -2082,7 +2156,7 @@ function emitInterruptedOutcome(label, summary, result = null) {
       markWatcherPending(label, `interrupted redispatch failed; retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} scheduled in ${nextDelayMs / 1000}s`);
     }
     const exhaustedSummary = artifactSummary || summary || 'interrupted: session went idle without calling done';
-    const exhaustedMark = markLabelInterrupted(label, exhaustedSummary);
+    const exhaustedMark = markLabelInterrupted(label, exhaustedSummary, replySelection);
     if (exhaustedMark !== MARK_RECORDED) return deferTerminalOutcome(label, exhaustedMark);
     process.stdout.write(
       `⚠️ dispatch [${label}] interrupted -- re-dispatch failed and retry budget exhausted\n` +
@@ -2095,8 +2169,8 @@ function emitInterruptedOutcome(label, summary, result = null) {
   // "interrupted" state (the work is on disk, the transcript is readable), so
   // preserve the artifact summary; a plain idle is an "error".
   const finalMark = artifactSummary
-    ? markLabelInterrupted(label, artifactSummary)
-    : markLabelError(label, summary || 'interrupted: session went idle without calling done');
+    ? markLabelInterrupted(label, artifactSummary, replySelection)
+    : markLabelError(label, summary || 'interrupted: session went idle without calling done', replySelection);
   if (finalMark !== MARK_RECORDED) return deferTerminalOutcome(label, finalMark);
   process.stdout.write(
     `⚠️ dispatch [${label}] session went idle before completing -- work may be incomplete` +
@@ -2367,7 +2441,7 @@ function runOnceAndExit() {
     const summary = status.error || status.summary || `terminal failure (${status.status || 'unknown'})`;
     // Reported only once recorded: a retry another path claimed after the
     // status read, or a failed save, keeps this job pending.
-    const failureMark = markLabelError(label, summary);
+    const failureMark = markLabelError(label, summary, replySelection);
     if (failureMark !== MARK_RECORDED) deferTerminalOutcome(label, failureMark);
     process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
     process.exit(0);
@@ -2426,7 +2500,7 @@ function runOnceAndExit() {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        const stallMark = markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason, replySelection);
         if (stallMark !== MARK_RECORDED) deferTerminalOutcome(label, stallMark);
         process.stdout.write(
           `❌ *dispatch* [${label}] failed\n` +
@@ -2499,12 +2573,12 @@ process.on('SIGTERM', () => {
     // Returns only when the done outcome was not recorded.
     deliverResult(label, lastKnownReply, latestStatus.summary || null, lastKnownCompletion || latestStatus?.completion || null);
   } else if (latestStatus?.status === 'interrupted') {
-    if (markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done') === MARK_RECORDED) {
+    if (markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done', replySelection) === MARK_RECORDED) {
       process.exit(1);
     }
   } else if (latestStatus?.status && latestStatus.status !== 'running' && latestStatus.status !== 'awaiting-spawn') {
     const summary = latestStatus.error || latestStatus.summary || `terminal failure (${latestStatus.status})`;
-    if (markLabelError(label, summary) === MARK_RECORDED) {
+    if (markLabelError(label, summary, replySelection) === MARK_RECORDED) {
       process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
       process.exit(1);
     }
@@ -2518,7 +2592,7 @@ process.on('SIGTERM', () => {
   }
 
   const failureSummary = 'interrupted by watcher timeout (handoff failed)';
-  const handoffFailureMark = markLabelError(label, failureSummary);
+  const handoffFailureMark = markLabelError(label, failureSummary, replySelection);
   if (handoffFailureMark !== MARK_RECORDED) deferTerminalOutcome(label, handoffFailureMark);
   process.stdout.write(`⚠️ dispatch [${label}] watcher interrupted and handoff failed\nSummary: ${failureSummary}\n`);
   process.exit(1);
@@ -2725,7 +2799,7 @@ while (Date.now() < deadline) {
         `[dispatch] SPAWN FAILURE: session ${status.sessionKey || '(unknown)'} never appeared ` +
         `in gateway -- spawn likely failed (auth timeout, quota, or gateway error). Label: ${label}`;
       process.stderr.write(spawnErrMsg + '\n');
-      const spawnMark = markLabelError(label, `spawn-failure: session never appeared in gateway`);
+      const spawnMark = markLabelError(label, `spawn-failure: session never appeared in gateway`, replySelection);
       if (spawnMark !== MARK_RECORDED) {
         deferTerminalOutcome(label, spawnMark);
         await sleep(pollS * 1000);
@@ -2755,7 +2829,7 @@ while (Date.now() < deadline) {
         const retryCount = getGwRestartRetryCount(label);
         if (retryCount >= MAX_GW_RESTART_RETRIES) {
           const gwMaxMark = markLabelError(label,
-            `gateway-restart-kill: max retries exceeded (${retryCount}x -- ${status.summary})`);
+            `gateway-restart-kill: max retries exceeded (${retryCount}x -- ${status.summary})`, replySelection);
           if (gwMaxMark !== MARK_RECORDED) {
             deferTerminalOutcome(label, gwMaxMark);
             await sleep(pollS * 1000);
@@ -2787,7 +2861,7 @@ while (Date.now() < deadline) {
           continue;
         } else {
           const gwRespawnMark = markLabelError(label,
-            `gateway-restart-kill: respawn failed (attempt ${newRetryCount})`);
+            `gateway-restart-kill: respawn failed (attempt ${newRetryCount})`, replySelection);
           if (gwRespawnMark !== MARK_RECORDED) {
             deferTerminalOutcome(label, gwRespawnMark);
             await sleep(pollS * 1000);
@@ -2905,7 +2979,7 @@ while (Date.now() < deadline) {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        const stallMark = markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason, replySelection);
         if (stallMark !== MARK_RECORDED) {
           deferTerminalOutcome(label, stallMark);
           await sleep(pollS * 1000);
@@ -3007,7 +3081,7 @@ if (statusAtDeadline?.status === 'done' || baselineTokens === null) {
     if (!entry) {
       // Session truly not found -- telemetry unavailable, exit
       process.stderr.write(`[watcher] token telemetry unavailable for ${label}; session not in store\n`);
-      const unavailableMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`);
+      const unavailableMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`, replySelection);
       emitTimeoutOutcome(label, unavailableMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry unavailable; no steer/kill attempted`, r);
     }
     // Session IS in store but no tokens -- mid-tool-call, fall through to activity window
@@ -3041,7 +3115,7 @@ while (Date.now() - flatSince < FLAT_WINDOW_MS) {
     const entry = getSessionStoreEntry(tokenSessionKey);
     if (!entry) {
       process.stderr.write(`[watcher] token telemetry lost for ${label}; session gone from store\n`);
-      const lostMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`);
+      const lostMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`, replySelection);
       const tokenLostResult = dispatch('result', ['--label', label]);
       emitTimeoutOutcome(label, lostMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry lost; no steer/kill attempted`, tokenLostResult);
     }
@@ -3202,13 +3276,13 @@ for (const round of steerRounds) {
         if (hasStructuredCompletion(r4)) {
           deliverResult(label, r4?.lastReply || null, st3.summary, r4?.completion || st3?.completion || null); // deliverResult calls process.exit(0)
         }
-        const killedMark = markLabelError(label, 'timed out -- killed after steer attempts (no result captured)');
+        const killedMark = markLabelError(label, 'timed out -- killed after steer attempts (no result captured)', replySelection);
         emitTimeoutOutcome(label, killedMark, `⏱ dispatch [${label}] killed after steer attempts -- no result captured`, r4);
       }
     }
   }
 }
 
-const timeoutMark = markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`);
+const timeoutMark = markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`, replySelection);
 const timeoutResult = dispatch('result', ['--label', label]);
 emitTimeoutOutcome(label, timeoutMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- session killed after steer attempts`, timeoutResult);

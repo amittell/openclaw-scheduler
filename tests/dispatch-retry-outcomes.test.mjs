@@ -2573,3 +2573,182 @@ test('once mode: the row the reply was selected from is still recorded done and 
   assert.equal(label.gwRestartRetryCount, 0, 'and the gateway-restart count');
   assert.ok(label.completionDeliveredAt, 'the delivery is noted on the done row');
 });
+
+// -- the reply selection comes with the status response ------------------------
+
+const REPLACEMENT_KEY = 'agent:main:subagent:99999999-8888-4777-8666-555555555555';
+
+function replacementRun() {
+  return {
+    status: 'running',
+    sessionKey: REPLACEMENT_KEY,
+    runId: 'run-replacement',
+    spawnedAt: new Date().toISOString(),
+    error: null,
+    summary: null,
+  };
+}
+
+function doneSelectedFixture(t) {
+  const fix = selectedReplyFixture(t);
+  // cmdDone recorded the completion before the status read.
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.status = 'done';
+    busy.summary = SELECTED_REPLY;
+    busy.outcomeRevision = 1;
+  });
+  return fix;
+}
+
+test('once mode: a run that replaced the label after status answered is not recorded done', { timeout: 60_000 }, (t) => {
+  const fix = doneSelectedFixture(t);
+  const inspected = retryExpectation(readBusy(fix.labelsPath));
+  // status inspected the completed row, then a fresh enqueue replaced the run
+  // before the watcher could read the ledger again.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...DONE_STATUS, retryExpectation: inspected },
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+    patchLabelOnStatus: { labelsPath: fix.labelsPath, label: 'busy', patch: replacementRun() },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'the old completion is not delivered under the replacement run');
+  assert.match(result.stderr, /changed since its reply was selected; not recording done over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running', 'the replacement run is left running');
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.retryCount, 1, 'no recovery counter is reset on the replacement');
+  assert.equal(label.completionDeliveredAt, undefined);
+});
+
+test('once mode: without a snapshot in the status response, a ledger row of another run stays pending', { timeout: 60_000 }, (t) => {
+  const fix = doneSelectedFixture(t);
+  // An index that predates the field: the watcher reads the ledger itself,
+  // and that row is visibly another run than the one status reported.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: DONE_STATUS,
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+    patchLabelOnStatus: { labelsPath: fix.labelsPath, label: 'busy', patch: replacementRun() },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running');
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.completionDeliveredAt, undefined);
+});
+
+test('once mode: a done row still at the selected outcome revision is delivered', { timeout: 60_000 }, (t) => {
+  const fix = doneSelectedFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...DONE_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Final report: the previous attempt finished its checks\./);
+  assert.doesNotMatch(result.stderr, /WATCHER_PENDING/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.outcomeRevision, 1, 'no new outcome is recorded over the existing done');
+  assert.equal(label.retryCount, 0, 'the recovery counters are reset');
+  assert.ok(label.completionDeliveredAt);
+});
+
+test('once mode: a newer done outcome recorded while the result is read is not claimed by the older reply', { timeout: 60_000 }, (t) => {
+  const fix = doneSelectedFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...DONE_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+    // cmdDone records a newer summary for the same attempt meanwhile.
+    patchLabelOnResult: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { summary: 'Newer final report.', outcomeRevision: 2 },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'the stale reply is not delivered against the newer done outcome');
+  assert.match(result.stderr, /changed since its reply was selected; not recording done over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, 'Newer final report.');
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(label.retryCount, 1, 'nothing is written on the newer outcome');
+  assert.equal(label.completionDeliveredAt, undefined, 'the newer outcome is not marked delivered');
+});
+
+function observedFailureFixture(t) {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.error = 'tool crashed';
+    busy.summary = 'tool crashed';
+    busy.outcomeRevision = 1;
+  });
+  return fix;
+}
+
+const FAILED_STATUS = {
+  ok: true, found: true, label: 'busy', status: 'error', error: 'tool crashed', summary: 'tool crashed', sessionKey: SESSION_KEY,
+};
+
+test('once mode: a failure is not written over a run that replaced the label while the result was read', { timeout: 60_000 }, (t) => {
+  const fix = observedFailureFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...FAILED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+    patchLabelOnResult: { labelsPath: fix.labelsPath, label: 'busy', patch: replacementRun() },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(verbsCalled(stub).includes('result'), JSON.stringify(stub.calls()));
+  assert.equal(result.stdout, '', 'the old failure is not reported for the replacement run');
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'running', 'the replacement keeps running');
+  assert.equal(label.sessionKey, REPLACEMENT_KEY);
+  assert.equal(label.error, null);
+  assert.equal(label.outcomeRevision, 1, 'no failure is recorded on it');
+});
+
+test('once mode: a failure observed on the unchanged row is still reported', { timeout: 60_000 }, (t) => {
+  const fix = observedFailureFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...FAILED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /failed\nSummary: tool crashed/);
+  assert.doesNotMatch(result.stderr, /WATCHER_PENDING/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, 'tool crashed');
+  assert.equal(label.outcomeRevision, 1, 'the outcome already recorded is not written again');
+});
+
+test('once mode: a status response with a malformed snapshot stays pending', { timeout: 60_000 }, (t) => {
+  const fix = observedFailureFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...FAILED_STATUS, retryExpectation: null },
+    resultPayload: { ok: true, label: 'busy' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'nothing is reported against a row that cannot be identified');
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  assert.equal(readBusy(fix.labelsPath).outcomeRevision, 1);
+});
