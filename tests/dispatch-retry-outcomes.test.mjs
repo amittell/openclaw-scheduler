@@ -147,6 +147,8 @@ function writeIndexStub(root, {
   enqueueExit = 0,
   patchLabelOnEnqueue = null,
   blockLabelsWriteOnEnqueue = null,
+  patchLabelOnResult = null,
+  resultPayload = null,
 }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
@@ -200,6 +202,14 @@ function writeIndexStub(root, {
   mkdirSync(${JSON.stringify(blockLabelsWriteOnEnqueue)} + '.tmp.' + process.ppid, { recursive: true });
 ` : '',
   ].join('');
+  // patchLabelOnResult: { labelsPath, label, patch } -- the label changes while
+  // the watcher reads the result of the reply it selected (e.g. 529-recovery
+  // claims a retry of a failure recorded after the status read).
+  const onResult = patchLabelOnResult ? `
+  const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnResult.labelsPath)}, 'utf8'));
+  Object.assign(ledger[${JSON.stringify(patchLabelOnResult.label)}], ${JSON.stringify(patchLabelOnResult.patch)});
+  writeFileSync(${JSON.stringify(patchLabelOnResult.labelsPath)}, JSON.stringify(ledger));
+` : '';
   writeFileSync(stubPath, `
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const sub = process.argv[2];
@@ -221,6 +231,10 @@ if (sub === 'enqueue') {${onEnqueue}
     process.exit(${Number(enqueueExit)});
   }
   process.stdout.write(JSON.stringify({ ok: true, status: 'accepted' }) + '\\n');
+  process.exit(0);
+}
+if (sub === 'result') {${onResult}
+  process.stdout.write(JSON.stringify(${JSON.stringify(resultPayload || {})}) + '\\n');
   process.exit(0);
 }
 process.stdout.write('{}\\n');
@@ -2447,4 +2461,115 @@ test('watcher 529 retry: a failed send whose failure cannot be saved stays pendi
   assert.equal(label.status, 'error');
   assert.equal(label.error, OVERLOAD_ERROR, 'the failure was not written');
   assert.ok(activeRetryInFlight(label), 'the durable claim is still live, so a later tick recovers');
+});
+
+// -- the done write is fenced against the row the reply was selected from -----
+
+const SELECTED_REPLY = 'Final report: the previous attempt finished its checks.';
+
+function selectedReplyFixture(t) {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.status = 'running';
+    delete busy.error;
+    delete busy.watcherRetryAfter;
+    busy.retryCount = 1;
+    busy.gwRestartRetryCount = 1;
+  });
+  return fix;
+}
+
+const DONE_STATUS = {
+  ok: true, found: true, label: 'busy', status: 'done', summary: SELECTED_REPLY, sessionKey: SESSION_KEY,
+};
+
+test('once mode: a retry claimed after the reply was selected is not overwritten with done', { timeout: 60_000 }, (t) => {
+  const fix = selectedReplyFixture(t);
+  // After the status read selects the completed reply, a 529 is recorded and
+  // 529-recovery claims its retry while the watcher reads the result.
+  const claimedRow = {
+    ...readBusy(fix.labelsPath),
+    status: 'error',
+    error: OVERLOAD_ERROR,
+    outcomeRevision: 1,
+    retryCount: 2,
+    retryAttemptAt: new Date().toISOString(),
+  };
+  claimRetryInFlight(claimedRow, '529-recovery:4');
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: DONE_STATUS,
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+    patchLabelOnResult: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: {
+        status: claimedRow.status,
+        error: claimedRow.error,
+        outcomeRevision: claimedRow.outcomeRevision,
+        retryCount: claimedRow.retryCount,
+        retryAttemptAt: claimedRow.retryAttemptAt,
+        retryInFlight: claimedRow.retryInFlight,
+      },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(verbsCalled(stub).includes('result'), JSON.stringify(stub.calls()));
+  assert.equal(result.stdout, '', 'the previous attempt\'s reply is not delivered while the continuation runs');
+  assert.match(result.stderr, /holds a live 529 retry claim \(529-recovery:4\); not recording an outcome over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*another 529 retry holds the label/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, OVERLOAD_ERROR);
+  assert.equal(label.outcomeRevision, 1, 'no done outcome is recorded over the claim');
+  assert.equal(label.retryCount, 2, 'the claimed retry keeps its charged budget');
+  assert.equal(label.gwRestartRetryCount, 1, 'no recovery counter is reset');
+  assert.equal(label.completionDeliveredAt, undefined);
+  assert.ok(activeRetryInFlight(label), 'the claimed retry can still be reconciled');
+  assert.equal(label.retryInFlight.owner, '529-recovery:4');
+});
+
+test('once mode: a label that changed after the reply was selected stays pending', { timeout: 60_000 }, (t) => {
+  const fix = selectedReplyFixture(t);
+  // A newer failure is recorded after the selection (not yet claimed).
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: DONE_STATUS,
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+    patchLabelOnResult: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { status: 'error', error: OVERLOAD_ERROR, outcomeRevision: 1 },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'nothing is delivered for a reply selected from an older row');
+  assert.match(result.stderr, /changed since its reply was selected; not recording done over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.outcomeRevision, 1);
+  assert.equal(label.retryCount, 1, 'the retry budget is not reset');
+  assert.equal(label.gwRestartRetryCount, 1);
+});
+
+test('once mode: the row the reply was selected from is still recorded done and delivered', { timeout: 60_000 }, (t) => {
+  const fix = selectedReplyFixture(t);
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: DONE_STATUS,
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Final report: the previous attempt finished its checks\./);
+  assert.doesNotMatch(result.stderr, /WATCHER_PENDING/);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.outcomeRevision, 1, 'the done outcome is recorded');
+  assert.equal(label.retryCount, 0, 'the done write resets the 529 budget');
+  assert.equal(label.gwRestartRetryCount, 0, 'and the gateway-restart count');
+  assert.ok(label.completionDeliveredAt, 'the delivery is noted on the done row');
 });

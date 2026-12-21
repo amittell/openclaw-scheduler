@@ -68,6 +68,7 @@ import {
   isRateLimitError,
   isSameRetryAttempt,
   isUnclaimedInspectedRow,
+  matchesRetryExpectation,
   noteTerminalOutcome,
   recordsTerminalOutcome,
   retryAttemptBoundMs,
@@ -494,23 +495,6 @@ function updateExistingLabel(label, mutator) {
 }
 
 /**
- * Get the current retryCount for a label (default 0).
- */
-function getRetryCount(label) {
-  const labels = loadLabels();
-  return labels[label]?.retryCount || 0;
-}
-
-/**
- * Update retryCount for a label.
- */
-function setRetryCount(label, count) {
-  updateExistingLabel(label, (entry) => {
-    entry.retryCount = count;
-  });
-}
-
-/**
  * Get the current gateway-restart retry count for a label (default 0).
  */
 function getGwRestartRetryCount(label) {
@@ -534,15 +518,6 @@ function setGwRestartRetryCount(label, count) {
 function getInterruptRetryCount(label) {
   const labels = loadLabels();
   return labels[label]?.interruptRetryCount || 0;
-}
-
-/**
- * Update the interrupted-redispatch count for a label.
- */
-function setInterruptRetryCount(label, count) {
-  updateExistingLabel(label, (entry) => {
-    entry.interruptRetryCount = count;
-  });
 }
 
 /**
@@ -1459,25 +1434,137 @@ const MARK_RECORDED = 'recorded';
 const MARK_BLOCKED = 'blocked';
 // The ledger could not be saved: nothing reached disk.
 const MARK_FAILED = 'failed';
+// The label is no longer the row the reply was selected from (another run or
+// retry attempt, or a new outcome): nothing was written.
+const MARK_CHANGED = 'changed';
+
+// -- The row a terminal reply is selected from --------------------------------
+//
+// The watcher picks the reply it delivers (from status, the transcript or
+// `result`) from what it read at the start of a poll, and records done only
+// after `result` and the verify command return. A 529 retry claimed in
+// between (529-recovery sending a continuation for a failure recorded after
+// the read) owns the row: writing done over it would bump the outcome
+// revision, so the sender could not reconcile its continuation, and the
+// previous attempt's reply would be delivered while the continuation runs.
+// So every status read that can lead to a delivery also snapshots the label
+// row (retryExpectation: run, retry attempt, status, error, outcome revision),
+// and the done write, with the recovery-counter resets it carries, happens only
+// while the row is still that one and no other retry path holds a live claim.
+
+let replySelection = null;
 
 /**
- * Update labels.json to mark the watched label as done (atomic write).
- * Called before exit to ensure labels.json is reconciled even if sync fails.
- * Returns MARK_RECORDED, or MARK_FAILED when the write did not reach disk.
+ * Read the label's status and snapshot the label row a reply would be
+ * selected from (see above). Returns the status.
  */
-function markLabelDone(label, summary) {
+function readStatusForReply(label) {
+  const status = dispatch('status', ['--label', label]);
+  const entry = getLabelEntry(label);
+  replySelection = entry ? retryExpectation(entry) : null;
+  return status;
+}
+
+// Counters of transient recovery (529 retries, gateway-restart and interrupted
+// redispatches) that an authoritative successful completion clears.
+const RECOVERY_COUNTER_FIELDS = Object.freeze(['retryCount', 'gwRestartRetryCount', 'interruptRetryCount']);
+
+/** Zero the row's recovery counters; returns what was cleared, for the log. */
+function clearRecoveryCounters(entry) {
+  const cleared = [];
+  for (const field of RECOVERY_COUNTER_FIELDS) {
+    if ((entry[field] || 0) > 0) {
+      cleared.push(`${field}=${entry[field]}`);
+      entry[field] = 0;
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Update labels.json to mark the watched label as done (atomic write), and
+ * clear its recovery counters in the same write. Called before exit to ensure
+ * labels.json is reconciled even if sync fails.
+ *
+ * `selected` is the snapshot of the row the reply was selected from (see
+ * readStatusForReply). The write happens only while the row is still that
+ * one and no other retry path holds a live 529 claim on it; a row that already
+ * records done counts as recorded only for the run and attempt the reply was
+ * selected from (a later attempt's done holds a newer reply).
+ *
+ * Returns { outcome, recorded }: outcome is MARK_RECORDED, MARK_BLOCKED (a
+ * live claim), MARK_CHANGED (the row moved on) or MARK_FAILED (the save did
+ * not reach disk), and recorded a copy of the done row as written (null when
+ * nothing is recorded, or the label is gone).
+ */
+function markLabelDone(label, summary, selected = null) {
+  let outcome = MARK_RECORDED;
+  let recorded = null;
+  let cleared = [];
   try {
     updateExistingLabel(label, (entry) => {
-      if (entry.status === 'done') return false;
+      if (entry.status === 'done') {
+        if (selected && !isSameRetryAttempt(entry, selected.attempt)) {
+          outcome = MARK_CHANGED;
+          return false;
+        }
+        cleared = clearRecoveryCounters(entry);
+        recorded = { ...entry };
+        return cleared.length > 0;
+      }
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
+      if (selected && !matchesRetryExpectation(entry, selected)) {
+        outcome = MARK_CHANGED;
+        return false;
+      }
+      cleared = clearRecoveryCounters(entry);
       entry.status = 'done';
       entry.summary = summary || entry.summary || null;
       noteTerminalOutcome(entry);
+      recorded = { ...entry };
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelDone failed: ${e.message}\n`);
+    return { outcome: MARK_FAILED, recorded: null };
+  }
+  if (outcome === MARK_CHANGED) {
+    process.stderr.write(`[watcher] [${label}] changed since its reply was selected; not recording done over it\n`);
+  }
+  if (outcome === MARK_RECORDED && cleared.length > 0) {
+    process.stderr.write(`[watcher] [${label}] completed; reset ${cleared.join(', ')}\n`);
+  }
+  return { outcome, recorded };
+}
+
+/**
+ * Record completion-delivery bookkeeping (completionDeliveredAt and `fields`)
+ * on the done outcome `recorded` (markLabelDone's row), only while the label
+ * still holds it: the same run and attempt, done at the same outcome
+ * revision. A replacement run or a newer outcome keeps what it holds.
+ * Returns MARK_RECORDED when written, MARK_CHANGED when the row moved on and
+ * MARK_FAILED when the save did not reach disk.
+ */
+function recordCompletionDeliveredAt(label, recorded, fields = {}) {
+  let outcome = MARK_CHANGED;
+  try {
+    updateExistingLabel(label, (entry) => {
+      if (recorded && (
+        entry.status !== 'done'
+        || !isSameRetryAttempt(entry, retryAttemptIdentity(recorded))
+        || terminalOutcomeRevision(entry) !== terminalOutcomeRevision(recorded)
+      )) return false;
+      entry.completionDeliveredAt = new Date().toISOString();
+      Object.assign(entry, fields);
+      outcome = MARK_RECORDED;
+    });
+  } catch (e) {
+    process.stderr.write(`[watcher] could not record the completion delivery of [${label}]: ${e.message}\n`);
     return MARK_FAILED;
   }
-  return MARK_RECORDED;
+  return outcome;
 }
 
 /**
@@ -1513,10 +1600,11 @@ function claimedByAnotherRetry(label, entry) {
  *
  * Returns MARK_RECORDED when the ledger holds a terminal outcome for the label
  * (written now, already recorded, or done), MARK_BLOCKED when another retry
- * path holds a live claim on it, and MARK_FAILED when the write did not reach
+ * path holds a live claim on it, MARK_CHANGED when `selected` is given and the
+ * row is no longer that one, and MARK_FAILED when the write did not reach
  * disk. Only MARK_RECORDED may be reported as terminal.
  */
-function markLabelError(label, errorSummary) {
+function markLabelError(label, errorSummary, selected = null) {
   const error = errorSummary || 'failed without result';
   let outcome = MARK_RECORDED;
   try {
@@ -1524,6 +1612,12 @@ function markLabelError(label, errorSummary) {
       if (entry.status === 'done') return false;
       if (claimedByAnotherRetry(label, entry)) {
         outcome = MARK_BLOCKED;
+        return false;
+      }
+      // With `selected` (deliverResult's checks of a selected reply): only on
+      // the row the reply was selected from, as markLabelDone.
+      if (selected && !matchesRetryExpectation(entry, selected)) {
+        outcome = MARK_CHANGED;
         return false;
       }
       if (recordsTerminalOutcome(entry, 'error', { error })) return false;
@@ -1574,13 +1668,15 @@ let terminalDeferral = 'exit';
 
 /**
  * Keep monitoring instead of reporting a terminal outcome the ledger does not
- * hold (`markOutcome` is MARK_BLOCKED or MARK_FAILED). Exits as pending, or,
+ * hold (`markOutcome` is MARK_BLOCKED, MARK_CHANGED or MARK_FAILED). Exits as pending, or,
  * inside the polling loop, returns false for the caller to poll again.
  */
-function deferTerminalOutcome(label, markOutcome) {
-  const reason = markOutcome === MARK_BLOCKED
+function deferTerminalOutcome(label, markOutcome, reasonOverride = null) {
+  const reason = reasonOverride || (markOutcome === MARK_BLOCKED
     ? 'another 529 retry holds the label; terminal outcome not recorded'
-    : 'terminal outcome could not be saved to labels.json';
+    : markOutcome === MARK_CHANGED
+      ? 'label changed since the reply was selected; terminal outcome not recorded'
+      : 'terminal outcome could not be saved to labels.json');
   if (terminalDeferral === 'return') {
     process.stderr.write(`[watcher] [${label}] ${reason}; not reporting it\n`);
     return false;
@@ -1627,7 +1723,8 @@ let exitZeroOnTerminal = false;
  * an alert is written to stdout (delivery target receives the failure notice).
  *
  * Every outcome is reported only once the ledger holds it: when the done or
- * error mark is blocked by another retry path's live claim or is not saved,
+ * error mark is blocked by another retry path's live claim, finds the label
+ * changed since the reply was selected (readStatusForReply) or is not saved,
  * nothing is reported (see deferTerminalOutcome); inside the polling loop it
  * then returns false and the loop polls again. It never returns otherwise.
  */
@@ -1636,10 +1733,13 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
   // Run the stored verify-cmd (if any) before declaring the job done.
   // A non-zero exit flips the job to error state and sends an alert instead.
   const entry = getLabelEntry(label);
+  // The row the reply was selected from: the snapshot taken with the status
+  // read that led here (falls back to this read).
+  const selected = replySelection ?? (entry ? retryExpectation(entry) : null);
   const verify = runVerifyCmd(label, entry);
   if (verify.configured && !verify.ok) {
     const errMsg = `verify-cmd failed: ${verify.message || 'non-zero exit'}`;
-    const verifyMark = markLabelError(label, errMsg);
+    const verifyMark = markLabelError(label, errMsg, selected);
     if (verifyMark !== MARK_RECORDED) return deferTerminalOutcome(label, verifyMark);
     // Output failure notice -- scheduler delivers this to the delivery target
     process.stdout.write(
@@ -1652,28 +1752,25 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
     process.exit(exitZeroOnTerminal ? 0 : 1);
   }
 
-  // Every authoritative successful completion clears transient recovery debt.
-  // Keeping this at the delivery boundary covers normal polling, once mode,
-  // and the exact-deadline path uniformly.
-  const retryCount = getRetryCount(label);
-  if (retryCount > 0) setRetryCount(label, 0);
-  const gatewayRetryCount = getGwRestartRetryCount(label);
-  if (gatewayRetryCount > 0) setGwRestartRetryCount(label, 0);
-  const interruptRetryCount = getInterruptRetryCount(label);
-  if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
-
-  // Update labels.json before exiting -- prevents stuck detector false positives
+  // Update labels.json before exiting -- prevents stuck detector false positives.
+  // Every authoritative successful completion clears transient recovery debt:
+  // the done write resets the recovery counters itself, so neither lands on a
+  // row a retry claimed after the reply was selected. Keeping this at the
+  // delivery boundary covers normal polling, once mode, and the exact-deadline
+  // path uniformly.
   const completion = resolveCompletionDelivery({
     lastReply,
     completion: completionPayload,
     fallbackSummary,
     runId: labelCompletionIdentity(label, entry).runId,
   });
-  const doneMark = markLabelDone(label, completion.summary);
+  const { outcome: doneMark, recorded: doneRow } = markLabelDone(label, completion.summary, selected);
   if (doneMark !== MARK_RECORDED) return deferTerminalOutcome(label, doneMark);
 
   if (completion.deliveryText) {
-    const claimEntry = getLabelEntry(label);
+    // The done row as recorded: a replacement run taking the label over after
+    // the done write must not lend its route or identity to this completion.
+    const claimEntry = doneRow ?? getLabelEntry(label);
     // A run adopted from an agent's sessions_spawn call keeps the completion
     // scope recorded at prepare, which the done signal also claims under.
     const identity = labelCompletionIdentity(label, claimEntry);
@@ -1701,11 +1798,18 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
         },
       });
       if (deliveryResult.ok) {
-        updateExistingLabel(label, (entry) => {
-          entry.completionDeliveredAt = new Date().toISOString();
-          entry.completionDeliverySource = completion.source || 'watcher';
-          entry.completionOutboxIds = deliveryResult.outboxIds;
+        // The completion is durable in the outbox (deduplicated by run), so a
+        // bookkeeping write that does not land is not fatal: stay pending and
+        // the next tick finds it already delivered.
+        const deliveredMark = recordCompletionDeliveredAt(label, doneRow, {
+          completionDeliverySource: completion.source || 'watcher',
+          completionOutboxIds: deliveryResult.outboxIds,
         });
+        if (deliveredMark !== MARK_RECORDED) {
+          return deferTerminalOutcome(label, deliveredMark, deliveredMark === MARK_FAILED
+            ? 'completion enqueued, but its delivery could not be saved to labels.json'
+            : 'completion enqueued, but the label changed before its delivery was recorded');
+        }
       }
       if (
         deliveryResult.ok
@@ -1733,20 +1837,23 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
     })) {
       markWatcherAlreadyDelivered(label);
     }
-    updateExistingLabel(label, (entry) => {
-      entry.completionDeliveredAt = new Date().toISOString();
-      entry.completionDeliverySource = completion.source || 'watcher';
-    });
-    const deliveredEntry = getLabelEntry(label);
-    const deliveredIdentity = labelCompletionIdentity(label, deliveredEntry);
+    // This watcher now holds the delivery claim, which a later tick cannot
+    // take again: the completion is printed even when the bookkeeping below
+    // does not land (a replacement run took the label, or the save failed).
+    // Only the preflight shortcut is lost then; the claim still dedupes.
+    if (recordCompletionDeliveredAt(label, doneRow, {
+      completionDeliverySource: completion.source || 'watcher',
+    }) === MARK_CHANGED) {
+      process.stderr.write(`[watcher] [${label}] changed after done was recorded; completion delivery not noted on it\n`);
+    }
     recordCompletionDelivered({
       label,
-      sessionKey: deliveredIdentity.sessionKey,
-      runId: deliveredIdentity.runId,
-      deliveryScope: deliveredIdentity.deliveryScope,
+      sessionKey: identity.sessionKey,
+      runId: identity.runId,
+      deliveryScope: identity.deliveryScope,
       metadata: {
         delivery_source: completion.source || 'watcher',
-        last_label_status: deliveredEntry?.status || 'done',
+        last_label_status: 'done',
       },
     });
     process.stdout.write(formatCompletionStdout(label, completion.deliveryText, {
@@ -2209,7 +2316,7 @@ function runOnceAndExit() {
     markWatcherAlreadyDelivered(label);
   }
 
-  const status = dispatch('status', ['--label', label]);
+  const status = readStatusForReply(label);
   if (!status?.ok) {
     markWatcherPending(label, 'status unavailable');
   }
@@ -2248,12 +2355,8 @@ function runOnceAndExit() {
     const terminalCompletion = terminalResult?.completion || status?.completion || null;
 
     if (status.status === 'done') {
-      const currentRetryCount = getRetryCount(label);
-      if (currentRetryCount > 0) setRetryCount(label, 0);
-      const gwRetryCount = getGwRestartRetryCount(label);
-      if (gwRetryCount > 0) setGwRestartRetryCount(label, 0);
-      const interruptRetryCount = getInterruptRetryCount(label);
-      if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
+      // The done write resets the recovery counters, fenced against the row
+      // read with this status.
       deliverResult(label, terminalResult?.lastReply, status.summary, terminalCompletion);
     }
 
@@ -2380,7 +2483,7 @@ process.on('SIGTERM', () => {
 
   let latestStatus = null;
   try {
-    latestStatus = dispatch('status', ['--label', label]);
+    latestStatus = readStatusForReply(label);
   } catch {}
 
   try {
@@ -2457,7 +2560,7 @@ let sessionEverFound = false;
 // the loop polls again (see deferTerminalOutcome).
 terminalDeferral = 'return';
 while (Date.now() < deadline) {
-  const status = dispatch('status', ['--label', label]);
+  const status = readStatusForReply(label);
 
   if (!status?.ok) {
     consecutiveFailures++;
@@ -2699,15 +2802,6 @@ while (Date.now() < deadline) {
       // lastReply or completion payload present -- session completed before/during kill; fall through to normal delivery
     }
 
-    // Reset gw-restart retry count on successful completion
-    const gwRetryCount = getGwRestartRetryCount(label);
-    if (gwRetryCount > 0) {
-      setGwRestartRetryCount(label, 0);
-      process.stderr.write(
-        `[watcher] [${label}] completed after ${gwRetryCount} gw-restart retry(ies), reset gwRestartRetryCount\n`
-      );
-    }
-
     // -- Interrupted: session auto-resolved as incomplete ------------------
     // When cmdStatus auto-resolves a session as 'interrupted' (idle without
     // calling done), deliver the lastReply for diagnostics but exit non-zero
@@ -2723,19 +2817,8 @@ while (Date.now() < deadline) {
       }
     }
 
-    // Reset 529 retryCount on successful completion
-    if (status.status === 'done') {
-      const currentRetryCount = getRetryCount(label);
-      if (currentRetryCount > 0) {
-        setRetryCount(label, 0);
-        process.stderr.write(`[watcher] [${label}] completed after ${currentRetryCount} retry(ies), reset retryCount\n`);
-      }
-      const interruptRetryCount = getInterruptRetryCount(label);
-      if (interruptRetryCount > 0) {
-        setInterruptRetryCount(label, 0);
-        process.stderr.write(`[watcher] [${label}] completed after ${interruptRetryCount} interrupted redispatch(es), reset interruptRetryCount\n`);
-      }
-    }
+    // The recovery counters (529, gateway-restart and interrupted) are reset
+    // by the done write itself, fenced against the row this poll read.
     // Returns only when the outcome was not recorded: poll again.
     deliverResult(label, terminalResult?.lastReply, status.summary, terminalCompletion);
     await sleep(pollS * 1000);
@@ -2842,9 +2925,10 @@ while (Date.now() < deadline) {
 }
 terminalDeferral = 'exit';
 
-// Timed out -- try one last result check
+// Timed out -- try one last result check (status first: the reply is
+// selected from the row read with it).
+const finalStatus = readStatusForReply(label);
 const finalResult = dispatch('result', ['--label', label]);
-const finalStatus = dispatch('status', ['--label', label]);
 if (hasStructuredCompletion(finalResult)) {
   deliverResult(
     label,
@@ -2854,8 +2938,6 @@ if (hasStructuredCompletion(finalResult)) {
   );
 }
 if (finalStatus?.status === 'done') {
-  const rc = getRetryCount(label);
-  if (rc > 0) setRetryCount(label, 0);
   deliverResult(
     label,
     finalResult?.lastReply || null,
@@ -2883,7 +2965,7 @@ function getTokenCount(sessionKey) {
   } catch { return null; }
 }
 
-const statusAtDeadline = dispatch('status', ['--label', label]);
+const statusAtDeadline = readStatusForReply(label);
 let tokenSessionKey = statusAtDeadline?.sessionKey || recoverySessionKey || null;
 let baselineTokens = getTokenCount(tokenSessionKey);
 let flatSince = Date.now();
@@ -2905,12 +2987,6 @@ if (sessionInternalId) {
 if (statusAtDeadline?.status === 'done' || baselineTokens === null) {
   const r = dispatch('result', ['--label', label]);
   if (statusAtDeadline?.status === 'done') {
-    const retryCount = getRetryCount(label);
-    if (retryCount > 0) setRetryCount(label, 0);
-    const gatewayRetryCount = getGwRestartRetryCount(label);
-    if (gatewayRetryCount > 0) setGwRestartRetryCount(label, 0);
-    const interruptRetryCount = getInterruptRetryCount(label);
-    if (interruptRetryCount > 0) setInterruptRetryCount(label, 0);
     // Route the authoritative deadline completion through the same durable
     // outbox path as every other watcher completion, even without a structured
     // payload. deliverResult exits after enqueueing or explicit fallback.
@@ -2945,7 +3021,7 @@ while (Date.now() - flatSince < FLAT_WINDOW_MS) {
   await sleep(ACTIVITY_POLL_MS);
 
   // Delivered?
-  const st = dispatch('status', ['--label', label]);
+  const st = readStatusForReply(label);
   if (st?.sessionKey && !tokenSessionKey) tokenSessionKey = st.sessionKey;
   if (st?.status === 'done') {
     const r = dispatch('result', ['--label', label]);
@@ -3040,7 +3116,7 @@ if (sessionInternalId) {
       await sleep(ACTIVITY_POLL_MS);
 
       // Check for completion
-      const stExt = dispatch('status', ['--label', label]);
+      const stExt = readStatusForReply(label);
       if (stExt?.status === 'done') {
         const rExt = dispatch('result', ['--label', label]);
         // deliverResult calls process.exit(0) internally
@@ -3099,7 +3175,7 @@ for (const round of steerRounds) {
   }
   await sleep(round.waitMs);
 
-  const st2 = dispatch('status', ['--label', label]);
+  const st2 = readStatusForReply(label);
   if (st2?.status === 'done') {
     const r3 = dispatch('result', ['--label', label]);
     // deliverResult calls process.exit(0) internally
@@ -3119,7 +3195,7 @@ for (const round of steerRounds) {
     // Wait up to 30s for confirmation
     for (let i = 0; i < 6; i++) {
       await sleep(5000);
-      const st3 = dispatch('status', ['--label', label]);
+      const st3 = readStatusForReply(label);
       if (st3?.status === 'done') {
         // Check if a result was captured before marking as error
         const r4 = dispatch('result', ['--label', label]);
