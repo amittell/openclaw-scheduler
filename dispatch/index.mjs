@@ -70,7 +70,6 @@ import { resolveDefaultDispatchModel } from './default-model.mjs';
 import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
 import {
   isOverloadError,
-  predatesRetryAttempt,
   retryAttemptBoundMs,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from './overload.mjs';
@@ -1253,16 +1252,6 @@ function getSessionJsonlMtimeMs(agent, sessionId) {
   }
 }
 
-/**
- * True when the session transcript has not been written since the current 529
- * retry (see retryAttemptBoundMs): its tail belongs to the attempt being
- * retried, and the continuation has produced nothing yet.
- */
-function transcriptPredatesRetry(agent, sessionId, retryAttemptAtMs) {
-  if (!sessionId || !(retryAttemptAtMs > 0)) return false;
-  return predatesRetryAttempt(getSessionJsonlMtimeMs(agent, sessionId), retryAttemptAtMs);
-}
-
 function getJsonlPendingToolReason(entries) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
   const last = entries[entries.length - 1];
@@ -1292,9 +1281,10 @@ function getJsonlPendingToolReason(entries) {
   return null;
 }
 
-function getJsonlTerminalReplyReason(entries) {
+function getJsonlTerminalReplyReason(entries, retryAttemptAtMs = 0) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
-  const terminalReply = extractTerminalAssistantReplyFromEntries(entries);
+  // A reply from before the current 529 retry ended the retried attempt.
+  const terminalReply = extractTerminalAssistantReplyFromEntries(entries, { notBeforeMs: retryAttemptAtMs });
   if (!terminalReply) return null;
 
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -1524,7 +1514,7 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
       }
     }
     if (entries) {
-      if (getJsonlTerminalReplyReason(entries)) {
+      if (getJsonlTerminalReplyReason(entries, retryAttemptAtMs)) {
         return {
           shouldResolve: true,
           completed: true,
@@ -1573,7 +1563,7 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
       };
     }
 
-    const terminalReplyReason = getJsonlTerminalReplyReason(entries);
+    const terminalReplyReason = getJsonlTerminalReplyReason(entries, retryAttemptAtMs);
     if (terminalReplyReason) {
       return {
         shouldResolve: false,
@@ -3780,15 +3770,16 @@ function cmdResult(flags) {
     }
   }
 
-  // Until the continuation of a 529 retry writes to the transcript, a terminal
-  // reply there (or a done store row from before the retry) is the retried
-  // attempt's, not this attempt's result: keep it as a diagnostic only.
+  // After a 529 retry, a reply from before the retry (by the reply's own time,
+  // whatever the transcript's or store's freshness says) is the retried
+  // attempt's, not this attempt's result, and so is one nothing dates: keep it
+  // as a diagnostic only. The same bound applies to the gateway history below.
   const resultRetryBoundMs = retryAttemptBoundMs(entry);
-  const transcriptBeforeRetry = transcriptPredatesRetry(resultAgent, recoverySessionId, resultRetryBoundMs);
+  const currentAttemptOnly = { notBeforeMs: resultRetryBoundMs };
 
   if (recoverySessionId) {
     const jsonlEntries = readJsonlTailEntries(recoverySessionId, resultAgent, 200);
-    const terminalReply = transcriptBeforeRetry ? null : extractTerminalAssistantReplyFromEntries(jsonlEntries);
+    const terminalReply = extractTerminalAssistantReplyFromEntries(jsonlEntries, currentAttemptOnly);
     const jsonlDiagnostic = extractLastMeaningfulAssistantReplyFromEntries(jsonlEntries);
     artifactEvidence = getJsonlArtifactEvidence(jsonlEntries);
 
@@ -3800,17 +3791,19 @@ function cmdResult(flags) {
       diagnosticReply = jsonlDiagnostic;
       if (!recoverySource) recoverySource = 'jsonl-diagnostic';
     }
+    const currentDiagnostic = jsonlDiagnostic
+      ? extractLastMeaningfulAssistantReplyFromEntries(jsonlEntries, currentAttemptOnly)
+      : null;
     if (
       !lastReply
-      && jsonlDiagnostic
+      && currentDiagnostic
       && typeof resultSessionEntry?.status === 'string'
       && resultSessionEntry.status.trim().toLowerCase() === 'done'
-      && !transcriptBeforeRetry
       && !isStaleTerminalSessionEntry(resultSessionEntry, resultRetryBoundMs)
     ) {
       // A canonical SQLite lifecycle status of done is terminal evidence even
       // when provider-specific transcript rows omit legacy stop_reason fields.
-      lastReply = jsonlDiagnostic;
+      lastReply = currentDiagnostic;
       recoverySource = 'sqlite-done';
     }
   }
@@ -3826,8 +3819,8 @@ function cmdResult(flags) {
         if (diagnosticReply && !recoverySource) recoverySource = 'history-diagnostic';
       }
 
-      if (!lastReply && !transcriptBeforeRetry && result?.messages?.length) {
-        const historyTerminal = extractTerminalAssistantReplyFromEntries(result.messages);
+      if (!lastReply && result?.messages?.length) {
+        const historyTerminal = extractTerminalAssistantReplyFromEntries(result.messages, currentAttemptOnly);
         if (historyTerminal) {
           lastReply = historyTerminal;
           recoverySource = 'history-terminal';

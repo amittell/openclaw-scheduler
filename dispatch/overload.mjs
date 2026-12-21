@@ -104,6 +104,35 @@ export function predatesRetryAttempt(atMs, boundMs) {
   return Number.isFinite(boundMs) && boundMs > 0 && at !== null && at < boundMs;
 }
 
+/**
+ * When a transcript entry or gateway history message was itself written, in
+ * ms, or null when it carries no time of its own.
+ */
+export function transcriptEntryTimestampMs(entry) {
+  return timestampMs(
+    entry?.timestamp
+    ?? entry?.message?.timestamp
+    ?? entry?.payload?.timestamp
+    ?? entry?.payload?.message?.timestamp
+    ?? entry?.createdAt
+    ?? null,
+  );
+}
+
+/**
+ * True when a reply entry can be attributed to the current retry attempt
+ * (`boundMs`, see retryAttemptBoundMs): always without a bound; with one, only
+ * by the entry's own time, at or after the bound. A reply that cannot be dated
+ * may be the retried attempt's, so it does not count. Transcript or store
+ * freshness does not stand in for the entry's time: other writes (a session
+ * window update, the continuation's prompt) refresh those too.
+ */
+export function postdatesRetryAttempt(entry, boundMs) {
+  if (!(Number.isFinite(boundMs) && boundMs > 0)) return true;
+  const at = transcriptEntryTimestampMs(entry);
+  return at !== null && at >= boundMs;
+}
+
 // The run (and retry attempt) a label row belongs to. A new run of the label
 // (a fresh or --force-retry enqueue, an adopt) changes the run fields; another
 // retry changes retryAttemptAt.

@@ -16,7 +16,7 @@
  * entry "This operation was aborted".
  */
 
-import { predatesRetryAttempt } from './overload.mjs';
+import { predatesRetryAttempt, transcriptEntryTimestampMs } from './overload.mjs';
 
 export function contentHasTurnAbortMarker(content) {
   if (!content) return false;
@@ -105,14 +105,6 @@ export function entryStartsPostAbortActivity(entry) {
   ].includes(payloadType);
 }
 
-function entryTimestamp(entry) {
-  return entry?.timestamp
-    ?? entry?.message?.timestamp
-    ?? entry?.payload?.timestamp
-    ?? entry?.payload?.message?.timestamp
-    ?? null;
-}
-
 /**
  * The turn abort at the end of a transcript tail, or null.
  *
@@ -128,7 +120,7 @@ export function getJsonlTurnAbortReason(entries, { notBeforeMs = 0, transcriptUp
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entryHasTurnAborted(entry)) {
-      if (predatesRetryAttempt(entryTimestamp(entry) ?? transcriptUpdatedAtMs, notBeforeMs)) return null;
+      if (predatesRetryAttempt(transcriptEntryTimestampMs(entry) ?? transcriptUpdatedAtMs, notBeforeMs)) return null;
       const reason = entry?.payload?.reason || entry?.reason || 'interrupted';
       return `turn_aborted observed in session JSONL (${reason})`;
     }

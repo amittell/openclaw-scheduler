@@ -52,6 +52,7 @@ import {
   extractTerminalAssistantReplyFromEntries,
   resolveCompletionDelivery,
 } from './completion.mjs';
+import { retryAttemptBoundMs } from './overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
   readOpenClawSessionStore,
@@ -203,7 +204,11 @@ function deriveCompletion(entry) {
         limit: 200,
       });
       const entries = projectOpenClawTranscriptEntries(transcript.events);
-      terminalReply = extractTerminalAssistantReplyFromEntries(entries);
+      // After a 529 retry, a reply from before it is the retried attempt's;
+      // the recorded completion below describes the run.
+      terminalReply = extractTerminalAssistantReplyFromEntries(entries, {
+        notBeforeMs: retryAttemptBoundMs(entry),
+      });
     } catch {
       terminalReply = null;
     }

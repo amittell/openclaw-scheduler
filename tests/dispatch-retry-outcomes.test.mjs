@@ -15,7 +15,12 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 import { applyBundledSchema, closeDb, setDbPath } from '../db.js';
+import {
+  extractLastMeaningfulAssistantReplyFromEntries,
+  extractTerminalAssistantReplyFromEntries,
+} from '../dispatch/completion.mjs';
 import {
   callGatewayRpc,
   GatewayRpcError,
@@ -27,10 +32,15 @@ import {
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
+  postdatesRetryAttempt,
   retryAttemptBoundMs,
   retryAttemptIdentity,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from '../dispatch/overload.mjs';
+import {
+  projectOpenClawTranscriptEntries,
+  readOpenClawTranscriptTail,
+} from '../dispatch/session-store.mjs';
 import { getJsonlTurnAbortReason } from '../dispatch/turn-abort.mjs';
 import {
   resolveOpenClawGatewayErrLogPath,
@@ -510,6 +520,7 @@ function statusFixture(t, logLineAtMs, {
   retryAttemptAtMs = null,
   storeRow = null,
   transcript = null,
+  historyMessages = null,
 } = {}) {
   const root = makeRoot(t, 'lane');
   const stateDir = join(root, 'openclaw-state');
@@ -532,9 +543,15 @@ function statusFixture(t, logLineAtMs, {
     const writtenAt = new Date(transcript.writtenAtMs(spawnedAtMs));
     utimesSync(transcriptPath, writtenAt, writtenAt);
   }
+  // `gateway call chat.history` answers with historyMessages when given.
+  const history = historyMessages ? historyMessages(spawnedAtMs) : null;
   writeFileSync(join(binDir, 'openclaw'), [
     '#!/usr/bin/env node',
-    "process.stdout.write(JSON.stringify({ ok: true, sessions: [] }));",
+    `const history = ${JSON.stringify(history)};`,
+    "const reply = history && process.argv.includes('chat.history')",
+    '  ? { ok: true, messages: history }',
+    '  : { ok: true, sessions: [] };',
+    'process.stdout.write(JSON.stringify(reply));',
     '',
   ].join('\n'));
   chmodSync(join(binDir, 'openclaw'), 0o755);
@@ -814,7 +831,14 @@ test('watcher 529 retry: a replacement run prepared during the send is not recon
   }
 });
 
-test('watcher: a clean reply from before the current retry attempt is not delivered', { timeout: 60_000 }, (t) => {
+// The retried attempt's clean reply is still the transcript's tail. Either
+// nothing dates it and the transcript was not written since the retry, or it
+// is dated before the retry while the transcript looks fresh (a later write
+// such as a session window update refreshed it).
+for (const [name, replyAtMs, writtenAtMs] of [
+  ['an undated reply in a transcript not written since', null, (spawnedAtMs) => spawnedAtMs + 2 * 60_000],
+  ['a reply dated before it in a fresh transcript', (spawnedAtMs) => spawnedAtMs + 2 * 60_000, () => Date.now()],
+]) test(`watcher: a clean reply from before the current retry attempt is not delivered (${name})`, { timeout: 60_000 }, (t) => {
   const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
     retryAttemptAtMs: () => Date.now() - 30_000,
     storeRow: (spawnedAtMs) => ({
@@ -823,15 +847,16 @@ test('watcher: a clean reply from before the current retry attempt is not delive
       updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
     }),
     transcript: {
-      entries: () => [
+      entries: (spawnedAtMs) => [
         { role: 'user', content: [{ type: 'text', text: 'do the task' }] },
         {
           role: 'assistant',
           stop_reason: 'end_turn',
           content: [{ type: 'text', text: 'Migrated the first half of the tables and pushed the branch.' }],
+          ...(replyAtMs ? { timestamp: new Date(replyAtMs(spawnedAtMs)).toISOString() } : {}),
         },
       ],
-      writtenAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+      writtenAtMs,
     },
   });
   const labelsPath = join(fix.dispatchState, 'labels.json');
@@ -868,4 +893,189 @@ process.exit(0);
   assert.match(result.stderr, /WATCHER_PENDING/);
   const label = JSON.parse(readFileSync(labelsPath, 'utf8')).reused;
   assert.equal(label.status, 'running', JSON.stringify(label));
+});
+
+// -- 529 continuation: a reply is judged by its own time ---------------------
+
+const RETRIED_REPLY = 'Migrated the first half of the tables and pushed the branch.';
+const CONTINUATION_REPLY = 'Migrated the remaining tables and pushed the branch.';
+
+function assistantReply(text, atMs, { endTurn = true } = {}) {
+  return {
+    role: 'assistant',
+    ...(endTurn ? { stop_reason: 'end_turn' } : {}),
+    content: [{ type: 'text', text }],
+    ...(atMs == null ? {} : { timestamp: new Date(atMs).toISOString() }),
+  };
+}
+
+test('reply extractors count only a reply dated at or after the retry bound', () => {
+  const bound = Date.now() - 30_000;
+  const tail = (reply) => [{ role: 'user', content: [{ type: 'text', text: 'do the task' }] }, reply];
+  for (const extract of [extractTerminalAssistantReplyFromEntries, extractLastMeaningfulAssistantReplyFromEntries]) {
+    assert.match(extract(tail(assistantReply(RETRIED_REPLY, bound - 60_000))), /first half/, 'no bound: unchanged');
+    assert.match(extract(tail(assistantReply(RETRIED_REPLY, null))), /first half/, 'no bound: an undated reply counts');
+    assert.equal(extract(tail(assistantReply(RETRIED_REPLY, bound - 60_000)), { notBeforeMs: bound }), null);
+    assert.equal(extract(tail({ ...assistantReply(RETRIED_REPLY, null), timestamp: bound - 60_000 }), { notBeforeMs: bound }), null,
+      'a numeric (gateway history) timestamp is read too');
+    assert.equal(extract(tail(assistantReply(RETRIED_REPLY, null)), { notBeforeMs: bound }), null,
+      'a reply nothing dates may be the retried attempt\'s');
+    assert.match(extract(tail(assistantReply(CONTINUATION_REPLY, bound + 5_000)), { notBeforeMs: bound }), /remaining/);
+  }
+  assert.equal(postdatesRetryAttempt({ createdAt: bound + 1 }, bound), true);
+  assert.equal(postdatesRetryAttempt({}, 0), true, 'no bound: anything counts');
+});
+
+test('an undated SQLite transcript event is dated by its row, not by the session window', (t) => {
+  const root = makeRoot(t, 'sqlite');
+  const stateDir = join(root, 'state');
+  mkdirSync(join(stateDir, 'agents', 'main', 'agent'), { recursive: true });
+  const now = Date.now();
+  const bound = now - 30_000;
+  const database = new Database(join(stateDir, 'agents', 'main', 'agent', 'openclaw-agent.sqlite'));
+  try {
+    database.exec(`
+      CREATE TABLE transcript_events (
+        session_id TEXT, seq INTEGER, event_json TEXT, created_at INTEGER,
+        PRIMARY KEY (session_id, seq)
+      );
+      CREATE TABLE session_windows (session_id TEXT PRIMARY KEY, updated_at INTEGER);
+    `);
+    database.prepare('INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)').run(
+      SESSION_ID, 1,
+      JSON.stringify({ type: 'message', id: 'event-1', message: assistantReply(RETRIED_REPLY, null) }),
+      now - 5 * 60_000,
+    );
+    // The session window was touched after the retry.
+    database.prepare('INSERT INTO session_windows (session_id, updated_at) VALUES (?, ?)').run(SESSION_ID, now);
+  } finally {
+    database.close();
+  }
+  const transcript = readOpenClawTranscriptTail('main', SESSION_ID, {
+    env: { OPENCLAW_STATE_DIR: stateDir, HOME: root },
+    homeDir: root,
+    limit: 10,
+  });
+  assert.equal(transcript.source, 'sqlite');
+  assert.ok(transcript.updatedAtMs >= bound, 'the transcript looks fresh');
+  const entries = projectOpenClawTranscriptEntries(transcript.events);
+  assert.equal(entries.at(-1).timestamp, now - 5 * 60_000);
+  assert.equal(extractTerminalAssistantReplyFromEntries(entries, { notBeforeMs: bound }), null);
+  assert.match(extractTerminalAssistantReplyFromEntries(entries), /first half/);
+});
+
+// The retry was sent 30 s ago; the transcript looks fresh (written just now).
+function freshTranscriptFixture(t, { reply, storeStatus = 'running', storeUpdatedAtMs = null, historyMessages = null }) {
+  return statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      sessionId: SESSION_ID,
+      status: storeStatus,
+      updatedAt: new Date(storeUpdatedAtMs ? storeUpdatedAtMs() : spawnedAtMs + 2 * 60_000).toISOString(),
+    }),
+    transcript: reply ? {
+      entries: (spawnedAtMs) => [
+        { role: 'user', content: [{ type: 'text', text: 'do the task' }], timestamp: new Date(spawnedAtMs + 60_000).toISOString() },
+        reply(spawnedAtMs),
+      ],
+      writtenAtMs: () => Date.now(),
+    } : null,
+    historyMessages,
+  });
+}
+
+test('result: a reply dated before the retry is not reported, however fresh the transcript', { timeout: 60_000 }, (t) => {
+  const fix = freshTranscriptFixture(t, {
+    reply: (spawnedAtMs) => assistantReply(RETRIED_REPLY, spawnedAtMs + 2 * 60_000),
+  });
+  const result = runStatus(fix, ['result', '--label', 'reused']);
+  assert.equal(result.lastReply, null, JSON.stringify(result));
+  assert.match(result.diagnosticReply, /first half/, 'the old reply stays available as a diagnostic');
+
+  const current = freshTranscriptFixture(t, {
+    reply: () => assistantReply(CONTINUATION_REPLY, Date.now() - 5_000),
+  });
+  const currentResult = runStatus(current, ['result', '--label', 'reused']);
+  assert.match(currentResult.lastReply, /remaining/, JSON.stringify(currentResult));
+  assert.equal(currentResult.recovery.source, 'jsonl-terminal');
+});
+
+test('a done store row after the retry does not adopt a reply from before it', { timeout: 60_000 }, (t) => {
+  // The continuation's turn ended (done, written after the retry) but the only
+  // reply in the transcript is the retried attempt's.
+  for (const endTurn of [true, false]) {
+    const fix = freshTranscriptFixture(t, {
+      reply: (spawnedAtMs) => assistantReply(RETRIED_REPLY, spawnedAtMs + 2 * 60_000, { endTurn }),
+      storeStatus: 'done',
+      storeUpdatedAtMs: () => Date.now() - 5_000,
+    });
+    const result = runStatus(fix, ['result', '--label', 'reused']);
+    assert.equal(result.lastReply, null, `endTurn=${endTurn}: ${JSON.stringify(result)}`);
+    if (endTurn) {
+      const sync = runStatus(fix, ['sync', '--dry-run']);
+      assert.equal(sync.changes, 1, JSON.stringify(sync));
+      assert.equal(sync.details[0].to, 'interrupted', 'no reply from the continuation: not completed');
+    }
+  }
+});
+
+test('result: a gateway history reply is judged by its own time, not by the local transcript', { timeout: 60_000 }, (t) => {
+  const historyTail = (reply) => () => [{ role: 'user', content: [{ type: 'text', text: 'do the task' }] }, reply()];
+
+  // No local transcript: a history reply from before the retry, or one with
+  // no time, is not this attempt's.
+  for (const [name, reply] of [
+    ['dated before the retry', () => ({ ...assistantReply(RETRIED_REPLY, null), timestamp: Date.now() - 5 * 60_000 })],
+    ['undated', () => assistantReply(RETRIED_REPLY, null)],
+  ]) {
+    const fix = freshTranscriptFixture(t, { reply: null, historyMessages: historyTail(reply) });
+    const result = runStatus(fix, ['result', '--label', 'reused']);
+    assert.equal(result.lastReply, null, `${name}: ${JSON.stringify(result)}`);
+    assert.match(result.diagnosticReply, /first half/, name);
+  }
+
+  // A stale local transcript (not written since the retry) does not hide the
+  // continuation's reply in gateway history.
+  const stale = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      sessionId: SESSION_ID,
+      status: 'running',
+      updatedAt: new Date(spawnedAtMs + 2 * 60_000).toISOString(),
+    }),
+    transcript: {
+      entries: (spawnedAtMs) => [
+        { role: 'user', content: [{ type: 'text', text: 'do the task' }] },
+        assistantReply(RETRIED_REPLY, spawnedAtMs + 2 * 60_000),
+      ],
+      writtenAtMs: (spawnedAtMs) => spawnedAtMs + 2 * 60_000,
+    },
+    historyMessages: historyTail(() => ({ ...assistantReply(CONTINUATION_REPLY, null), timestamp: Date.now() - 5_000 })),
+  });
+  const result = runStatus(stale, ['result', '--label', 'reused']);
+  assert.match(result.lastReply, /remaining/, JSON.stringify(result));
+  assert.equal(result.recovery.source, 'history-terminal');
+});
+
+test('watcher 529 retry: a newer error or interruption recorded during the send is kept', { timeout: 120_000 }, (t) => {
+  for (const sendExit of [0, 1]) {
+    for (const patch of [
+      { status: 'error', error: 'FailoverError (529): overloaded again', summary: 'continuation failed' },
+      { status: 'interrupted', error: null, summary: 'continuation interrupted' },
+    ]) {
+      const fix = watcherFixture(t);
+      const stub = writeIndexStub(fix.root, {
+        sendExit,
+        patchLabelOnSend: { labelsPath: fix.labelsPath, label: 'busy', patch },
+      });
+      const result = runWatcherOnce(fix, stub.stubPath);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /WATCHER_PENDING.*529 retry dispatched/);
+      const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+      const context = `send exit ${sendExit}, ${patch.status}: ${JSON.stringify(label)}`;
+      assert.equal(label.status, patch.status, context);
+      assert.equal(label.error, patch.error, context);
+      assert.equal(label.summary, patch.summary, context);
+    }
+  }
 });
