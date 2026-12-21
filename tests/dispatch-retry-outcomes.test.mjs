@@ -104,17 +104,23 @@ test('send failures are not-delivered only for a definite refusal exit', () => {
   assert.equal(classifySendFailure(null), 'unknown');
 });
 
-function writeIndexStub(root, { sendExit, completeLabelOnSend = null }) {
+function writeIndexStub(root, { sendExit, completeLabelOnSend = null, patchLabelOnSend = null }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
   // completeLabelOnSend: { labelsPath, label } -- the continuation finishes and
   // records done while send is still waiting, then send fails anyway.
+  // patchLabelOnSend: { labelsPath, label, patch } -- another writer (e.g. a
+  // status poll) updates label metadata while send is still waiting.
   const completeOnSend = completeLabelOnSend ? `
   const ledger = JSON.parse(readFileSync(${JSON.stringify(completeLabelOnSend.labelsPath)}, 'utf8'));
   ledger[${JSON.stringify(completeLabelOnSend.label)}].status = 'done';
   ledger[${JSON.stringify(completeLabelOnSend.label)}].error = null;
   ledger[${JSON.stringify(completeLabelOnSend.label)}].summary = 'finished during send';
   writeFileSync(${JSON.stringify(completeLabelOnSend.labelsPath)}, JSON.stringify(ledger));
+` : patchLabelOnSend ? `
+  const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnSend.labelsPath)}, 'utf8'));
+  Object.assign(ledger[${JSON.stringify(patchLabelOnSend.label)}], ${JSON.stringify(patchLabelOnSend.patch)});
+  writeFileSync(${JSON.stringify(patchLabelOnSend.labelsPath)}, JSON.stringify(ledger));
 ` : '';
   writeFileSync(stubPath, `
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
@@ -198,6 +204,40 @@ for (const [name, sendExit, expectFresh] of [
     assert.ok(Number.isFinite(Date.parse(label.retryAttemptAt)), 'the attempt boundary is recorded before sending');
   });
 }
+
+test('529 recovery: an unknown send outcome still reconciles after a concurrent metadata update', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-poll');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel() }));
+  // A status poll refreshes sessionId (and updatedAt) while send is waiting.
+  const polledAt = new Date().toISOString();
+  const stub = writeIndexStub(root, {
+    sendExit: 1,
+    patchLabelOnSend: { labelsPath, label: 'busy', patch: { sessionId: 'polled-session', updatedAt: polledAt } },
+  });
+
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(stub.calls().find((args) => args[0] === 'enqueue'), undefined);
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'running', 'the claimed retry is not left in error for another continuation');
+  assert.equal(label.error, null);
+  assert.equal(label.sessionId, 'polled-session', 'the concurrent metadata update is kept');
+  assert.equal(label.retryCount, 1);
+});
+
+test('529 recovery: an unknown send outcome keeps a completion recorded meanwhile', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-done');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel() }));
+  const stub = writeIndexStub(root, { sendExit: 1, completeLabelOnSend: { labelsPath, label: 'busy' } });
+
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, 'finished during send');
+});
 
 test('529 recovery ignores digits that only look like 529', { timeout: 60_000 }, (t) => {
   const root = makeRoot(t, 'digits');
@@ -587,6 +627,8 @@ test('a failed store row from before the current retry attempt keeps the continu
   const status = runStatus(fix);
   assert.equal(status.status, 'running', JSON.stringify(status));
   assert.equal(status.error, null);
+  // The row is 18 min old; the retry 30 s. The watcher ages the session from the retry.
+  assert.ok(status.liveness.ageMs < 5 * 60_000, JSON.stringify(status.liveness));
   const sync = runStatus(fix, ['sync', '--dry-run']);
   assert.equal(sync.changes, 0, JSON.stringify(sync));
 });

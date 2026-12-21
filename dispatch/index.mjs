@@ -3339,11 +3339,12 @@ function cmdStatus(flags) {
       if (sessionEntry.sessionId && entry.sessionId !== sessionEntry.sessionId) {
         setLabel(label, { sessionId: sessionEntry.sessionId });
       }
+      // A 529 retry sent into this session is activity: until the continuation
+      // writes the store row, age it from the retry rather than the old row.
+      const activityAtMs = Math.max(toTimestampMs(sessionEntry.updatedAt) ?? 0, laneErrorRetryBoundMs(entry));
       liveness = {
         updatedAt: sessionEntry.updatedAt,
-        ageMs:     sessionEntry.updatedAt
-          ? Date.now() - (typeof sessionEntry.updatedAt === 'number' ? sessionEntry.updatedAt : new Date(sessionEntry.updatedAt).getTime())
-          : null,
+        ageMs:     activityAtMs > 0 ? Date.now() - activityAtMs : null,
         sessionId: sessionEntry.sessionId,
         status:    sessionEntry.status || null,
         abortedLastRun:

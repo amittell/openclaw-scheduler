@@ -115,7 +115,7 @@ function claimRetry(name) {
     // logged before it (the 529 being retried) no longer fail the session.
     entry.retryAttemptAt = entry.updatedAt;
     saveLabels(labels);
-    return { entry, signature: JSON.stringify(entry) };
+    return { entry };
   });
 }
 
@@ -123,10 +123,16 @@ function reconcileRetry(name, claim) {
   return withLabelsLock(LABELS_PATH, () => {
     const labels = loadLabels();
     const entry = labels[name];
-    // The child CLI or another watcher may have updated this label while we
-    // dispatched. Only reconcile the exact entry this process claimed; keep
-    // every concurrent change, including terminal state and same-time writes.
-    if (!entry || JSON.stringify(entry) !== claim.signature) return false;
+    // The child CLI, a status poll or another watcher may have updated this
+    // label while we dispatched. Reconcile only while it is still the error
+    // this process claimed (same retry attempt, same error), so a terminal
+    // state, a newer error or another retry is kept; unrelated metadata such
+    // as a refreshed sessionId stays as written.
+    if (!entry
+      || entry.status !== 'error'
+      || entry.error !== claim.entry.error
+      || entry.retryCount !== claim.entry.retryCount
+      || entry.retryAttemptAt !== claim.entry.retryAttemptAt) return false;
     entry.status = 'running';
     entry.error = null;
     entry.updatedAt = new Date().toISOString();
