@@ -34,7 +34,13 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { resolveLabelsPath } from './paths.mjs';
 import { withLabelsLock } from './label-lock.mjs';
-import { classifySendFailure, isOverloadError, isSameRetryAttempt, retryAttemptIdentity } from './overload.mjs';
+import {
+  classifySendFailure,
+  isOverloadError,
+  isSameRetryAttempt,
+  retryAttemptIdentity,
+  terminalOutcomeRevision,
+} from './overload.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = process.env.HOME || homedir();
@@ -125,14 +131,17 @@ function reconcileRetry(name, claim) {
     const entry = labels[name];
     // The child CLI, a status poll or another watcher may have updated this
     // label while we dispatched. Reconcile only while it is still the error
-    // this process claimed (same retry attempt, same error), so a terminal
-    // state, a newer error or another retry is kept; unrelated metadata such
-    // as a refreshed sessionId stays as written. A replacement run (a fresh
-    // --force-retry enqueue) is a different run and is left alone too.
+    // this process claimed (same retry attempt, same error, same
+    // terminal-outcome revision), so a terminal state, a newer error (even
+    // one with the same overload text) or another retry is kept; unrelated
+    // metadata such as a refreshed sessionId stays as written. A replacement
+    // run (a fresh --force-retry enqueue) is a different run and is left
+    // alone too.
     if (!entry
       || !isSameRetryAttempt(entry, claim.attempt)
       || entry.status !== 'error'
       || entry.error !== claim.entry.error
+      || terminalOutcomeRevision(entry) !== terminalOutcomeRevision(claim.entry)
       || entry.retryCount !== claim.entry.retryCount
       || entry.retryAttemptAt !== claim.entry.retryAttemptAt) return false;
     entry.status = 'running';

@@ -32,10 +32,12 @@ import {
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
+  noteTerminalOutcome,
   postdatesRetryAttempt,
   retryAttemptBoundMs,
   retryAttemptIdentity,
   SEND_NOT_DELIVERED_EXIT_CODE,
+  terminalOutcomeRevision,
 } from '../dispatch/overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
@@ -677,6 +679,40 @@ test('a failed store row written after the current retry attempt still interrupt
   assert.equal(status.status, 'interrupted', JSON.stringify(status));
 });
 
+// For SQLite sessions `updatedAt` also moves when an old, already-ended window
+// is observed again; the projected `endedAt` is when the row became terminal.
+function endedFailedRowFixture(t, endedAtMs) {
+  return statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: () => Date.now() - 30_000,
+    storeRow: (spawnedAtMs) => ({
+      status: 'failed',
+      abortedLastRun: true,
+      updatedAt: new Date(Date.now() - 5_000).toISOString(),
+      endedAt: endedAtMs(spawnedAtMs),
+    }),
+  });
+}
+
+test('a failed store row that ended before the retry stays stale however fresh its updatedAt', { timeout: 60_000 }, (t) => {
+  const fix = endedFailedRowFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000);
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 0, JSON.stringify(sync));
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+  assert.equal(status.error, null);
+});
+
+test('a failed store row that ended after the retry still interrupts the label', { timeout: 60_000 }, (t) => {
+  const fix = endedFailedRowFixture(t, () => Date.now() - 5_000);
+  const sync = runStatus(fix, ['sync', '--dry-run']);
+  assert.equal(sync.changes, 1, JSON.stringify(sync));
+  assert.equal(sync.details[0].to, 'interrupted');
+  const status = runStatus(fix);
+  assert.equal(status.status, 'interrupted', JSON.stringify(status));
+  const label = JSON.parse(readFileSync(join(fix.dispatchState, 'labels.json'), 'utf8')).reused;
+  assert.equal(terminalOutcomeRevision(label), 1, 'the terminal write records a new outcome revision');
+});
+
 // -- 529 continuation: everything else the retried attempt left behind -------
 
 test('the retry boundary helpers date observations and identify the attempt', () => {
@@ -1078,4 +1114,64 @@ test('watcher 529 retry: a newer error or interruption recorded during the send 
       assert.equal(label.summary, patch.summary, context);
     }
   }
+});
+
+test('terminal label writes bump the outcome revision; other writes do not', () => {
+  assert.equal(terminalOutcomeRevision({}), 0);
+  assert.equal(terminalOutcomeRevision({ outcomeRevision: -2 }), 0);
+  const row = { status: 'error', error: 'FailoverError (529): upstream overloaded' };
+  noteTerminalOutcome(row);
+  assert.equal(terminalOutcomeRevision(row), 1);
+  noteTerminalOutcome(row);
+  assert.equal(terminalOutcomeRevision(row), 2, 'the same error written again is a new outcome');
+  for (const status of ['interrupted', 'done']) {
+    assert.equal(terminalOutcomeRevision(noteTerminalOutcome({ status, outcomeRevision: 4 })), 5, status);
+  }
+  assert.equal(terminalOutcomeRevision(noteTerminalOutcome({ status: 'running', outcomeRevision: 4 })), 4);
+});
+
+// The continuation fails again with the very text being retried while send
+// waits: only the outcome revision tells the new failure from the claimed one.
+const SAME_TEXT_FAILURE = {
+  status: 'error',
+  error: 'FailoverError (529): upstream overloaded',
+  summary: 'continuation failed again',
+  outcomeRevision: 1,
+};
+
+test('watcher 529 retry: a same-text failure recorded during the send is kept', { timeout: 120_000 }, (t) => {
+  for (const sendExit of [0, 1]) {
+    const fix = watcherFixture(t);
+    const before = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+    assert.equal(before.error, SAME_TEXT_FAILURE.error, 'the fixture claims the same error text');
+    const stub = writeIndexStub(fix.root, {
+      sendExit,
+      patchLabelOnSend: { labelsPath: fix.labelsPath, label: 'busy', patch: SAME_TEXT_FAILURE },
+    });
+    const result = runWatcherOnce(fix, stub.stubPath);
+    assert.equal(result.status, 0, result.stderr);
+    const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+    const context = `send exit ${sendExit}: ${JSON.stringify(label)}`;
+    assert.equal(label.status, 'error', context);
+    assert.equal(label.error, SAME_TEXT_FAILURE.error, context);
+    assert.equal(label.summary, SAME_TEXT_FAILURE.summary, context);
+  }
+});
+
+test('529 recovery: a same-text failure recorded during an unknown send is kept', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-same-text');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel(SAME_TEXT_FAILURE.error) }));
+  const stub = writeIndexStub(root, {
+    sendExit: 1,
+    patchLabelOnSend: { labelsPath, label: 'busy', patch: SAME_TEXT_FAILURE },
+  });
+
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(stub.calls().find((args) => args[0] === 'enqueue'), undefined);
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'error', JSON.stringify(label));
+  assert.equal(label.summary, SAME_TEXT_FAILURE.summary);
+  assert.equal(label.retryCount, 1);
 });

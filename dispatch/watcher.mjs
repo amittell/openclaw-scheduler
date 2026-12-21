@@ -64,8 +64,10 @@ import {
   isOverloadError,
   isRateLimitError,
   isSameRetryAttempt,
+  noteTerminalOutcome,
   retryAttemptBoundMs,
   retryAttemptIdentity,
+  terminalOutcomeRevision,
 } from './overload.mjs';
 import {
   projectOpenClawTranscriptEntries,
@@ -378,6 +380,7 @@ function rejectUnsafeWatcherMetadata(labels) {
       entry.error = reason;
       entry.summary = reason;
       entry.metadataRejectedAt = new Date().toISOString();
+      noteTerminalOutcome(entry);
       labels[name] = entry;
       process.stderr.write(`[watcher] ${reason}\n`);
       changed = true;
@@ -568,6 +571,7 @@ function attempt529Retry(label, retryCount, errorMsg) {
     updateExistingLabel(label, (entry) => {
       entry.status = 'error';
       entry.error = `max_retries_exceeded (${retryCount}x 529): ${errorMsg}`;
+      noteTerminalOutcome(entry);
     });
     notify(`🌶️ Dispatch: [${label}] hit max retries (${MAX_529_RETRIES}x 529 overload) -- giving up`);
     return { retry: false };
@@ -592,29 +596,34 @@ function attempt529Retry(label, retryCount, errorMsg) {
  * Re-enqueue a label via dispatch enqueue --mode reuse.
  * Uses the original label's message from the gateway session.
  */
-/** The run, retry attempt and label state a 529 retry claims before sending. */
+/** The run, retry attempt and label outcome a 529 retry claims before sending. */
 function claimedRetryState(entry) {
   return {
     attempt: retryAttemptIdentity(entry),
     status: entry?.status ?? null,
     error: entry?.error ?? null,
+    outcomeRevision: terminalOutcomeRevision(entry),
   };
 }
 
 /**
  * Set a label back to running after a 529 continuation was (or may have been)
  * sent. Only the state claimed before sending is reconciled: the same run and
- * retry attempt, still with the same status and error. While `send` waits, a
- * fresh `enqueue --force-retry` can prepare or spawn a replacement run, and the
- * continuation can record done, interrupted or a newer error; none of those
- * changes the attempt, and each is left as written (as 529-recovery.mjs
- * reconcileRetry does), so completion and failure paths still see it.
+ * retry attempt, still with the same status, error and terminal-outcome
+ * revision. While `send` waits, a fresh `enqueue --force-retry` can prepare or
+ * spawn a replacement run, and the continuation can record done, interrupted
+ * or a newer error (possibly with the very same overload text, which only the
+ * revision tells apart); none of those changes the attempt, and each is left
+ * as written (as 529-recovery.mjs reconcileRetry does), so completion and
+ * failure paths still see it. Metadata updates (sessionId, lastPing) do not
+ * bump the revision and still reconcile.
  */
 function markRetryDispatched(label, claim) {
   updateExistingLabel(label, (entry) => {
     if (entry.status === 'done') return false;
     if (!isSameRetryAttempt(entry, claim?.attempt)) return false;
     if ((entry.status ?? null) !== claim.status || (entry.error ?? null) !== claim.error) return false;
+    if (terminalOutcomeRevision(entry) !== claim.outcomeRevision) return false;
     entry.status = 'running';
     entry.error = null;
   });
@@ -1254,6 +1263,7 @@ function markLabelDone(label, summary) {
       if (entry.status === 'done') return false;
       entry.status = 'done';
       entry.summary = summary || entry.summary || null;
+      noteTerminalOutcome(entry);
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelDone failed: ${e.message}\n`);
@@ -1273,6 +1283,7 @@ function markLabelError(label, errorSummary) {
       entry.status = 'error';
       entry.error = errorSummary || 'failed without result';
       entry.summary = errorSummary || 'failed without result';
+      noteTerminalOutcome(entry);
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelError failed: ${e.message}\n`);
@@ -1286,6 +1297,7 @@ function markLabelInterrupted(label, summary) {
       entry.status = 'interrupted';
       entry.summary = summary || 'interrupted before clean completion';
       delete entry.error;
+      noteTerminalOutcome(entry);
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelInterrupted failed: ${e.message}\n`);

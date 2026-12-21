@@ -70,6 +70,7 @@ import { resolveDefaultDispatchModel } from './default-model.mjs';
 import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
 import {
   isOverloadError,
+  noteTerminalOutcome,
   retryAttemptBoundMs,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from './overload.mjs';
@@ -430,6 +431,7 @@ function quarantineLabelSessionMetadata(name, error) {
     current[name].error = reason;
     current[name].summary = reason;
     current[name].metadataRejectedAt = new Date().toISOString();
+    noteTerminalOutcome(current[name]);
   });
   process.stderr.write(`[${BRAND}] ${reason}\n`);
   return labels[name];
@@ -460,6 +462,9 @@ function loadValidatedLabels() {
 function setLabel(name, data) {
   const labels = mutateLabels((current) => {
     const updated = { ...current[name], ...data, updatedAt: new Date().toISOString() };
+    // A terminal status write is a new outcome even when it repeats the old
+    // values (see noteTerminalOutcome); metadata-only updates are not.
+    if (data && Object.prototype.hasOwnProperty.call(data, 'status')) noteTerminalOutcome(updated);
     assertValidLabelSessionMetadata(name, updated);
     current[name] = updated;
   });
@@ -475,6 +480,7 @@ function setLabelDone(name, data) {
       error: null,
       updatedAt: new Date().toISOString(),
     };
+    noteTerminalOutcome(updated);
     assertValidLabelSessionMetadata(name, updated);
     current[name] = updated;
   });
@@ -1638,17 +1644,30 @@ function isTerminalAbnormalSessionStatus(status) {
 }
 
 /**
- * A terminal session-store row last updated before the current 529 retry
+ * When a session-store row's terminal state was recorded, in ms: the projected
+ * `endedAt` (the SQLite window's ended_at), falling back to `updatedAt` when
+ * the row has none. For SQLite sessions `updatedAt` is the newest of the node,
+ * window and transcript times, so observing an old ended window refreshes it;
+ * it only stands in for the end time when nothing better is recorded.
+ */
+function terminalSessionEntryTimestampMs(sessionEntry) {
+  const endedAtMs = toTimestampMs(sessionEntry?.endedAt);
+  return endedAtMs !== null && endedAtMs > 0 ? endedAtMs : toTimestampMs(sessionEntry?.updatedAt);
+}
+
+/**
+ * A terminal session-store row that ended before the current 529 retry
  * attempt (see retryAttemptBoundMs) is the retried attempt's end state, not
- * the continuation's. A row without a usable updatedAt is not treated as stale.
+ * the continuation's. A row with no usable end or update time is not treated
+ * as stale.
  */
 function isStaleTerminalSessionEntry(sessionEntry, retryAttemptAtMs = 0) {
   if (!Number.isFinite(retryAttemptAtMs) || retryAttemptAtMs <= 0) return false;
   const sessionStatus =
     typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '';
   if (!TERMINAL_SESSION_STATUSES.has(sessionStatus)) return false;
-  const updatedAtMs = toTimestampMs(sessionEntry.updatedAt);
-  return updatedAtMs !== null && updatedAtMs < retryAttemptAtMs;
+  const terminalAtMs = terminalSessionEntryTimestampMs(sessionEntry);
+  return terminalAtMs !== null && terminalAtMs < retryAttemptAtMs;
 }
 
 function hasTerminalSessionStoreStatus(sessionEntry, retryAttemptAtMs = 0) {

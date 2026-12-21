@@ -156,3 +156,32 @@ export function isSameRetryAttempt(entry, identity) {
   if (!entry || !identity) return false;
   return RETRY_ATTEMPT_IDENTITY_FIELDS.every((field) => (entry[field] ?? null) === identity[field]);
 }
+
+// -- Terminal outcome revision ---------------------------------------------
+//
+// A continuation can fail again with the very same overload text while the
+// retry's `send` is still waiting, so status, error and attempt identity alone
+// cannot tell "the failure we claimed" from "a new failure". Every write of a
+// terminal label state (error, interrupted, done) bumps `outcomeRevision`;
+// metadata updates (sessionId, updatedAt, lastPing) leave it alone. A retry
+// reconciles only while the revision it claimed is unchanged.
+
+const TERMINAL_LABEL_STATUSES = Object.freeze(new Set(['error', 'interrupted', 'done']));
+
+/** The terminal-outcome revision of a label row (0 when none was recorded). */
+export function terminalOutcomeRevision(entry) {
+  const revision = entry?.outcomeRevision;
+  return Number.isInteger(revision) && revision > 0 ? revision : 0;
+}
+
+/**
+ * Bump the row's terminal-outcome revision when it now holds a terminal
+ * status. Call it from every write that sets status to error, interrupted or
+ * done, even when the new values equal the old ones. Returns the row.
+ */
+export function noteTerminalOutcome(entry) {
+  if (entry && typeof entry === 'object' && TERMINAL_LABEL_STATUSES.has(entry.status)) {
+    entry.outcomeRevision = terminalOutcomeRevision(entry) + 1;
+  }
+  return entry;
+}
