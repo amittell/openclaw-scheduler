@@ -10,6 +10,10 @@
  * the watcher's group also reaches the runner, which then kills the verify
  * group before exiting. Work the shell left running in the background when it
  * exited is killed too: once the runner exits nothing would bound it.
+ *
+ * On timeout the group gets SIGTERM and then the whole grace period to clean
+ * up, even if the shell itself dies at once; SIGKILL follows only when the
+ * grace period ends with something still running.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -65,10 +69,21 @@ child.on('error', (error) => {
   stderr = Buffer.concat([stderr, Buffer.from(String(error.message) + '\n')]);
   finish(127);
 });
+function groupGone() {
+  if (!posix) return true;
+  try {
+    process.kill(-child.pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
 const timer = setTimeout(() => {
   timedOut = true;
   signalTree('SIGTERM');
-  setTimeout(() => signalTree('SIGKILL'), graceMs).unref();
+  // Kept referenced: after the shell exits this is what ends the runner, so
+  // grandchildren handling SIGTERM get the full grace period.
+  setTimeout(() => finish(${VERIFY_TIMEOUT_EXIT_CODE}), graceMs);
 }, timeoutMs);
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(signal, () => {
@@ -77,11 +92,24 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   });
 }
 child.on('exit', (code) => {
+  if (timedOut) {
+    // The SIGTERM above may have ended the shell before its grandchildren
+    // finished cleaning up. Leave them the rest of the grace period (the
+    // escalation timer then SIGKILLs and finishes), but return as soon as the
+    // group is empty.
+    const poll = setInterval(() => {
+      if (groupGone()) finish(${VERIFY_TIMEOUT_EXIT_CODE});
+    }, 50);
+    poll.unref();
+    if (groupGone()) finish(${VERIFY_TIMEOUT_EXIT_CODE});
+    return;
+  }
   clearTimeout(timer);
-  // The shell is done; stop anything it backgrounded (SIGKILL in finish()
-  // follows for whatever ignores SIGTERM). The check's result is unaffected.
-  signalTree(timedOut ? 'SIGKILL' : 'SIGTERM');
-  const status = timedOut ? ${VERIFY_TIMEOUT_EXIT_CODE} : (code ?? 1);
+  // The shell is done before its deadline; stop anything it backgrounded
+  // (SIGKILL in finish() follows for whatever ignores SIGTERM). The check's
+  // result is unaffected.
+  signalTree('SIGTERM');
+  const status = code ?? 1;
   // A grandchild left in the background may hold the stderr pipe open: give
   // buffered output a moment, then report without waiting for it.
   child.stderr.once('close', () => finish(status));

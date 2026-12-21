@@ -120,6 +120,50 @@ test('signalling the watcher\'s process group also stops the verify-cmd group', 
   assert.equal(await waitUntilGone(pid), true, 'the verify-cmd group is killed with the watcher');
 });
 
+test('a timed-out verify-cmd gives SIGTERM handlers the grace period after the shell exits', { ...posixOnly, timeout: 30_000 }, (t) => {
+  const root = makeRoot(t, 'grace');
+  const ready = join(root, 'ready');
+  const cleaned = join(root, 'cleaned');
+  const script = join(root, 'cleanup.cjs');
+  // Takes 400ms to clean up after SIGTERM; the shell itself dies on SIGTERM
+  // at once, so only the grace period lets this finish.
+  writeFileSync(script, [
+    "const { writeFileSync } = require('node:fs');",
+    'const [ready, cleaned] = process.argv.slice(2);',
+    "process.on('SIGTERM', () => setTimeout(() => { writeFileSync(cleaned, 'ok'); process.exit(0); }, 400));",
+    "writeFileSync(ready, 'ok');",
+    'setInterval(() => {}, 1000);',
+  ].join('\n'));
+  const started = Date.now();
+  const result = runVerifyCommand(
+    `'${process.execPath}' '${script}' '${ready}' '${cleaned}' & wait`,
+    { timeoutMs: 1500, graceMs: 8000 },
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(existsSync(ready), true, 'the grandchild was running before the deadline');
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(existsSync(cleaned), true, 'the grandchild finished its SIGTERM cleanup before any SIGKILL');
+  // Generous: an orphan stays in the group as a zombie until init reaps it.
+  assert.ok(elapsed < 1500 + 6000, `returns once the group is empty, not at the end of the grace period (${elapsed}ms)`);
+});
+
+test('a timed-out verify-cmd grandchild that ignores SIGTERM is killed when the grace period ends', { ...posixOnly, timeout: 30_000 }, async (t) => {
+  const root = makeRoot(t, 'grace-kill');
+  const pidFile = join(root, 'grandchild.pid');
+  const started = Date.now();
+  const result = runVerifyCommand(
+    `(trap '' TERM; exec sleep 30) & echo $! > '${pidFile}'; wait`,
+    { timeoutMs: 500, graceMs: 700 },
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(result.timedOut, true);
+  assert.ok(elapsed >= 500 + 600, `SIGKILL waits for the grace period (${elapsed}ms)`);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  assert.equal(await waitUntilGone(pid), true, 'the SIGTERM-ignoring grandchild must not outlive the grace period');
+});
+
 // -- review D7: keyed session read and bounded transcript tail ---------------
 
 const KEY_A = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
