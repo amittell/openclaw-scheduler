@@ -815,6 +815,20 @@ function failAttributedSpawnRequired({ method, routeFlag, error }) {
 const LANE_ERROR_SPAWN_SLACK_MS = 30_000;
 
 /**
+ * When a 529 retry sent a continuation into the same session, the 529 that
+ * triggered it is still in the log under that sessionKey and after spawnedAt.
+ * Both retry paths record `retryAttemptAt` before sending; lane errors older
+ * than it belong to the previous attempt. A value left from before this run's
+ * spawn (a fresh fallback, or an older run) is ignored.
+ */
+function laneErrorRetryBoundMs(entry) {
+  const attemptMs = toTimestampMs(entry?.retryAttemptAt);
+  const spawnedMs = toTimestampMs(entry?.spawnedAt);
+  if (!attemptMs || (spawnedMs && attemptMs <= spawnedMs)) return 0;
+  return attemptMs;
+}
+
+/**
  * Check the gateway error log for the most recent diagnostic lane task error
  * matching a specific session key.
  *
@@ -822,17 +836,21 @@ const LANE_ERROR_SPAWN_SLACK_MS = 30_000;
  * that reference the session key and returns the newest error line. With
  * spawnedAtMs, timestamped lines older than this run (less a small slack) are
  * ignored, so a reused sessionKey is not failed by the previous run's error.
+ * With retryAttemptAtMs, lines older than the current 529 retry attempt are
+ * ignored too, so the error that triggered the retry is not counted again.
  *
  * @param {string} sessionKey - The session key to check
  * @param {number} [spawnedAtMs=0] - When this run started (0 = unknown, no bound)
+ * @param {number} [retryAttemptAtMs=0] - When the current retry was sent (0 = none)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function getGatewayLaneTaskError(sessionKey, spawnedAtMs = 0) {
+function getGatewayLaneTaskError(sessionKey, spawnedAtMs = 0, retryAttemptAtMs = 0) {
   try {
     const logPath = resolveOpenClawGatewayErrLogPath({ env: process.env, homeDir: HOME_DIR });
-    const notBeforeMs = Number.isFinite(spawnedAtMs) && spawnedAtMs > 0
-      ? spawnedAtMs - LANE_ERROR_SPAWN_SLACK_MS
-      : null;
+    const bounds = [];
+    if (Number.isFinite(spawnedAtMs) && spawnedAtMs > 0) bounds.push(spawnedAtMs - LANE_ERROR_SPAWN_SLACK_MS);
+    if (Number.isFinite(retryAttemptAtMs) && retryAttemptAtMs > 0) bounds.push(retryAttemptAtMs);
+    const notBeforeMs = bounds.length ? Math.max(...bounds) : null;
     if (!existsSync(logPath)) return { found: false, error: null, timestamp: null };
 
     // Read last 512KB of the log (sufficient for recent errors)
@@ -876,10 +894,11 @@ function getGatewayLaneTaskError(sessionKey, spawnedAtMs = 0) {
  *
  * @param {string} sessionKey - The session key to check
  * @param {number} [spawnedAtMs=0] - When this run started (see getGatewayLaneTaskError)
+ * @param {number} [retryAttemptAtMs=0] - When the current retry was sent (see getGatewayLaneTaskError)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function check529InGatewayLog(sessionKey, spawnedAtMs = 0) {
-  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs);
+function check529InGatewayLog(sessionKey, spawnedAtMs = 0, retryAttemptAtMs = 0) {
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs, retryAttemptAtMs);
   if (!laneError.found || !laneError.error) return { found: false, error: null, timestamp: null };
   if (!isOverloadError(laneError.error)) return { found: false, error: null, timestamp: null };
 
@@ -967,7 +986,7 @@ function inspectSessionActivitySignal(sessionKey, sessionsStore) {
   };
 }
 
-function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, startupGraceMs) {
+function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, startupGraceMs, retryAttemptAtMs = 0) {
   if (!sessionKey || !sessionsStore?.[sessionKey]) {
     return { shouldResolve: false, reason: null, errorMsg: null };
   }
@@ -977,7 +996,7 @@ function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, 
     return { shouldResolve: false, reason: null, errorMsg: null };
   }
 
-  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs);
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs, retryAttemptAtMs);
   if (laneError.found && laneError.error) {
     return {
       shouldResolve: true,
@@ -1370,12 +1389,13 @@ function checkSessionTurnAborted(labelEntry, sessionsStore) {
  *                                                Pass false to get a distinct "spawn likely failed"
  *                                                reason instead of "session not found in sessions store".
  * @param {number}      [spawnedAtMs=0]  - Timestamp (ms) when the session was spawned (0 = unknown)
+ * @param {number}      [retryAttemptAtMs=0] - When the current 529 retry was sent (0 = none)
  * @returns {{ shouldResolve: boolean, reason: string, lastActivity: number|null, is529?: boolean, errorMsg?: string }}
  */
-function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0) {
+function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0, retryAttemptAtMs = 0) {
   // 0. Check gateway error log for 529/overload errors FIRST.
   //    If we find a 529, we should resolve as error, not done.
-  const logCheck = check529InGatewayLog(sessionKey, spawnedAtMs);
+  const logCheck = check529InGatewayLog(sessionKey, spawnedAtMs, retryAttemptAtMs);
 
   if (sessionsStore === null) {
     // Store unavailable -- safe default is to NOT auto-resolve
@@ -3188,6 +3208,7 @@ function cmdStatus(flags) {
           sessionsStore,
           spawnedAtMs,
           STARTUP_GRACE_MS,
+          laneErrorRetryBoundMs(entry),
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
@@ -3237,7 +3258,7 @@ function cmdStatus(flags) {
         if (hasTerminalSessionStoreStatus(sessionEntry)) {
           // A gateway-recorded terminal status should win immediately, even if
           // the watcher heartbeat is still fresh from just before the abort.
-          check = checkSessionDone(entry.sessionKey, sessionsStore, idleThresholdMs, true, spawnedAtMs);
+          check = checkSessionDone(entry.sessionKey, sessionsStore, idleThresholdMs, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
         } else if (ageMs < STARTUP_GRACE_MS) {
           // Within startup grace -- never auto-resolve
           check = { shouldResolve: false };
@@ -3249,13 +3270,13 @@ function cmdStatus(flags) {
           } else {
             // Ping stale OR past hard ceiling: fall through to session store check
             const thresh = ageMs >= hardCeilingMs ? livenessPolicy.hardTimeoutIdleMs : idleThresholdMs;
-            check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs);
+            check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
           }
         } else {
           // No lastPing -- backward compat (sessions dispatched before heartbeat feature).
           // Use idleThresholdMs (job-aware) instead of the old hardcoded 10 min.
           const thresh = ageMs >= hardCeilingMs ? livenessPolicy.hardTimeoutIdleMs : idleThresholdMs;
-          check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs);
+          check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
         }
 
         if (check.shouldResolve) {
@@ -3431,7 +3452,7 @@ async function cmdStuck(flags) {
 
     // -- Check sessions store state before alerting -----------
     const stuckSessionsStore = getSessionsStoreForEntry(entry);
-    const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt);
+    const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt, laneErrorRetryBoundMs(entry));
 
     if (check.shouldResolve) {
       // Gateway says this session is done -- auto-mark and skip alert
@@ -3565,6 +3586,7 @@ function cmdSync(flags) {
           syncStore,
           spawnedAtMs,
           STARTUP_GRACE_MS_SYNC,
+          laneErrorRetryBoundMs(entry),
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
@@ -3609,7 +3631,7 @@ function cmdSync(flags) {
     const sessionEntry = syncStore?.[entry.sessionKey];
 
     if (hasTerminalSessionStoreStatus(sessionEntry)) {
-      const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs);
+      const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
       if (!check.shouldResolve) continue;
       const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
       changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
@@ -3647,7 +3669,7 @@ function cmdSync(flags) {
     }
 
     const syncThresh = elapsedMs >= hardCeilingMsSync ? syncPolicy.hardTimeoutIdleMs : idleThresholdMsSync;
-    const check = checkSessionDone(entry.sessionKey, syncStore, syncThresh, true, spawnedAtMs);
+    const check = checkSessionDone(entry.sessionKey, syncStore, syncThresh, true, spawnedAtMs, laneErrorRetryBoundMs(entry));
 
     if (check.shouldResolve) {
       const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';

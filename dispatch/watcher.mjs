@@ -609,6 +609,17 @@ function respawnSession(label) {
     // is preserved and we send a continuation message.
     const continuationMsg = `[Auto-retry after 529 overload] Please continue your previous task. Pick up where you left off.`;
 
+    // Attempt boundary, recorded before sending: `status` ignores lane errors
+    // logged before it, so the 529 being retried cannot fail the continuation.
+    // A failure to record it must not be mistaken for a failed send below.
+    try {
+      updateExistingLabel(label, (current) => {
+        current.retryAttemptAt = new Date().toISOString();
+      });
+    } catch (markErr) {
+      process.stderr.write(`[watcher] could not record the retry attempt for [${label}]: ${markErr.message}\n`);
+    }
+
     // Scheduler-originated retries keep the Gateway route explicitly. If this
     // process ever inherits an OpenClaw agent-shell marker, the CLI refusal
     // fails the retry here instead of leaving an awaiting-spawn row no agent
@@ -2571,7 +2582,7 @@ for (const round of steerRounds) {
   if (round.msg && steerSessionKey) {
     process.stderr.write(`[watcher] steering ${label}: "${round.msg.slice(0, 60)}..."\n`);
     if (!steerSession(steerSessionKey, round.msg)) {
-      process.stderr.write(`[watcher] steer for ${label} was not delivered\n`);
+      process.stderr.write(`[watcher] steer for ${label} was not confirmed; the gateway may still have accepted it\n`);
     }
   }
   await sleep(round.waitMs);

@@ -111,6 +111,9 @@ function claimRetry(name) {
     if (reason) return { reason };
     entry.retryCount = (entry.retryCount || 0) + 1;
     entry.updatedAt = new Date().toISOString();
+    // Attempt boundary, recorded before the continuation is sent: lane errors
+    // logged before it (the 529 being retried) no longer fail the session.
+    entry.retryAttemptAt = entry.updatedAt;
     saveLabels(labels);
     return { entry, signature: JSON.stringify(entry) };
   });

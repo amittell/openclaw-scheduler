@@ -195,6 +195,7 @@ for (const [name, sendExit, expectFresh] of [
     const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
     assert.equal(label.retryCount, 1, 'the attempt is charged either way');
     assert.equal(label.status, 'running');
+    assert.ok(Number.isFinite(Date.parse(label.retryAttemptAt)), 'the attempt boundary is recorded before sending');
   });
 }
 
@@ -307,6 +308,8 @@ test('watcher 529 retry: an unknown send outcome keeps the session and starts no
   const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
   assert.equal(label.status, 'running');
   assert.equal(label.sessionKey, SESSION_KEY);
+  assert.ok(Date.parse(label.retryAttemptAt) > Date.parse(label.spawnedAt),
+    'the attempt boundary is recorded before sending');
 });
 
 test('watcher 529 retry: an unknown send outcome keeps a completion recorded meanwhile', { timeout: 60_000 }, (t) => {
@@ -456,7 +459,7 @@ test('gateway token and error log follow a relocated OpenClaw state dir', (t) =>
   );
 });
 
-function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false } = {}) {
+function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false, retryAttemptAtMs = null } = {}) {
   const root = makeRoot(t, 'lane');
   const stateDir = join(root, 'openclaw-state');
   const dispatchState = join(root, 'dispatch-state');
@@ -483,6 +486,7 @@ function statusFixture(t, logLineAtMs, { alsoInDefaultHome = false } = {}) {
       mode: 'reuse',
       spawnedAt: new Date(spawnedAtMs).toISOString(),
       timeoutSeconds: 600,
+      ...(retryAttemptAtMs ? { retryAttemptAt: new Date(retryAttemptAtMs(spawnedAtMs)).toISOString() } : {}),
     },
   }));
   const logLine = `${new Date(logLineAtMs(spawnedAtMs)).toISOString()} [diagnostic] lane task error ` +
@@ -528,4 +532,34 @@ test('a lane 529 logged before this run started is ignored', { timeout: 60_000 }
   const status = runStatus(fix);
   assert.equal(status.status, 'running', JSON.stringify(status));
   assert.equal(status.error, null);
+});
+
+// -- 529 continuation: the retried error is not counted again ---------------
+
+test('a lane 529 from before the current retry attempt does not fail the continuation', { timeout: 60_000 }, (t) => {
+  // The 529 that triggered the retry: after spawnedAt, before the retry was sent.
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 2 * 60_000, {
+    retryAttemptAtMs: (spawnedAtMs) => spawnedAtMs + 8 * 60_000,
+  });
+  const status = runStatus(fix);
+  assert.equal(status.status, 'running', JSON.stringify(status));
+  assert.equal(status.error, null);
+});
+
+test('a lane 529 after the current retry attempt still fails the continuation', { timeout: 60_000 }, (t) => {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 10 * 60_000, {
+    retryAttemptAtMs: (spawnedAtMs) => spawnedAtMs + 8 * 60_000,
+  });
+  const status = runStatus(fix);
+  assert.equal(status.status, 'error');
+  assert.match(status.error, /529/);
+});
+
+test('a retry attempt recorded before this run spawned does not narrow the bound', { timeout: 60_000 }, (t) => {
+  const fix = statusFixture(t, (spawnedAtMs) => spawnedAtMs + 60_000, {
+    retryAttemptAtMs: (spawnedAtMs) => spawnedAtMs - 60 * 60_000,
+  });
+  const status = runStatus(fix);
+  assert.equal(status.status, 'error');
+  assert.match(status.error, /529/);
 });
