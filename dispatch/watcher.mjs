@@ -583,6 +583,8 @@ function scheduleInterruptRedispatch(label, inspected, retryCount, newRetryCount
     });
   } catch (err) {
     process.stderr.write(`[watcher] could not schedule the interrupted redispatch for [${label}]: ${err.message}\n`);
+    // The mutator ran, but nothing reached disk.
+    return false;
   }
   return scheduled;
 }
@@ -972,10 +974,16 @@ function respawnAfterGwRestart(label) {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    // enqueue sets the label to 'running' with a new sessionKey -- also reset error field
-    updateExistingLabel(label, (entry) => {
-      entry.error = null;
-    });
+    // enqueue sets the label to 'running' with a new sessionKey -- also reset
+    // error field. Best-effort: the fresh session is already enqueued, so a
+    // failed save here must not be reported as a failed respawn.
+    try {
+      updateExistingLabel(label, (entry) => {
+        entry.error = null;
+      });
+    } catch (resetErr) {
+      process.stderr.write(`[watcher] could not clear the error of [${label}] after the gateway-restart respawn: ${resetErr.message}\n`);
+    }
 
     process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue after gateway restart\n`);
     return true;
@@ -1442,9 +1450,20 @@ function isSessionCleanlyFinished(sessionId, agentDir = 'main') {
   return stopReason === 'end_turn';
 }
 
+// Outcomes of the label mark helpers below. A terminal outcome is reported
+// (stdout, a failing exit code) only once the ledger holds it: MARK_RECORDED.
+// Anything else keeps the watcher monitoring (see deferTerminalOutcome).
+const MARK_RECORDED = 'recorded';
+// Another retry path holds a live 529 claim on the row: nothing was written,
+// and the continuation it is sending is still to be reconciled.
+const MARK_BLOCKED = 'blocked';
+// The ledger could not be saved: nothing reached disk.
+const MARK_FAILED = 'failed';
+
 /**
- * Update labels.json to mark the watched label as done (best-effort, atomic write).
+ * Update labels.json to mark the watched label as done (atomic write).
  * Called before exit to ensure labels.json is reconciled even if sync fails.
+ * Returns MARK_RECORDED, or MARK_FAILED when the write did not reach disk.
  */
 function markLabelDone(label, summary) {
   try {
@@ -1456,7 +1475,9 @@ function markLabelDone(label, summary) {
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelDone failed: ${e.message}\n`);
+    return MARK_FAILED;
   }
+  return MARK_RECORDED;
 }
 
 /**
@@ -1488,15 +1509,24 @@ function claimedByAnotherRetry(label, entry) {
  * bump the outcome revision and invalidate a live 529 retry claim without any
  * new failure, so the sender could not reconcile its continuation. For the
  * same reason a row another retry path claimed is left alone (see
- * claimedByAnotherRetry).
+ * claimedByAnotherRetry), even one that already reads as this error.
+ *
+ * Returns MARK_RECORDED when the ledger holds a terminal outcome for the label
+ * (written now, already recorded, or done), MARK_BLOCKED when another retry
+ * path holds a live claim on it, and MARK_FAILED when the write did not reach
+ * disk. Only MARK_RECORDED may be reported as terminal.
  */
 function markLabelError(label, errorSummary) {
   const error = errorSummary || 'failed without result';
+  let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
       if (recordsTerminalOutcome(entry, 'error', { error })) return false;
-      if (claimedByAnotherRetry(label, entry)) return false;
       entry.status = 'error';
       entry.error = error;
       entry.summary = error;
@@ -1504,17 +1534,24 @@ function markLabelError(label, errorSummary) {
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelError failed: ${e.message}\n`);
+    return MARK_FAILED;
   }
+  return outcome;
 }
 
+/** As markLabelError, for an interrupted outcome; returns the same outcomes. */
 function markLabelInterrupted(label, summary) {
   const interruptedSummary = summary || 'interrupted before clean completion';
+  let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') return false;
+      if (claimedByAnotherRetry(label, entry)) {
+        outcome = MARK_BLOCKED;
+        return false;
+      }
       // Already recorded: no new outcome (see markLabelError).
       if (recordsTerminalOutcome(entry, 'interrupted', { summary: interruptedSummary, error: null })) return false;
-      if (claimedByAnotherRetry(label, entry)) return false;
       entry.status = 'interrupted';
       entry.summary = interruptedSummary;
       delete entry.error;
@@ -1522,7 +1559,34 @@ function markLabelInterrupted(label, summary) {
     });
   } catch (e) {
     process.stderr.write(`[watcher] markLabelInterrupted failed: ${e.message}\n`);
+    return MARK_FAILED;
   }
+  return outcome;
+}
+
+// How a terminal outcome that was not recorded is deferred. 'exit' (once
+// mode, and everywhere outside the polling loop) ends the run as a pending
+// tick: empty stdout, WATCHER_PENDING on stderr, exit 0, so the completion
+// watcher job is not finalized while the label is still being retried or its
+// write is still to land. 'return' (inside the polling loop) hands control
+// back to the loop, which polls again.
+let terminalDeferral = 'exit';
+
+/**
+ * Keep monitoring instead of reporting a terminal outcome the ledger does not
+ * hold (`markOutcome` is MARK_BLOCKED or MARK_FAILED). Exits as pending, or,
+ * inside the polling loop, returns false for the caller to poll again.
+ */
+function deferTerminalOutcome(label, markOutcome) {
+  const reason = markOutcome === MARK_BLOCKED
+    ? 'another 529 retry holds the label; terminal outcome not recorded'
+    : 'terminal outcome could not be saved to labels.json';
+  if (terminalDeferral === 'return') {
+    process.stderr.write(`[watcher] [${label}] ${reason}; not reporting it\n`);
+    return false;
+  }
+  markWatcherPending(label, reason);
+  return false;
 }
 
 function getLabelEntry(label) {
@@ -1561,6 +1625,11 @@ let exitZeroOnTerminal = false;
  * If the label has a verifyCmd stored, it is run first.
  * If the verify command exits non-zero, the job is marked as error and
  * an alert is written to stdout (delivery target receives the failure notice).
+ *
+ * Every outcome is reported only once the ledger holds it: when the done or
+ * error mark is blocked by another retry path's live claim or is not saved,
+ * nothing is reported (see deferTerminalOutcome); inside the polling loop it
+ * then returns false and the loop polls again. It never returns otherwise.
  */
 function deliverResult(label, lastReply, fallbackSummary, completionPayload = null) {
   // -- verify-cmd check -----------------------------------------------------
@@ -1570,7 +1639,8 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
   const verify = runVerifyCmd(label, entry);
   if (verify.configured && !verify.ok) {
     const errMsg = `verify-cmd failed: ${verify.message || 'non-zero exit'}`;
-    markLabelError(label, errMsg);
+    const verifyMark = markLabelError(label, errMsg);
+    if (verifyMark !== MARK_RECORDED) return deferTerminalOutcome(label, verifyMark);
     // Output failure notice -- scheduler delivers this to the delivery target
     process.stdout.write(
       `🌶️ *dispatch* [${label}] ⚠️ VERIFICATION FAILED\n\n` +
@@ -1599,7 +1669,8 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
     fallbackSummary,
     runId: labelCompletionIdentity(label, entry).runId,
   });
-  markLabelDone(label, completion.summary);
+  const doneMark = markLabelDone(label, completion.summary);
+  if (doneMark !== MARK_RECORDED) return deferTerminalOutcome(label, doneMark);
 
   if (completion.deliveryText) {
     const claimEntry = getLabelEntry(label);
@@ -1688,7 +1759,8 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
 
   const failureSummary = 'completed without a clean user-facing completion';
   process.stderr.write(`[watcher] [${label}] completion delivery suppressed (no meaningful reply or summary)\n`);
-  markLabelError(label, failureSummary);
+  const failureMark = markLabelError(label, failureSummary);
+  if (failureMark !== MARK_RECORDED) return deferTerminalOutcome(label, failureMark);
   const failedEntry = getLabelEntry(label);
   const failedIdentity = labelCompletionIdentity(label, failedEntry);
   recordCompletionDeliveryDebt({
@@ -1800,7 +1872,8 @@ function emitInterruptedOutcome(label, summary, result = null) {
         verify_cmd: entry.verifyCmd,
       },
     });
-    deliverResult(
+    // Returns only when the outcome was not recorded (polling loop).
+    return deliverResult(
       label,
       recoveredReply,
       'completed after interrupted session; verify-cmd passed',
@@ -1859,7 +1932,7 @@ function emitInterruptedOutcome(label, summary, result = null) {
       // stays terminal and check-ins report an interrupted run even though a
       // redispatch is scheduled. (Copilot r4084521899.)
       if (!scheduleInterruptRedispatch(label, inspected, interruptDecision.retryCount, interruptDecision.newRetryCount, interruptDecision.delayMs)) {
-        markWatcherPending(label, 'interrupted redispatch not scheduled: label changed since it was read');
+        markWatcherPending(label, 'interrupted redispatch not scheduled: label changed since it was read, or the write failed');
       }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch ${interruptDecision.newRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
@@ -1893,7 +1966,7 @@ function emitInterruptedOutcome(label, summary, result = null) {
       // the first-tick branch; production auto-resolve persists 'interrupted'
       // before this watcher runs). (Copilot r4084521899.)
       if (!scheduleInterruptRedispatch(label, inspected, failedRetryCount, nextRetryCount, nextDelayMs)) {
-        markWatcherPending(label, 'interrupted redispatch failed, and the label changed during the attempt; leaving it as it is');
+        markWatcherPending(label, 'interrupted redispatch failed, and its retry was not scheduled (the label changed or the write failed); leaving it as it is');
       }
       process.stderr.write(
         `[watcher] [${label}] interrupted redispatch failed -- retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} ` +
@@ -1902,7 +1975,8 @@ function emitInterruptedOutcome(label, summary, result = null) {
       markWatcherPending(label, `interrupted redispatch failed; retry ${nextRetryCount}/${MAX_INTERRUPT_RETRIES} scheduled in ${nextDelayMs / 1000}s`);
     }
     const exhaustedSummary = artifactSummary || summary || 'interrupted: session went idle without calling done';
-    markLabelInterrupted(label, exhaustedSummary);
+    const exhaustedMark = markLabelInterrupted(label, exhaustedSummary);
+    if (exhaustedMark !== MARK_RECORDED) return deferTerminalOutcome(label, exhaustedMark);
     process.stdout.write(
       `⚠️ dispatch [${label}] interrupted -- re-dispatch failed and retry budget exhausted\n` +
       `Summary: ${exhaustedSummary}\n`
@@ -1913,11 +1987,10 @@ function emitInterruptedOutcome(label, summary, result = null) {
   // Budget exhausted (or redispatch disabled). An artifact-interrupt is an
   // "interrupted" state (the work is on disk, the transcript is readable), so
   // preserve the artifact summary; a plain idle is an "error".
-  if (artifactSummary) {
-    markLabelInterrupted(label, artifactSummary);
-  } else {
-    markLabelError(label, summary || 'interrupted: session went idle without calling done');
-  }
+  const finalMark = artifactSummary
+    ? markLabelInterrupted(label, artifactSummary)
+    : markLabelError(label, summary || 'interrupted: session went idle without calling done');
+  if (finalMark !== MARK_RECORDED) return deferTerminalOutcome(label, finalMark);
   process.stdout.write(
     `⚠️ dispatch [${label}] session went idle before completing -- work may be incomplete` +
     `${formatDiagnosticSnippet(result?.diagnosticReply || result?.lastReply || null)}\n`
@@ -1925,7 +1998,13 @@ function emitInterruptedOutcome(label, summary, result = null) {
   process.exit(exitZeroOnTerminal ? 0 : 1);
 }
 
-function emitTimeoutOutcome(label, message, result = null) {
+/**
+ * Report a timeout, recorded as `markOutcome` (markLabelError's result). Only
+ * called after the polling loop: an outcome the ledger does not hold exits as
+ * pending instead (see deferTerminalOutcome).
+ */
+function emitTimeoutOutcome(label, markOutcome, message, result = null) {
+  if (markOutcome !== MARK_RECORDED) deferTerminalOutcome(label, markOutcome);
   process.stdout.write(`${message}${formatDiagnosticSnippet(result?.diagnosticReply || result?.lastReply || null)}\n`);
   process.exit(exitZeroOnTerminal ? 0 : 1);
 }
@@ -2029,7 +2108,9 @@ function clearWatcherRetryAfter(label) {
  * the row is still that claimed attempt: a row that completed, failed anew or
  * was taken by a replacement run meanwhile (a fallback enqueue that reserved
  * its spawn before failing) keeps what it holds. Drops this watcher's claim
- * with it. Returns true when the failure was written.
+ * with it. Returns true only when the failure was written and saved: when the
+ * save fails, nothing reached disk (the claim is still live), so the caller
+ * stays pending and a later tick recovers.
  */
 function recordRetrySendFailed(label, claim, error) {
   let written = false;
@@ -2045,6 +2126,7 @@ function recordRetrySendFailed(label, claim, error) {
     });
   } catch (err) {
     process.stderr.write(`[watcher] could not record the failed 529 retry for [${label}]: ${err.message}\n`);
+    return false;
   }
   return written;
 }
@@ -2106,7 +2188,7 @@ function handleOnce529(label, errorMsg) {
   }
 
   if (!recordRetrySendFailed(label, claim, `529 retry failed -- could not respawn session: ${errorMsg}`)) {
-    markWatcherPending(label, '529 retry failed, but the label changed during the attempt; leaving it as it is');
+    markWatcherPending(label, '529 retry failed, but its failure was not recorded (the label changed or the write failed); leaving it as it is');
   }
   process.stdout.write(
     `🌶️ *dispatch* [${label}] 529 retry failed -- could not respawn session\n` +
@@ -2180,7 +2262,10 @@ function runOnceAndExit() {
     }
 
     const summary = status.error || status.summary || `terminal failure (${status.status || 'unknown'})`;
-    markLabelError(label, summary);
+    // Reported only once recorded: a retry another path claimed after the
+    // status read, or a failed save, keeps this job pending.
+    const failureMark = markLabelError(label, summary);
+    if (failureMark !== MARK_RECORDED) deferTerminalOutcome(label, failureMark);
     process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
     process.exit(0);
   }
@@ -2238,7 +2323,8 @@ function runOnceAndExit() {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason);
+        if (stallMark !== MARK_RECORDED) deferTerminalOutcome(label, stallMark);
         process.stdout.write(
           `❌ *dispatch* [${label}] failed\n` +
           `Summary: ${stallReason}\n`
@@ -2303,21 +2389,24 @@ process.on('SIGTERM', () => {
     if (result?.completion) lastKnownCompletion = result.completion;
   } catch {}
 
+  // An outcome that is not recorded (another retry path claimed the label, or
+  // the save failed) is not reported: the label is handed off below instead.
+  terminalDeferral = 'return';
   if (latestStatus?.status === 'done') {
+    // Returns only when the done outcome was not recorded.
     deliverResult(label, lastKnownReply, latestStatus.summary || null, lastKnownCompletion || latestStatus?.completion || null);
-  }
-
-  if (latestStatus?.status === 'interrupted') {
-    markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done');
-    process.exit(1);
-  }
-
-  if (latestStatus?.status && latestStatus.status !== 'running' && latestStatus.status !== 'awaiting-spawn') {
+  } else if (latestStatus?.status === 'interrupted') {
+    if (markLabelError(label, latestStatus.summary || 'interrupted: session went idle without calling done') === MARK_RECORDED) {
+      process.exit(1);
+    }
+  } else if (latestStatus?.status && latestStatus.status !== 'running' && latestStatus.status !== 'awaiting-spawn') {
     const summary = latestStatus.error || latestStatus.summary || `terminal failure (${latestStatus.status})`;
-    markLabelError(label, summary);
-    process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
-    process.exit(1);
+    if (markLabelError(label, summary) === MARK_RECORDED) {
+      process.stdout.write(`🌶️ *dispatch* [${label}] failed\nSummary: ${summary}\n`);
+      process.exit(1);
+    }
   }
+  terminalDeferral = 'exit';
 
   const handoff = dispatch('watcher-handoff', ['--label', label, '--reason', 'sigterm']);
   if (handoff?.ok && (handoff.scheduled || handoff.reason === 'label already terminal' || handoff.reason === 'delivery disabled for this label')) {
@@ -2326,7 +2415,8 @@ process.on('SIGTERM', () => {
   }
 
   const failureSummary = 'interrupted by watcher timeout (handoff failed)';
-  markLabelError(label, failureSummary);
+  const handoffFailureMark = markLabelError(label, failureSummary);
+  if (handoffFailureMark !== MARK_RECORDED) deferTerminalOutcome(label, handoffFailureMark);
   process.stdout.write(`⚠️ dispatch [${label}] watcher interrupted and handoff failed\nSummary: ${failureSummary}\n`);
   process.exit(1);
 });
@@ -2363,6 +2453,9 @@ function tryExtendDeadline(reason) {
 // completions (session appeared, ran, then cleaned up).
 let sessionEverFound = false;
 
+// Inside the loop, a terminal outcome that is not recorded is not reported:
+// the loop polls again (see deferTerminalOutcome).
+terminalDeferral = 'return';
 while (Date.now() < deadline) {
   const status = dispatch('status', ['--label', label]);
 
@@ -2476,7 +2569,7 @@ while (Date.now() < deadline) {
       // Wait with backoff then respawn
       await sleep(retryResult.delayMs);
 
-      const { outcome } = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
+      const { outcome, claim } = respawnSession(label, retryState, { retryCount: retryResult.newRetryCount });
       if (outcome === 'dispatched') {
         // Session respawned -- reset consecutive failures for the fresh session
         consecutiveFailures = 0;
@@ -2490,7 +2583,15 @@ while (Date.now() < deadline) {
         await sleep(pollS * 1000);
         continue;
       } else {
-        // Respawn failed -- deliver error
+        // Respawn failed -- record it (dropping this watcher's claim) and
+        // deliver the error. A label that changed during the attempt, or a
+        // record that was not saved, is not reported: the next poll sees the
+        // label as it is.
+        if (!recordRetrySendFailed(label, claim, `529 retry failed -- could not respawn session: ${errorMsg}`)) {
+          process.stderr.write(`[watcher] [${label}] 529 retry failed, but its failure was not recorded; polling again\n`);
+          await sleep(pollS * 1000);
+          continue;
+        }
         process.stdout.write(
           `🌶️ *dispatch* [${label}] 529 retry failed -- could not respawn session\n` +
           `Error: ${errorMsg}\n`
@@ -2521,7 +2622,12 @@ while (Date.now() < deadline) {
         `[dispatch] SPAWN FAILURE: session ${status.sessionKey || '(unknown)'} never appeared ` +
         `in gateway -- spawn likely failed (auth timeout, quota, or gateway error). Label: ${label}`;
       process.stderr.write(spawnErrMsg + '\n');
-      markLabelError(label, `spawn-failure: session never appeared in gateway`);
+      const spawnMark = markLabelError(label, `spawn-failure: session never appeared in gateway`);
+      if (spawnMark !== MARK_RECORDED) {
+        deferTerminalOutcome(label, spawnMark);
+        await sleep(pollS * 1000);
+        continue;
+      }
       process.stdout.write(
         `🌶️ *dispatch* [${label}] SPAWN FAILURE: session never appeared in gateway -- ` +
         `spawn likely failed (auth timeout, quota, or gateway error)\n`
@@ -2545,8 +2651,13 @@ while (Date.now() < deadline) {
         // No result captured -- session was killed before completing
         const retryCount = getGwRestartRetryCount(label);
         if (retryCount >= MAX_GW_RESTART_RETRIES) {
-          markLabelError(label,
+          const gwMaxMark = markLabelError(label,
             `gateway-restart-kill: max retries exceeded (${retryCount}x -- ${status.summary})`);
+          if (gwMaxMark !== MARK_RECORDED) {
+            deferTerminalOutcome(label, gwMaxMark);
+            await sleep(pollS * 1000);
+            continue;
+          }
           notify(`🌶️ Dispatch: [${label}] gateway-restart-kill: max retries exceeded (${MAX_GW_RESTART_RETRIES}x)`);
           process.stdout.write(
             `🌶️ *dispatch* [${label}] failed: session killed by gateway restart, ` +
@@ -2572,8 +2683,13 @@ while (Date.now() < deadline) {
           await sleep(pollS * 1000);
           continue;
         } else {
-          markLabelError(label,
+          const gwRespawnMark = markLabelError(label,
             `gateway-restart-kill: respawn failed (attempt ${newRetryCount})`);
+          if (gwRespawnMark !== MARK_RECORDED) {
+            deferTerminalOutcome(label, gwRespawnMark);
+            await sleep(pollS * 1000);
+            continue;
+          }
           process.stdout.write(
             `🌶️ *dispatch* [${label}] failed: session killed by gateway restart, respawn failed\n`
           );
@@ -2600,7 +2716,11 @@ while (Date.now() < deadline) {
     // NOTE: Always resolve as 'interrupted', never 'done'. Only agent-side cmdDone may set status=done.
     if (status.status === 'interrupted') {
       const interruptedResult = dispatch('result', ['--label', label]);
-      emitInterruptedOutcome(label, status.summary, interruptedResult);
+      if (emitInterruptedOutcome(label, status.summary, interruptedResult) === false) {
+        // Returns only when the outcome was not recorded: poll again.
+        await sleep(pollS * 1000);
+        continue;
+      }
     }
 
     // Reset 529 retryCount on successful completion
@@ -2616,7 +2736,10 @@ while (Date.now() < deadline) {
         process.stderr.write(`[watcher] [${label}] completed after ${interruptRetryCount} interrupted redispatch(es), reset interruptRetryCount\n`);
       }
     }
+    // Returns only when the outcome was not recorded: poll again.
     deliverResult(label, terminalResult?.lastReply, status.summary, terminalCompletion);
+    await sleep(pollS * 1000);
+    continue;
   }
 
   // -- Path 2a: stop_reason early delivery (clean end_turn) --
@@ -2633,9 +2756,12 @@ while (Date.now() < deadline) {
       const result = dispatch('result', ['--label', label]);
       if (hasStructuredCompletion(result)) {
         deliverResult(label, result?.lastReply || terminalJsonlReply, 'completed (stop_reason=end_turn)', result?.completion || null);
-        // deliverResult exits
+      } else {
+        deliverResult(label, terminalJsonlReply, 'completed (stop_reason=end_turn)', null);
       }
-      deliverResult(label, terminalJsonlReply, 'completed (stop_reason=end_turn)', null);
+      // deliverResult exits, unless the outcome was not recorded: poll again.
+      await sleep(pollS * 1000);
+      continue;
     }
   }
 
@@ -2650,13 +2776,19 @@ while (Date.now() < deadline) {
   const idleResultCheckMs = livenessPolicy.idleProbeMs;
   const idleFailureMs = livenessPolicy.idleFailureMs;
   if (ageMs != null && ageMs >= idleResultCheckMs) {
+    // deliverResult and emitInterruptedOutcome exit, unless the outcome was
+    // not recorded: then poll again.
     const result = dispatch('result', ['--label', label]);
     if (hasStructuredCompletion(result)) {
       deliverResult(label, result?.lastReply || null, null, result?.completion || null);
+      await sleep(pollS * 1000);
+      continue;
     }
     const terminalReply = getStrictTerminalReply(result, status);
     if (terminalReply) {
       deliverResult(label, terminalReply, 'completed (stop_reason=end_turn)', null);
+      await sleep(pollS * 1000);
+      continue;
     }
 
     const turnAbortReason = getSessionTurnAbortReason(status);
@@ -2666,6 +2798,8 @@ while (Date.now() < deadline) {
         sessionKey: status.sessionKey,
         artifactEvidence: result?.artifactEvidence || getSessionArtifactEvidence(status),
       });
+      await sleep(pollS * 1000);
+      continue;
     }
 
     const stallReason = ageMs >= idleFailureMs
@@ -2675,17 +2809,25 @@ while (Date.now() < deadline) {
       const artifactEvidence = result?.artifactEvidence || getSessionArtifactEvidence(status);
       if (artifactEvidence?.found) {
         // Artifact-backed stall: route to the interrupted (redispatchable)
-        // outcome instead of error. emitInterruptedOutcome always exits.
+        // outcome instead of error. emitInterruptedOutcome exits, unless the
+        // outcome was not recorded: then poll again.
         emitInterruptedOutcome(label, stallReason, {
           ...result,
           sessionKey: status.sessionKey,
           artifactEvidence,
         });
+        await sleep(pollS * 1000);
+        continue;
       } else {
         // No artifact evidence: a genuine stall with no recoverable output.
         // Mark the label error and terminate.
         process.stderr.write(`[watcher] [${label}] ${stallReason}\n`);
-        markLabelError(label, stallReason);
+        const stallMark = markLabelError(label, stallReason);
+        if (stallMark !== MARK_RECORDED) {
+          deferTerminalOutcome(label, stallMark);
+          await sleep(pollS * 1000);
+          continue;
+        }
         process.stdout.write(
           `❌ *dispatch* [${label}] failed\n` +
           `Summary: ${stallReason}\n`
@@ -2698,6 +2840,7 @@ while (Date.now() < deadline) {
 
   await sleep(pollS * 1000);
 }
+terminalDeferral = 'exit';
 
 // Timed out -- try one last result check
 const finalResult = dispatch('result', ['--label', label]);
@@ -2788,8 +2931,8 @@ if (statusAtDeadline?.status === 'done' || baselineTokens === null) {
     if (!entry) {
       // Session truly not found -- telemetry unavailable, exit
       process.stderr.write(`[watcher] token telemetry unavailable for ${label}; session not in store\n`);
-      markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`);
-      emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry unavailable; no steer/kill attempted`, r);
+      const unavailableMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`);
+      emitTimeoutOutcome(label, unavailableMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry unavailable; no steer/kill attempted`, r);
     }
     // Session IS in store but no tokens -- mid-tool-call, fall through to activity window
     // Use updatedAt as activity signal instead of tokens
@@ -2822,9 +2965,9 @@ while (Date.now() - flatSince < FLAT_WINDOW_MS) {
     const entry = getSessionStoreEntry(tokenSessionKey);
     if (!entry) {
       process.stderr.write(`[watcher] token telemetry lost for ${label}; session gone from store\n`);
-      markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`);
+      const lostMark = markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`);
       const tokenLostResult = dispatch('result', ['--label', label]);
-      emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry lost; no steer/kill attempted`, tokenLostResult);
+      emitTimeoutOutcome(label, lostMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- token telemetry lost; no steer/kill attempted`, tokenLostResult);
     }
     // Still in store -- check if updatedAt advanced (tool call still running)
     // Normalize: updatedAt may be seconds or milliseconds depending on agent framework version
@@ -2983,13 +3126,13 @@ for (const round of steerRounds) {
         if (hasStructuredCompletion(r4)) {
           deliverResult(label, r4?.lastReply || null, st3.summary, r4?.completion || st3?.completion || null); // deliverResult calls process.exit(0)
         }
-        markLabelError(label, 'timed out -- killed after steer attempts (no result captured)');
-        emitTimeoutOutcome(label, `⏱ dispatch [${label}] killed after steer attempts -- no result captured`, r4);
+        const killedMark = markLabelError(label, 'timed out -- killed after steer attempts (no result captured)');
+        emitTimeoutOutcome(label, killedMark, `⏱ dispatch [${label}] killed after steer attempts -- no result captured`, r4);
       }
     }
   }
 }
 
-markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`);
+const timeoutMark = markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`);
 const timeoutResult = dispatch('result', ['--label', label]);
-emitTimeoutOutcome(label, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- session killed after steer attempts`, timeoutResult);
+emitTimeoutOutcome(label, timeoutMark, `⏱ dispatch [${label}] timed out after ${timeoutS}s -- session killed after steer attempts`, timeoutResult);

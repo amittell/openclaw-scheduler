@@ -146,6 +146,7 @@ function writeIndexStub(root, {
   statusPayload = null,
   enqueueExit = 0,
   patchLabelOnEnqueue = null,
+  blockLabelsWriteOnEnqueue = null,
 }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
@@ -187,11 +188,18 @@ function writeIndexStub(root, {
   // the label after the parent's check but before the child reserves the
   // fresh spawn (with enqueueExit, the child then refuses as a real enqueue
   // with --expect-retry does).
-  const onEnqueue = patchLabelOnEnqueue ? `
+  // blockLabelsWriteOnEnqueue: labelsPath -- the fallback enqueue runs (and
+  // fails, with enqueueExit), and the watcher can no longer save the ledger.
+  const onEnqueue = [
+    patchLabelOnEnqueue ? `
   const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnEnqueue.labelsPath)}, 'utf8'));
   Object.assign(ledger[${JSON.stringify(patchLabelOnEnqueue.label)}], ${JSON.stringify(patchLabelOnEnqueue.patch)});
   writeFileSync(${JSON.stringify(patchLabelOnEnqueue.labelsPath)}, JSON.stringify(ledger));
-` : '';
+` : '',
+    blockLabelsWriteOnEnqueue ? `
+  mkdirSync(${JSON.stringify(blockLabelsWriteOnEnqueue)} + '.tmp.' + process.ppid, { recursive: true });
+` : '',
+  ].join('');
   writeFileSync(stubPath, `
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const sub = process.argv[2];
@@ -1787,8 +1795,11 @@ test('watcher SIGTERM during a live 529 retry claim keeps the claim', { timeout:
   });
   child.kill('SIGTERM');
   const code = await exited;
-  assert.equal(code, 1, stderr);
-  assert.match(stdout, /failed/);
+  // Another path's retry holds the label: no failure is reported over it (that
+  // would finalize the completion job while the continuation is in flight).
+  assert.equal(code, 0, stderr);
+  assert.equal(stdout, '', 'nothing is reported for a label another retry path holds');
+  assert.match(stderr, /WATCHER_PENDING.*another 529 retry holds the label/, stderr);
   assert.equal(sendCalls(stub).length, 0);
   const after = readBusy(fix.labelsPath);
   assert.equal(after.outcomeRevision, 2, `no new outcome is recorded: ${JSON.stringify(after)}`);
@@ -2358,7 +2369,7 @@ test('polling: a spent retry budget is still recorded on the row it was read fro
   assert.equal(sendCalls(stub).length, 0);
 });
 
-test('watcher: an error it observed is not recorded over a retry another path claimed', { timeout: 60_000 }, (t) => {
+test('watcher: an error it observed is neither recorded nor reported over a retry another path claimed', { timeout: 60_000 }, (t) => {
   const fix = watcherFixture(t);
   patchBusy(fix.labelsPath, (busy) => {
     delete busy.watcherRetryAfter;
@@ -2375,8 +2386,65 @@ test('watcher: an error it observed is not recorded over a retry another path cl
   const result = runWatcherOnce(fix, stub.stubPath);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /holds a live 529 retry claim \(529-recovery:2\); not recording an outcome over it/);
+  // Once mode stays pending: a failure on stdout would finalize the
+  // completion watcher job while the claimed continuation is in flight.
+  assert.equal(result.stdout, '', 'no terminal failure is reported for the claimed row');
+  assert.match(result.stderr, /WATCHER_PENDING.*another 529 retry holds the label/, result.stderr);
   const label = readBusy(fix.labelsPath);
   assert.equal(label.error, OVERLOAD_ERROR);
   assert.equal(label.outcomeRevision, 1);
   assert.ok(activeRetryInFlight(label));
+});
+
+test('once mode: a failure it observed is not reported over a retry claimed after the status read', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    delete busy.watcherRetryAfter;
+    busy.outcomeRevision = 1;
+  });
+  // The status read reports a failed run; right after it, 529-recovery claims
+  // a retry of the row (on disk, under the lock the watcher's write takes).
+  const claimedRow = { ...readBusy(fix.labelsPath), retryAttemptAt: new Date().toISOString() };
+  claimRetryInFlight(claimedRow, '529-recovery:3');
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ok: true, found: true, label: 'busy', status: 'error', error: 'tool crashed', summary: 'tool crashed' },
+    patchLabelOnStatus: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { retryAttemptAt: claimedRow.retryAttemptAt, retryInFlight: claimedRow.retryInFlight },
+    },
+  });
+  assert.equal(activeRetryInFlight(readBusy(fix.labelsPath)), null, 'no claim before the status read');
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'no terminal failure is reported while the claimed retry is in flight');
+  assert.match(result.stderr, /WATCHER_PENDING.*another 529 retry holds the label/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, OVERLOAD_ERROR);
+  assert.equal(label.outcomeRevision, 1, 'no new outcome is recorded');
+  assert.ok(activeRetryInFlight(label), 'the claimed retry can still be reconciled');
+  assert.equal(label.retryInFlight.owner, '529-recovery:3');
+});
+
+test('watcher 529 retry: a failed send whose failure cannot be saved stays pending', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  // The send is refused and the fresh-session fallback fails too; by then the
+  // watcher can no longer save the ledger.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    enqueueExit: 1,
+    blockLabelsWriteOnEnqueue: fix.labelsPath,
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(verbsCalled(stub).includes('enqueue'), JSON.stringify(stub.calls()));
+  assert.match(result.stderr, /could not record the failed 529 retry for \[busy\]/);
+  assert.equal(result.stdout, '', 'a failure that never reached disk is not reported as terminal');
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry failed, but its failure was not recorded/, result.stderr);
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'error');
+  assert.equal(label.error, OVERLOAD_ERROR, 'the failure was not written');
+  assert.ok(activeRetryInFlight(label), 'the durable claim is still live, so a later tick recovers');
 });
