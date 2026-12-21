@@ -70,6 +70,7 @@ import {
   noteTerminalOutcome,
   recordsTerminalOutcome,
   retryAttemptBoundMs,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   retryAttemptIdentity,
   retryContinuationSendArgs,
   terminalOutcomeRevision,
@@ -785,6 +786,12 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
         // already classified as failed: an explicit --force-retry bypasses the
         // fresh in-flight guard without wedging behind a half-alive row.
         '--force-retry',
+        // ...but only while the label is still the claimed error: enqueue
+        // checks this under the lock that reserves the fresh spawn, so an
+        // enqueue or adopt that replaces the label after the check above is
+        // not overwritten (exit RETRY_EXPECTATION_MISMATCH_EXIT_CODE).
+        // `attempt` is the claimedRetryState snapshot, the shape enqueue takes.
+        '--expect-retry', JSON.stringify(attempt),
       ];
       if (entry?.model) enqueueArgs.push('--model', entry.model);
       if (entry?.thinking) enqueueArgs.push('--thinking', entry.thinking);
@@ -805,6 +812,10 @@ function respawnSession(label, expected, { retryCount = null } = {}) {
       process.stderr.write(`[watcher] respawned [${label}] via fresh enqueue (fallback)\n`);
       return 'dispatched';
     } catch (err2) {
+      if (err2?.status === RETRY_EXPECTATION_MISMATCH_EXIT_CODE && !err2?.signal) {
+        process.stderr.write(`[watcher] [${label}] changed before the fresh session was reserved; not starting a fresh session\n`);
+        return 'skipped';
+      }
       process.stderr.write(`[watcher] respawn fallback also failed: ${err2.message}\n`);
       return 'failed';
     }

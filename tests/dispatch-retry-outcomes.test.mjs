@@ -40,6 +40,7 @@ import {
   noteTerminalOutcome,
   postdatesRetryAttempt,
   recordsTerminalOutcome,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   RETRY_IN_FLIGHT_TTL_MS,
   retryAttemptBoundMs,
   retryAttemptIdentity,
@@ -139,6 +140,8 @@ function writeIndexStub(root, {
   blockLabelsWriteOnStatus = null,
   blockLabelsWriteOnSend = null,
   statusPayload = null,
+  enqueueExit = 0,
+  patchLabelOnEnqueue = null,
 }) {
   const stubPath = join(root, 'index-stub.mjs');
   const callsPath = join(root, 'calls.jsonl');
@@ -176,6 +179,15 @@ function writeIndexStub(root, {
   mkdirSync(${JSON.stringify(blockLabelsWriteOnStatus)} + '.tmp.' + process.ppid, { recursive: true });
 ` : '',
   ].join('');
+  // patchLabelOnEnqueue: { labelsPath, label, patch } -- another run replaces
+  // the label after the parent's check but before the child reserves the
+  // fresh spawn (with enqueueExit, the child then refuses as a real enqueue
+  // with --expect-retry does).
+  const onEnqueue = patchLabelOnEnqueue ? `
+  const ledger = JSON.parse(readFileSync(${JSON.stringify(patchLabelOnEnqueue.labelsPath)}, 'utf8'));
+  Object.assign(ledger[${JSON.stringify(patchLabelOnEnqueue.label)}], ${JSON.stringify(patchLabelOnEnqueue.patch)});
+  writeFileSync(${JSON.stringify(patchLabelOnEnqueue.labelsPath)}, JSON.stringify(ledger));
+` : '';
   writeFileSync(stubPath, `
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const sub = process.argv[2];
@@ -191,7 +203,11 @@ if (sub === 'send') {${completeOnSend}${blockOnSend}
   process.stderr.write('send failed\\n');
   process.exit(${Number(sendExit)});
 }
-if (sub === 'enqueue') {
+if (sub === 'enqueue') {${onEnqueue}
+  if (${Number(enqueueExit)} !== 0) {
+    process.stdout.write(JSON.stringify({ ok: false, refused: 'retry-changed' }) + '\\n');
+    process.exit(${Number(enqueueExit)});
+  }
   process.stdout.write(JSON.stringify({ ok: true, status: 'accepted' }) + '\\n');
   process.exit(0);
 }
@@ -250,14 +266,22 @@ for (const [name, sendExit, expectFresh] of [
     const send = stub.calls()[0];
     assert.equal(send[send.indexOf('--session-key') + 1], SESSION_KEY, 'the send is bound to the claimed session');
     const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+    const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
     if (expectFresh) {
       assert.ok(enqueue, 'refused send falls back to a fresh enqueue');
       assert.ok(enqueue.includes('--force-retry'));
+      // The child re-checks the claimed state under the lock that reserves the spawn.
+      const expected = JSON.parse(enqueue[enqueue.indexOf('--expect-retry') + 1]);
+      assert.equal(expected.attempt.sessionKey, SESSION_KEY);
+      assert.equal(expected.attempt.retryAttemptAt, label.retryAttemptAt, 'the claimed attempt');
+      assert.equal(expected.status, 'error');
+      assert.equal(expected.error, 'FailoverError (529): upstream overloaded');
+      assert.equal(expected.outcomeRevision, 0);
+      assert.equal(expected.retryCount, 1);
     } else {
       assert.equal(enqueue, undefined, `no fresh session after an unconfirmed send: ${JSON.stringify(stub.calls())}`);
       assert.match(result.stderr, /send outcome unknown/);
     }
-    const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
     assert.equal(label.retryCount, 1, 'the attempt is charged either way');
     assert.equal(label.status, 'running');
     assert.ok(Number.isFinite(Date.parse(label.retryAttemptAt)), 'the attempt boundary is recorded before sending');
@@ -435,6 +459,37 @@ test('watcher 529 retry: a refused send still falls back to a fresh session', { 
   assert.ok(enqueue, `refused send falls back: ${JSON.stringify(stub.calls())}`);
   assert.ok(enqueue.includes('--force-retry'));
   assert.equal(enqueue[enqueue.indexOf('--mode') + 1], 'fresh');
+  // The child re-checks the claimed state under the lock that reserves the spawn.
+  const expected = JSON.parse(enqueue[enqueue.indexOf('--expect-retry') + 1]);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(expected.attempt.sessionKey, SESSION_KEY);
+  assert.equal(expected.attempt.retryAttemptAt, label.retryAttemptAt, 'the claimed attempt');
+  assert.equal(expected.status, 'error');
+  assert.equal(expected.error, 'FailoverError (529): upstream overloaded');
+  assert.equal(expected.outcomeRevision, 0);
+});
+
+test('watcher 529 retry: a replacement made after the fallback check is not overwritten', { timeout: 60_000 }, (t) => {
+  const fix = watcherFixture(t);
+  const preparedAt = new Date().toISOString();
+  const replacement = { status: 'awaiting-spawn', sessionKey: null, spawnedAt: null, runId: null, error: null, preparedAt };
+  const stub = writeIndexStub(fix.root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    enqueueExit: RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
+    patchLabelOnEnqueue: { labelsPath: fix.labelsPath, label: 'busy', patch: replacement },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+  assert.ok(enqueue && enqueue.includes('--expect-retry'), JSON.stringify(stub.calls()));
+  assert.match(result.stderr, /changed before the fresh session was reserved/);
+  assert.match(result.stderr, /WATCHER_PENDING.*529 retry skipped/);
+  assert.doesNotMatch(result.stderr, /could not respawn/);
+  assert.doesNotMatch(result.stdout, /retry failed/);
+  const label = JSON.parse(readFileSync(fix.labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'awaiting-spawn', 'the replacement keeps its state');
+  assert.equal(label.preparedAt, preparedAt);
+  assert.equal(label.error, null);
 });
 
 // -- the boundary is recorded only on the retry that was decided ----------
@@ -620,6 +675,31 @@ test('529 recovery: a refused send does not start a fresh session over a pending
   assert.equal(stub.calls().some((args) => args[0] === 'enqueue'), false, JSON.stringify(stub.calls()));
   const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
   assert.equal(label.status, 'awaiting-spawn');
+  assert.equal(label.preparedAt, preparedAt);
+});
+
+test('529 recovery: a replacement made after the fallback check is not overwritten', { timeout: 60_000 }, (t) => {
+  const root = makeRoot(t, 'recovery-expect');
+  const labelsPath = join(root, 'labels.json');
+  writeFileSync(labelsPath, JSON.stringify({ busy: recoveryLabel() }));
+  const preparedAt = new Date().toISOString();
+  const stub = writeIndexStub(root, {
+    sendExit: SEND_NOT_DELIVERED_EXIT_CODE,
+    enqueueExit: RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
+    patchLabelOnEnqueue: {
+      labelsPath,
+      label: 'busy',
+      patch: { status: 'awaiting-spawn', sessionKey: null, error: null, preparedAt },
+    },
+  });
+  const result = runRecovery(root, stub.stubPath, labelsPath);
+  assert.equal(result.status, 0, result.stderr);
+  const enqueue = stub.calls().find((args) => args[0] === 'enqueue');
+  assert.ok(enqueue && enqueue.includes('--expect-retry'), JSON.stringify(stub.calls()));
+  assert.match(result.stderr, /changed before the fresh session was reserved/);
+  assert.doesNotMatch(result.stdout, /Failed/, 'a refused takeover is a skip, not a failed retry');
+  const label = JSON.parse(readFileSync(labelsPath, 'utf8')).busy;
+  assert.equal(label.status, 'awaiting-spawn', 'the replacement keeps its state');
   assert.equal(label.preparedAt, preparedAt);
 });
 

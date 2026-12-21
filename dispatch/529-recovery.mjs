@@ -41,8 +41,10 @@ import {
   clearRetryInFlight,
   isOverloadError,
   isSameRetryAttempt,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   retryAttemptIdentity,
   retryContinuationSendArgs,
+  retryExpectation,
   terminalOutcomeRevision,
 } from './overload.mjs';
 
@@ -251,6 +253,10 @@ function respawnSession(label, claim) {
       '--mode', 'fresh',
       '--spawn-via', 'gateway',
       '--force-retry',
+      // The check above runs before the child: enqueue checks the claimed
+      // state again under the lock that reserves the fresh spawn, so a run
+      // that replaces the label in between is not overwritten.
+      '--expect-retry', JSON.stringify(retryExpectation(claim.entry, { withRetryCount: true })),
     ];
     if (entry?.model) args.push('--model', entry.model);
     if (entry?.thinking) args.push('--thinking', entry.thinking);
@@ -268,7 +274,11 @@ function respawnSession(label, claim) {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     return 'fresh';
-  } catch {
+  } catch (err) {
+    if (err?.status === RETRY_EXPECTATION_MISMATCH_EXIT_CODE && !err?.signal) {
+      process.stderr.write(`[529-recovery] [${label}] changed before the fresh session was reserved; not starting a fresh session\n`);
+      return 'skipped';
+    }
     return null;
   }
 }

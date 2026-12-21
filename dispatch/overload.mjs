@@ -271,6 +271,72 @@ export function clearRetryInFlight(entry) {
   return entry;
 }
 
+// -- Fresh-session fallback expectation -------------------------------------
+//
+// When the continuation send is refused, a retry path starts a fresh session
+// with `enqueue --force-retry`, which bypasses the in-flight guard. The parent
+// checks the row is still the claimed 529 error first, but an enqueue or adopt
+// can replace the label between that check and the child's reservation. So
+// the parent passes the state it claimed (`--expect-retry <json>`) and enqueue
+// checks it under the same labels lock that reserves the fresh spawn, refusing
+// with RETRY_EXPECTATION_MISMATCH_EXIT_CODE when the row no longer matches.
+
+/** `dispatch enqueue` exit status when --expect-retry no longer matches the label. */
+export const RETRY_EXPECTATION_MISMATCH_EXIT_CODE = 6;
+
+/**
+ * The claimed retry state to pass as `enqueue --expect-retry`: the run and
+ * retry attempt identity, status, error and terminal-outcome revision of the
+ * row as claimed, plus its retry count when `withRetryCount` is set.
+ */
+export function retryExpectation(entry, { withRetryCount = false } = {}) {
+  const expectation = {
+    attempt: retryAttemptIdentity(entry),
+    status: entry?.status ?? null,
+    error: entry?.error ?? null,
+    outcomeRevision: terminalOutcomeRevision(entry),
+  };
+  if (withRetryCount) expectation.retryCount = entry?.retryCount ?? null;
+  return expectation;
+}
+
+/**
+ * Parse an `--expect-retry` value. Throws on anything but a JSON object with
+ * an `attempt` object.
+ */
+export function parseRetryExpectation(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch (error) {
+    throw new Error(`--expect-retry must be JSON: ${error.message}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || !parsed.attempt || typeof parsed.attempt !== 'object' || Array.isArray(parsed.attempt)) {
+    throw new Error('--expect-retry must be a JSON object with an "attempt" object');
+  }
+  return parsed;
+}
+
+/**
+ * True while a label row is still the retry state `expected` describes (a
+ * retryExpectation snapshot): the same run and retry attempt, status, error
+ * and terminal-outcome revision, and the same retry count when one is given.
+ */
+export function matchesRetryExpectation(entry, expected) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (!expected || typeof expected !== 'object') return false;
+  if (!isSameRetryAttempt(entry, retryAttemptIdentity(expected.attempt))) return false;
+  if ((entry.status ?? null) !== (expected.status ?? null)) return false;
+  if ((entry.error ?? null) !== (expected.error ?? null)) return false;
+  const revision = Number.isInteger(expected.outcomeRevision) ? expected.outcomeRevision : 0;
+  if (terminalOutcomeRevision(entry) !== revision) return false;
+  if (Object.hasOwn(expected, 'retryCount') && (entry.retryCount ?? null) !== (expected.retryCount ?? null)) {
+    return false;
+  }
+  return true;
+}
+
 // -- Sending the continuation ----------------------------------------------
 
 /**

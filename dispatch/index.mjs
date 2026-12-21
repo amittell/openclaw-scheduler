@@ -71,8 +71,11 @@ import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from '.
 import {
   activeRetryInFlight,
   isOverloadError,
+  matchesRetryExpectation,
   noteTerminalOutcome,
+  parseRetryExpectation,
   predatesRetryAttempt,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
   retryAttemptBoundMs,
   SEND_NOT_DELIVERED_EXIT_CODE,
 } from './overload.mjs';
@@ -647,6 +650,43 @@ function emitInFlightRefusal(payload) {
   process.exit(EXIT_IN_FLIGHT_REFUSED);
 }
 
+// -- Retry expectation (--expect-retry) -------------------------------------
+// A 529 retry's fresh-session fallback checks the label is still the error it
+// claimed and then runs `enqueue --force-retry`. An enqueue or adopt that
+// replaces the label in between would be overwritten by the forced spawn, so
+// the fallback passes the claimed state and the fresh reservation (the same
+// ledger transaction that runs the in-flight guard) refuses when the row no
+// longer matches it: nothing is written and no session is started.
+
+class RetryExpectationMismatch extends Error {
+  constructor(payload) {
+    super(`enqueue refused: label ${JSON.stringify(payload.label)} changed since the retry was claimed`);
+    this.name = 'RetryExpectationMismatch';
+    this.payload = payload;
+  }
+}
+
+/** Throw RetryExpectationMismatch unless `entry` still matches `expectRetry` (when given). */
+function assertRetryExpectation(label, entry, expectRetry) {
+  if (!expectRetry || matchesRetryExpectation(entry, expectRetry)) return;
+  const status = entry && typeof entry === 'object' && entry.status != null ? String(entry.status) : null;
+  throw new RetryExpectationMismatch({
+    ok: false,
+    refused: 'retry-changed',
+    label,
+    existing: { status },
+    message: `Refused: label "${label}" is no longer the retry state given with --expect-retry ` +
+      `(status=${JSON.stringify(status)}); another run or outcome replaced it, so no fresh session was started.`,
+  });
+}
+
+/** Machine-parseable refusal on stdout + reason on stderr, exit 6. */
+function emitRetryExpectationMismatch(payload) {
+  out(payload);
+  process.stderr.write(`[${BRAND}] ${payload.message}\n`);
+  process.exit(RETRY_EXPECTATION_MISMATCH_EXIT_CODE);
+}
+
 /**
  * Gateway route: reserve a fresh spawn on the label BEFORE the gateway call.
  * The ~15s window between a ledger check and the gateway spawn is where a
@@ -657,11 +697,12 @@ function emitInFlightRefusal(payload) {
  * row it replaced so a certain refusal can restore it, and records the run's
  * timeouts so the guard knows how long an unheartbeated claim can be live.
  */
-function claimFreshSpawn(label, { sessionKey, agent, forceRetry, timeoutSeconds, gatewayTimeoutSeconds }) {
+function claimFreshSpawn(label, { sessionKey, agent, forceRetry, expectRetry = null, timeoutSeconds, gatewayTimeoutSeconds }) {
   const claimedAt = new Date().toISOString();
   let prior = null;
   mutateLabels((labels) => {
     const existing = labels[label];
+    assertRetryExpectation(label, existing, expectRetry);
     const refusal = inflightGuardCheck(label, existing);
     if (refusal && !forceRetry) throw new InFlightRefusal(refusal);
     prior = existing && typeof existing === 'object' && !Array.isArray(existing)
@@ -2338,6 +2379,7 @@ function prepareAttributedSpawn({
   monitor,
   requestedModel,
   forceRetry,
+  expectRetry = null,
 }) {
   // sessions_spawn carries model and thinking for a new child; sessions_send
   // has neither, so a continuation applies explicitly requested overrides to
@@ -2386,6 +2428,7 @@ function prepareAttributedSpawn({
     // and is left unchanged in v1.
     mutateLabels((labels) => {
       if (isFresh) {
+        assertRetryExpectation(label, labels[label], expectRetry);
         const refusal = inflightGuardCheck(label, labels[label]);
         if (refusal && !forceRetry) throw new InFlightRefusal(refusal);
       }
@@ -2446,6 +2489,7 @@ function prepareAttributedSpawn({
       }
     }
     if (err instanceof InFlightRefusal) emitInFlightRefusal(err.payload);
+    if (err instanceof RetryExpectationMismatch) emitRetryExpectationMismatch(err.payload);
     die(`could not record ${AWAITING_SPAWN} label: ${err.message}`);
   }
 
@@ -2518,6 +2562,12 @@ function prepareAttributedSpawn({
  *                        heartbeat for 3 min; a run that never pings, after its gateway
  *                        timeout plus 3 min; awaiting-spawn over 15 min) are taken over
  *                        without the flag. Reuse mode is unchanged (v1 caveat).
+ *   --expect-retry <json>  Fresh spawns only: the retry state the caller claimed
+ *                        ({"attempt":{...},"status","error","outcomeRevision"}, as
+ *                        overload.mjs retryExpectation builds it). The fresh
+ *                        reservation refuses (exit 6, JSON { refused: "retry-changed" })
+ *                        when the label no longer matches it, so a 529 retry's
+ *                        --force-retry fallback never overwrites a replacement run.
  *   --session-key <key>      Explicit session key override
  *   --model <string>         Model override (e.g. anthropic/claude-sonnet-4-6)
  *   --spawn-via <route>      auto|gateway|tool (default: auto). auto uses tool in an
@@ -2648,6 +2698,14 @@ async function cmdEnqueue(flags) {
   // forcedRetryAt. Reuse mode continues the row's own session and is not
   // guarded in v1 (documented caveat).
   const forceRetry      = !!flags['force-retry'];
+  let expectRetry       = null;
+  if (flags['expect-retry'] !== undefined) {
+    try {
+      expectRetry = parseRetryExpectation(flags['expect-retry']);
+    } catch (error) {
+      die(error.message, 2);
+    }
+  }
 
   // -- Watchdog monitoring flags -----------------------------
   const noMonitorRaw    = flags['no-monitor'];
@@ -2700,6 +2758,7 @@ async function cmdEnqueue(flags) {
   }
 
   const isFresh = !sessionKey;
+  if (expectRetry && !isFresh) die('--expect-retry applies only to a fresh spawn (--mode fresh, no --session-key)', 2);
   if (isFresh && spawnVia !== 'tool') {
     sessionKey = makeSessionKey(agent);
   }
@@ -2742,6 +2801,7 @@ async function cmdEnqueue(flags) {
       monitor,
       requestedModel: flags.model || null,
       forceRetry,
+      expectRetry,
     });
     return;
   }
@@ -2771,11 +2831,13 @@ async function cmdEnqueue(flags) {
         sessionKey,
         agent,
         forceRetry,
+        expectRetry,
         timeoutSeconds: timeoutS,
         gatewayTimeoutSeconds: gatewayTimeoutS,
       });
     } catch (err) {
       if (err instanceof InFlightRefusal) emitInFlightRefusal(err.payload);
+      if (err instanceof RetryExpectationMismatch) emitRetryExpectationMismatch(err.payload);
       throw err;
     }
   }
@@ -4515,6 +4577,8 @@ Subcommands:
             without it a fresh enqueue is refused with exit 4 and JSON { refused: "in-flight" };
             stale rows -- no heartbeat for 3 min; a run that never pings, after its gateway
             timeout plus 3 min; awaiting-spawn over 15 min -- are taken over without the flag)
+           [--expect-retry <json>]  (fresh spawns: refuse with exit 6 and JSON { refused: "retry-changed" }
+            unless the label is still this claimed retry state; used by the 529 retry fallback)
            (stdin is auto-read when piped and no explicit message source is set)
            (from an OpenClaw agent exec shell, auto prints a sessions_spawn call for the
             agent to make and records the label as awaiting-spawn; see adopt)
