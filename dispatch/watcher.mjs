@@ -36,7 +36,7 @@
  *   2 -- argument error
  */
 
-import { execFileSync, execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { readFileSync, writeFileSync, renameSync, statSync } from 'fs';
 import { dirname, join } from 'path';
 import { homedir } from 'os';
@@ -66,6 +66,7 @@ import {
   readOpenClawTranscriptTail,
 } from './session-store.mjs';
 import { getJsonlTurnAbortReason } from './turn-abort.mjs';
+import { runVerifyCommand } from './verify-cmd.mjs';
 import { sendMessage } from '../messages.js';
 import { ensureArtifactsDir, resolveArtifactsDir } from '../paths.js';
 import {
@@ -204,7 +205,7 @@ function getSessionTokens(sessionKey) {
   // Primary: canonical local store read
   const agent = agentFromSessionKey(sessionKey);
   if (!agent) return null;
-  const store = readSessionsStore(agent);
+  const store = readSessionsStore(agent, sessionKey);
   if (store && sessionKey in store) {
     const tokens = store[sessionKey]?.totalTokens;
     if (typeof tokens === 'number') return tokens;
@@ -226,7 +227,7 @@ function getSessionStoreEntry(sessionKey) {
     process.stderr.write(`[watcher] refusing unsafe session metadata: ${error.message}\n`);
     return null;
   }
-  const store = readSessionsStore(agent);
+  const store = readSessionsStore(agent, sessionKey);
   return (store && sessionKey in store) ? store[sessionKey] : null;
 }
 
@@ -805,13 +806,15 @@ function killSession(sessionKey) {
  * Read the current OpenClaw SQLite session store, with legacy JSON fallback.
  *
  * @param {string} agent - Agent ID (default: 'main')
+ * @param {string|null} [sessionKey] - Only this session is needed: keyed read
  * @returns {Object|null} - Sessions store object, or null on read error
  */
-function readSessionsStore(agent = 'main') {
+function readSessionsStore(agent = 'main', sessionKey = null) {
   try {
     const snapshot = readOpenClawSessionStore(agent, {
       env: process.env,
       homeDir: HOME_DIR,
+      ...(sessionKey ? { sessionKey } : {}),
     });
     if (snapshot.entries) return snapshot.entries;
     if (snapshot.error && !snapshot.error?.code) {
@@ -1253,16 +1256,17 @@ function runVerifyCmd(label, entry) {
   if (!entry?.verifyCmd) return { configured: false, ok: false };
 
   process.stderr.write(`[watcher] running verify-cmd for ${label}: ${entry.verifyCmd}\n`);
-  try {
-    execSync(entry.verifyCmd, { stdio: 'pipe', timeout: 60000, shell: true });
+  // Own process group with a group kill on timeout: a timed-out `npm test`
+  // or `pytest` must not outlive the watcher (review D6).
+  const result = runVerifyCommand(entry.verifyCmd, { timeoutMs: 60000 });
+  if (result.ok) {
     process.stderr.write(`[watcher] verify-cmd passed for ${label}\n`);
     return { configured: true, ok: true, command: entry.verifyCmd };
-  } catch (verifyErr) {
-    const stderr = verifyErr.stderr ? verifyErr.stderr.toString().trim() : verifyErr.message;
-    const message = stderr || `exit code ${verifyErr.status ?? 1}`;
-    process.stderr.write(`[watcher] verify-cmd failed: ${message}\n`);
-    return { configured: true, ok: false, message, command: entry.verifyCmd };
   }
+  const stderr = result.stderr.trim() || result.error?.message || '';
+  const message = stderr || `exit code ${result.status ?? 1}`;
+  process.stderr.write(`[watcher] verify-cmd failed: ${message}\n`);
+  return { configured: true, ok: false, message, command: entry.verifyCmd };
 }
 
 let exitZeroOnTerminal = false;
@@ -2079,7 +2083,7 @@ while (Date.now() < deadline) {
   //    in production, but test mocks may provide it directly)
   if (!sessionEverFound && status.sessionKey) {
     const sessionAgent = status.agent || 'main';
-    const watcherStore = readSessionsStore(sessionAgent);
+    const watcherStore = readSessionsStore(sessionAgent, status.sessionKey);
     if (watcherStore !== null && status.sessionKey in watcherStore) {
       // Found in the local store -- authoritative
       sessionEverFound = true;

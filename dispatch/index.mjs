@@ -916,13 +916,15 @@ function check529InGatewayLog(sessionKey, spawnedAtMs = 0, retryAttemptAtMs = 0)
  * for older OpenClaw installations.
  *
  * @param {string} agent - Agent ID (default: 'main')
+ * @param {string|null} [sessionKey] - Only this session is needed: keyed read
  * @returns {Object|null} - The sessions store object, or null on error
  */
-function readSessionsStore(agent = 'main') {
+function readSessionsStore(agent = 'main', sessionKey = null) {
   try {
     const snapshot = readOpenClawSessionStore(agent, {
       env: process.env,
       homeDir: HOME_DIR,
+      ...(sessionKey ? { sessionKey } : {}),
     });
     if (snapshot.entries) return snapshot.entries;
     if (snapshot.error && !snapshot.error?.code) {
@@ -3188,7 +3190,7 @@ function cmdStatus(flags) {
 
   // Read the SQLite-first local store for state checks.
   const statusAgent = entry.agent || agentFromSessionKey(entry.sessionKey) || 'main';
-  const sessionsStore = readSessionsStore(statusAgent);
+  const sessionsStore = readSessionsStore(statusAgent, entry.sessionKey);
 
   const recoveredStatus = recoverFalseSpawnFailure(label, entry, sessionsStore);
   if (recoveredStatus) {
@@ -3733,7 +3735,7 @@ function cmdResult(flags) {
   let recoverySessionId = entry.sessionId || null;
   let artifactEvidence = null;
   const resultAgent = entry.agent || agentFromSessionKey(entry.sessionKey) || 'main';
-  const resultStore = entry.sessionKey ? readSessionsStore(resultAgent) : null;
+  const resultStore = entry.sessionKey ? readSessionsStore(resultAgent, entry.sessionKey) : null;
   const resultSessionEntry = entry.sessionKey && resultStore ? resultStore[entry.sessionKey] : null;
 
   if (resultSessionEntry?.sessionId) {
