@@ -517,7 +517,7 @@ and fires jobs independently of your chat sessions.
 - Force run now: `openclaw-scheduler jobs run <id>`
 
 > **Warning:** Avoid direct `sqlite3 ... UPDATE jobs SET next_run_at` statements against the live database. SQLite WAL locking can conflict with the running scheduler process and cause SQLITE_BUSY errors or stale reads. Use the CLI command above instead -- it enqueues through the dispatch queue safely.
-- Logs: `tail -f /tmp/openclaw-scheduler.log`
+- Logs: `tail -f ~/.openclaw/scheduler/logs/scheduler.log`
 
 ### When you receive a scheduled prompt
 You're in an isolated per-job session. You have no user-chat history, but you

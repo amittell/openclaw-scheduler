@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, mkdirSync } from 'fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -64,10 +64,36 @@ export function resolveSchedulerDbPath(params = {}) {
   return runtimeDbPath;
 }
 
+// Owner-only mode for directories the scheduler creates for its own data
+// (database, run artifacts, logs). Job output, payloads and attachment blobs
+// must not be readable by other local accounts.
+export const PRIVATE_DIR_MODE = 0o700;
+export const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * Create a directory (and missing parents) owner-only and tighten it to 0700
+ * if it already exists. Best effort on platforms without POSIX modes.
+ */
+export function ensurePrivateDir(dirPath) {
+  mkdirSync(dirPath, { recursive: true, mode: PRIVATE_DIR_MODE });
+  if (process.platform !== 'win32') {
+    try { chmodSync(dirPath, PRIVATE_DIR_MODE); } catch { /* not ours to change */ }
+  }
+  return dirPath;
+}
+
 export function ensureSchedulerDbParent(dbPath) {
   const parent = dirname(dbPath);
-  mkdirSync(parent, { recursive: true });
+  // New directories are created owner-only. An existing parent (for example a
+  // source checkout that holds scheduler.db) keeps its mode; the database
+  // file itself is made 0600 when it is opened.
+  mkdirSync(parent, { recursive: true, mode: PRIVATE_DIR_MODE });
   return parent;
+}
+
+/** Default service log file: <scheduler home>/logs/scheduler.log. */
+export function resolveSchedulerLogPath(env = process.env) {
+  return join(resolveSchedulerHome(env), 'logs', 'scheduler.log');
 }
 
 export function resolveBackupStagingDir(env = process.env) {
@@ -119,6 +145,6 @@ export function resolveArtifactsDir(params = {}) {
 }
 
 export function ensureArtifactsDir(dirPath) {
-  mkdirSync(dirPath, { recursive: true });
+  mkdirSync(dirPath, { recursive: true, mode: PRIVATE_DIR_MODE });
   return dirPath;
 }

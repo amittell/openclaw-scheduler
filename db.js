@@ -1,9 +1,9 @@
 // Database layer -- SQLite via better-sqlite3
 import Database from 'better-sqlite3';
-import { readFileSync } from 'fs';
+import { chmodSync, closeSync, existsSync, openSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { ensureSchedulerDbParent, resolveSchedulerDbPath } from './paths.js';
+import { ensureSchedulerDbParent, PRIVATE_FILE_MODE, resolveSchedulerDbPath } from './paths.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -19,12 +19,44 @@ export function setDbPath(path) {
   _dbPath = path;
 }
 
+/**
+ * Make the database and its WAL/shared-memory files owner-only. SQLite gives
+ * new -wal/-shm files the main file's mode, so tightening the main file keeps
+ * later ones private too. Best effort: a process that does not own the file
+ * (or a platform without POSIX modes) leaves it as it is.
+ */
+export function restrictDbFilePermissions(dbPath) {
+  if (!dbPath || dbPath === ':memory:' || process.platform === 'win32') return;
+  for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    try {
+      if (existsSync(filePath)) chmodSync(filePath, PRIVATE_FILE_MODE);
+    } catch { /* not ours to change */ }
+  }
+}
+
+/**
+ * Create a missing database file owner-only before SQLite opens it, and
+ * tighten existing files first, so no other account can open a readable
+ * descriptor in the moment before the post-open chmod.
+ */
+function prepareDbFile(dbPath) {
+  if (dbPath === ':memory:' || process.platform === 'win32') return;
+  try {
+    closeSync(openSync(dbPath, 'wx', PRIVATE_FILE_MODE));
+  } catch (err) {
+    if (err.code !== 'EEXIST') return;
+  }
+  restrictDbFilePermissions(dbPath);
+}
+
 export function getDb() {
   if (!_db) {
     const dbPath = _dbPath || resolveSchedulerDbPath({ env: process.env });
     if (dbPath !== ':memory:') ensureSchedulerDbParent(dbPath);
+    prepareDbFile(dbPath);
     _db = new Database(dbPath);
     if (dbPath !== ':memory:') _db.pragma('journal_mode = WAL');
+    restrictDbFilePermissions(dbPath);
     _db.pragma('busy_timeout = 5000');
     _db.pragma('foreign_keys = ON');
   }

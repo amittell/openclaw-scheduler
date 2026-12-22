@@ -32,6 +32,7 @@ void db.getResolvedDbPath();
 const schemaDb: SchedulerDatabase = db.applyBundledSchema('type smoke schema apply');
 void schemaDb;
 void db.setDbPath(':memory:');
+void db.restrictDbFilePermissions('/tmp/scheduler.db');
 void db.closeDb();
 const checkpoint = db.checkpointWal();
 if (checkpoint) { void checkpoint.busy; void checkpoint.checkpointed; void checkpoint.log; }
@@ -346,6 +347,10 @@ const parent: string = paths.ensureSchedulerDbParent('/tmp/test.db');
 const backupDir: string = paths.resolveBackupStagingDir();
 const artifactsDir: string = paths.resolveArtifactsDir({ dbPath: ':memory:' });
 const ensuredDir: string = paths.ensureArtifactsDir('/tmp/artifacts');
+const privateDir: string = paths.ensurePrivateDir('/tmp/private');
+const logPathTyped: string = paths.resolveSchedulerLogPath({ HOME: '/tmp' });
+const privateModes: number = paths.PRIVATE_DIR_MODE + paths.PRIVATE_FILE_MODE;
+void privateDir; void logPathTyped; void privateModes;
 
 // ---- promptContext ----
 const triggerCtx = promptContext.buildTriggeredRunContext(run, {

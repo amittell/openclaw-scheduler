@@ -4,6 +4,37 @@ How to update an existing OpenClaw Scheduler installation to the latest version.
 
 This guide covers both git-clone and npm-based installs. Each host is independent -- upgrade them one at a time and verify before moving on.
 
+> **Service log location.** New installs log to
+> `~/.openclaw/scheduler/logs/scheduler.log` (under `SCHEDULER_HOME`, in a
+> `0700` directory) instead of the shared `/tmp/openclaw-scheduler.log`.
+> Re-running setup does **not** change an installed service (it skips an
+> existing systemd unit or PM2 process, and only hardens an existing plist),
+> so move the log yourself:
+>
+> ```bash
+> mkdir -p -m 700 ~/.openclaw/scheduler/logs
+>
+> # systemd: in ~/.config/systemd/user/openclaw-scheduler.service set
+> #   StandardOutput=append:%h/.openclaw/scheduler/logs/scheduler.log
+> #   StandardError=append:%h/.openclaw/scheduler/logs/scheduler.log
+> systemctl --user daemon-reload && systemctl --user restart openclaw-scheduler
+>
+> # launchd: set StandardOutPath and StandardErrorPath in the plist to
+> #   /Users/<you>/.openclaw/scheduler/logs/scheduler.log
+> # then reload it (an edited plist is only read on bootstrap):
+> launchctl bootout gui/$(id -u)/ai.openclaw.scheduler
+> launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.scheduler.plist
+> # (LaunchDaemon: sudo, system/ai.openclaw.scheduler and /Library/LaunchDaemons/...)
+>
+> # PM2: pm2 delete openclaw-scheduler, then start it again with
+> #   --log ~/.openclaw/scheduler/logs/scheduler.log && pm2 save
+>
+> rm -f /tmp/openclaw-scheduler.log
+> ```
+>
+> Until you do, the service keeps writing to `/tmp/openclaw-scheduler.log`;
+> read that file in the commands below.
+
 ---
 
 ## Quick Reference
@@ -16,7 +47,7 @@ git pull
 npm install
 npm run verify:local
 launchctl kickstart -k gui/$(id -u)/ai.openclaw.scheduler
-sleep 3 && tail -5 /tmp/openclaw-scheduler.log
+sleep 3 && tail -5 ~/.openclaw/scheduler/logs/scheduler.log
 node cli.js status
 ```
 
@@ -388,7 +419,7 @@ systemctl --user restart openclaw-scheduler
 
 ```bash
 launchctl list | grep ai.openclaw.scheduler
-tail -10 /tmp/openclaw-scheduler.log
+tail -10 ~/.openclaw/scheduler/logs/scheduler.log
 cd ~/.openclaw/scheduler && node cli.js status
 ```
 
@@ -437,7 +468,7 @@ ssh $HOST "cd ~/.openclaw/scheduler && git pull && npm install"
 ssh $HOST "cd ~/.openclaw/scheduler && npm run verify:smoke" 2>&1 | tail -20
 ssh $HOST "launchctl kickstart -k gui/\$(id -u)/ai.openclaw.scheduler"
 sleep 3
-ssh $HOST "tail -5 /tmp/openclaw-scheduler.log && cd ~/.openclaw/scheduler && node cli.js status"
+ssh $HOST "tail -5 ~/.openclaw/scheduler/logs/scheduler.log && cd ~/.openclaw/scheduler && node cli.js status"
 ```
 
 #### macOS host over SSH using a local tarball
@@ -450,7 +481,7 @@ scp $TARBALL $HOST:~/.openclaw/
 ssh $HOST "mkdir -p ~/.openclaw/packages/openclaw-scheduler && npm install --ignore-scripts=false --prefix ~/.openclaw/packages/openclaw-scheduler --omit=dev --no-package-lock ~/.openclaw/$(basename $TARBALL)"
 ssh $HOST "launchctl kickstart -k gui/\$(id -u)/ai.openclaw.scheduler"
 sleep 3
-ssh $HOST "tail -5 /tmp/openclaw-scheduler.log && launchctl print gui/\$(id -u)/ai.openclaw.scheduler | sed -n '1,20p'"
+ssh $HOST "tail -5 ~/.openclaw/scheduler/logs/scheduler.log && launchctl print gui/\$(id -u)/ai.openclaw.scheduler | sed -n '1,20p'"
 ```
 
 #### Linux / Windows WSL2 host over SSH
@@ -558,7 +589,7 @@ for detailed examples.
 
 ### Service won't start after update
 
-- Check the error log: `tail -20 /tmp/openclaw-scheduler.log`
+- Check the error log: `tail -20 ~/.openclaw/scheduler/logs/scheduler.log`
 - If the error is a missing module, run `npm install` again.
 - If the error is a database issue, check the schema version matches what the new code expects.
 
