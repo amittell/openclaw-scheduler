@@ -1,6 +1,7 @@
-import { writeFileSync } from 'fs';
+import { realpathSync, writeFileSync } from 'fs';
 import { createHash } from 'node:crypto';
-import { join } from 'path';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'path';
 import { getResolvedDbPath } from './db.js';
 import { ensureArtifactsDir, resolveArtifactsDir } from './paths.js';
 
@@ -84,6 +85,74 @@ export function storeRunArtifact(kind, runId, text, artifactsDir = resolveArtifa
   return writeOutputArtifact(kind, safeRunId, toText(text), artifactsDir);
 }
 
+// [IMAGE:/abs/path] markers in shell stdout become delivery attachments. Any
+// text a job prints (a fetched feed, an issue title, a log tail) can contain
+// such a line, so a marker is only honoured for a file under an attachment
+// root: the OS temp directory, /tmp, the scheduler artifacts directory
+// (except the scheduler's own runs/ and deliveries/ output), and any absolute
+// directories listed in SCHEDULER_ATTACHMENT_ROOTS (path-delimiter separated).
+// Shell jobs have no per-job working directory: they inherit the
+// dispatcher's, normally the scheduler home, which holds the database and
+// credentials, so it is deliberately not a root.
+export const ATTACHMENT_ROOTS_ENV = 'SCHEDULER_ATTACHMENT_ROOTS';
+
+function realpathOrNull(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function isStrictlyWithin(root, candidate) {
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix);
+}
+
+function isFilesystemRoot(path) {
+  return parse(path).root === path;
+}
+
+/** Directories under which an [IMAGE:] marker may name a file. */
+export function resolveAttachmentRoots({ artifactsDir = null, env = process.env } = {}) {
+  const allowed = [tmpdir(), '/tmp'];
+  if (artifactsDir) allowed.push(artifactsDir);
+  for (const entry of String(env?.[ATTACHMENT_ROOTS_ENV] || '').split(delimiter)) {
+    const trimmed = entry.trim();
+    if (trimmed && isAbsolute(trimmed)) allowed.push(trimmed);
+  }
+  const denied = artifactsDir
+    ? [join(artifactsDir, 'runs'), join(artifactsDir, 'deliveries')]
+    : [];
+  const real = paths => [...new Set(paths
+    .map(path => realpathOrNull(resolve(path)))
+    .filter(path => path && !isFilesystemRoot(path)))];
+  return { allowed: real(allowed), denied: real(denied) };
+}
+
+/**
+ * Check one [IMAGE:] marker path against the attachment roots. Symbolic links
+ * are resolved first, so a link under /tmp cannot point outside it. A path
+ * whose directory does not exist is refused: there is no file to attach.
+ */
+export function checkAttachmentPath(path, roots) {
+  if (!isAbsolute(path)) return { ok: false, reason: 'path is not absolute' };
+  const lexical = resolve(path);
+  let real = realpathOrNull(lexical);
+  if (!real) {
+    const parent = realpathOrNull(dirname(lexical));
+    if (!parent) return { ok: false, reason: 'directory does not exist' };
+    real = join(parent, basename(lexical));
+  }
+  if (roots.denied.some(root => real === root || isStrictlyWithin(root, real))) {
+    return { ok: false, reason: 'path is scheduler-internal output' };
+  }
+  if (!roots.allowed.some(root => isStrictlyWithin(root, real))) {
+    return { ok: false, reason: 'path is outside the attachment roots' };
+  }
+  return { ok: true };
+}
+
 function formatOutputBlock(label, excerpt, artifactPath, bytes) {
   const parts = [];
   if (excerpt.text) {
@@ -115,6 +184,7 @@ export function normalizeShellResult(
     summaryLimit = DEFAULT_SUMMARY_LIMIT,
     offloadThreshold = DEFAULT_OFFLOAD_THRESHOLD,
     artifactsDir = resolveArtifactsDir({ dbPath: getResolvedDbPath() }),
+    attachmentRoots = null,
   } = {}
 ) {
   const rawStdout = toText(stdout);
@@ -123,15 +193,23 @@ export function normalizeShellResult(
   // Scripts can signal image attachments by writing lines like:
   //   [IMAGE:/tmp/chart.png]
   //   [IMAGE:/tmp/report.pdf]
-  // Extracted paths are passed through to the delivery layer.
+  // Paths under an attachment root are passed through to the delivery layer;
+  // others are reported in skippedAttachments and not attached.
   const IMAGE_MARKER_RE = /^\[IMAGE:(\/[^\]\n]+)\]$/gm;
   const imageAttachments = [];
+  const skippedAttachments = [];
+  let roots = null;
   let match;
+  let markerCount = 0;
   while ((match = IMAGE_MARKER_RE.exec(rawStdout)) !== null) {
-    imageAttachments.push(match[1]);
+    markerCount += 1;
+    roots ||= attachmentRoots || resolveAttachmentRoots({ artifactsDir });
+    const check = checkAttachmentPath(match[1], roots);
+    if (check.ok) imageAttachments.push(match[1]);
+    else skippedAttachments.push({ path: match[1], reason: check.reason });
   }
-  // Strip markers from stdout so they don't appear in delivery text
-  const stdoutText = imageAttachments.length > 0
+  // Strip every marker (honoured or not) so none appears in delivery text
+  const stdoutText = markerCount > 0
     ? rawStdout.replace(IMAGE_MARKER_RE, '').replace(/\n{3,}/g, '\n\n').trim()
     : rawStdout;
 
@@ -198,6 +276,7 @@ export function normalizeShellResult(
     summary: truncateText(previewText, summaryLimit).text,
     deliveryText,
     imageAttachments,
+    skippedAttachments,
     errorMessage,
     contextSummary: {
       shell_result: {

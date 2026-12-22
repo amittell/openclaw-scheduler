@@ -593,7 +593,17 @@ export interface ShellResult {
   stderrBytes: number;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
+  /** Paths from [IMAGE:] stdout markers that are under an attachment root. */
+  imageAttachments: string[];
+  /** [IMAGE:] markers that were not attached, with the reason. */
+  skippedAttachments: Array<{ path: string; reason: string }>;
   contextSummary: Record<string, JsonValue>;
+}
+
+/** Resolved directories an [IMAGE:] marker may name a file under. */
+export interface AttachmentRoots {
+  allowed: string[];
+  denied: string[];
 }
 
 /** Partial shell result returned by extractShellResultFromRun (no status/summary/deliveryText/contextSummary). */
@@ -697,6 +707,8 @@ export interface NormalizeShellOpts {
   summaryLimit?: number;
   offloadThreshold?: number;
   artifactsDir?: string;
+  /** Overrides resolveAttachmentRoots({ artifactsDir }) for [IMAGE:] markers. */
+  attachmentRoots?: AttachmentRoots | null;
 }
 
 export interface InboxOpts {
@@ -1294,6 +1306,9 @@ export const shellResults: {
   DEFAULT_SUMMARY_LIMIT: number;
   DEFAULT_OFFLOAD_THRESHOLD: number;
   storeRunArtifact(kind: string, runId: string, text: unknown, artifactsDir?: string): string | null;
+  ATTACHMENT_ROOTS_ENV: string;
+  resolveAttachmentRoots(opts?: { artifactsDir?: string | null; env?: Record<string, string | undefined> }): AttachmentRoots;
+  checkAttachmentPath(path: string, roots: AttachmentRoots): { ok: true } | { ok: false; reason: string };
   normalizeShellResult(result: { stdout?: string; stderr?: string; error?: unknown }, opts?: NormalizeShellOpts): ShellResult;
   extractShellResultFromRun(run: RunRecord): PartialShellResult | null;
 };
