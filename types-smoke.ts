@@ -186,6 +186,12 @@ void expireResult.changes;
 const pruneResult: SqliteRunResult = messages.pruneMessages(30, 3, 3);
 void pruneResult.changes;
 const attempt: MessageRecord | null = messages.recordMessageAttempt('id', { ok: true, actor: 'system' });
+const legacyClaim = messages.claimLegacyDelivery('id', { owner: 'consumer', leaseSeconds: 60 });
+if (legacyClaim) {
+  const legacyDone: MessageRecord | null = messages.completeLegacyDelivery(legacyClaim.message.id, legacyClaim.claimToken, { detail: 'sent' });
+  const legacyRetry: MessageRecord | null = messages.releaseLegacyDelivery('id', legacyClaim.claimToken, { error: 'failed' });
+  void legacyDone; void legacyRetry;
+}
 const receipts: Array<Record<string, unknown>> = messages.listMessageReceipts('id', 50);
 
 // ---- approvals ----
@@ -256,6 +262,9 @@ async function _gatewaySmoke() {
 
   const sysEvent: Record<string, unknown> = await gateway.sendSystemEvent('test');
   void sysEvent;
+
+  const gatewayAuthAvailable: boolean = gateway.hasGatewayAuth();
+  void gatewayAuthAvailable;
 
   const toolResult: Record<string, unknown> = await gateway.invokeGatewayTool('sessions_list', {});
   void toolResult;
