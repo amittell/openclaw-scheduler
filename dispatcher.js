@@ -129,6 +129,7 @@ import {
   assertDispatcherLease,
 } from './runtime-lease.js';
 import { createDispatcherRuntime, createDispatcherOwnerId } from './dispatcher-runtime.js';
+import { classifyBackupFailure } from './backup.js';
 import { loadDispatcherRuntimeConfig } from './runtime-config.js';
 import {
   claimRunForDispatch,
@@ -1394,14 +1395,15 @@ async function tick() {
       timeout: 30000,
       stdio: ['ignore', 'pipe', 'pipe'],
     }, (err, _stdout, stderr) => {
-      if (err) {
-        const msg = stderr?.trim() || err.message;
-        if (msg.includes('not found') || msg.includes('ENOENT')) {
-          log('warn', `Backup disabled: mc binary not found. Install mc to use backups.`);
-          backupEnabled = false;
-        } else {
-          log('error', `Backup failed: ${msg}`);
-        }
+      // Only backup.js's dedicated exit code means mc is missing; any other
+      // failure (an upload error, "DB not found", a timeout) stays enabled and
+      // is reported at error level.
+      const outcome = classifyBackupFailure(err);
+      if (outcome === 'mc-missing') {
+        log('warn', 'Backup disabled: mc binary not found. Install mc to use backups.');
+        backupEnabled = false;
+      } else if (outcome === 'failed') {
+        log('error', `Backup ${mode} failed: ${stderr?.trim() || err.message}`);
       } else {
         log('debug', `Backup ${mode} completed`);
       }
