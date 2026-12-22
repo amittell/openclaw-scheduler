@@ -45,7 +45,6 @@ import { readFileSync, writeFileSync, renameSync, realpathSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
-import Database from 'better-sqlite3';
 import { getDb, initDb } from '../db.js';
 import {
   extractTerminalAssistantReplyFromEntries,
@@ -66,6 +65,7 @@ import {
 import { effectiveDeliveryTarget } from './source-context.mjs';
 import { resolveLabelsPath } from './paths.mjs';
 import { withLabelsLock } from './label-lock.mjs';
+import { hasActiveDeliveryWatcherRun } from './watcher-jobs.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = process.env.HOME || homedir();
@@ -202,33 +202,18 @@ function deriveCompletion(entry) {
   return completion.deliveryText ? completion : null;
 }
 
+/**
+ * Live watcher run for the label? Uses the scheduler DB this process already
+ * initialized (db.js resolves it exactly like the scheduler, honoring
+ * SCHEDULER_HOME and the module-dir DB). Returns null when it cannot be read:
+ * the caller then leaves the label alone rather than racing a live watcher.
+ */
 function hasActiveWatcher(label, entry) {
-  let db = null;
   try {
-    const dbPath = process.env.SCHEDULER_DB || join(HOME_DIR, '.openclaw', 'scheduler', 'scheduler.db');
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const rows = db.prepare(`
-      SELECT DISTINCT j.id, j.name
-      FROM jobs j
-      JOIN runs r ON r.job_id = j.id
-      WHERE (
-          r.status = 'running'
-          OR (r.status = 'pending' AND r.started_at > datetime('now','-5 minutes'))
-        )
-    `).all();
-    // The recorded job belongs to this label's run. Legacy labels only have
-    // the literal watcher name (including the optional numeric handoff suffix).
-    // SQL LIKE or a prefix match would let backup-extra suppress backup.
-    if (entry.deliveryWatcherJobId) {
-      return rows.some(row => row.id === entry.deliveryWatcherJobId);
-    }
-    const suffix = `-deliver:${label}`;
-    return rows.some(row => row.name.endsWith(suffix)
-      || row.name.replace(/:handoff:\d+$/, '').endsWith(suffix));
-  } catch {
-    return false;
-  } finally {
-    try { db?.close(); } catch {}
+    return hasActiveDeliveryWatcherRun(getDb(), label, entry);
+  } catch (err) {
+    process.stderr.write(`[completion-safety-net] watcher state unknown for [${label}]: ${err.message}\n`);
+    return null;
   }
 }
 
@@ -313,8 +298,13 @@ export async function runSafetyNet() {
 
     // Never race a live watcher run for this label. Checked before claiming an
     // attempt so a live watcher does not burn one of the bounded retries.
-    if (hasActiveWatcher(name, entry)) {
-      results.push({ label: name, action: 'skip', reason: 'active dispatch-deliver watcher' });
+    const watcherActive = hasActiveWatcher(name, entry);
+    if (watcherActive !== false) {
+      results.push({
+        label: name,
+        action: 'skip',
+        reason: watcherActive ? 'active dispatch-deliver watcher' : 'watcher state unknown',
+      });
       continue;
     }
 
