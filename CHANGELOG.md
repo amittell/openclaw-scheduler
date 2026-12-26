@@ -36,6 +36,18 @@ All notable changes to this project will be documented in this file.
   cleanup later fails the job, so the failure notification still goes out. A
   cancel during verification keeps its own skip.
 
+### Fixed
+
+- **Delivery summarizer no longer truncates at a fixed 300-token output
+  cap.** The summary chat completion sent `max_tokens: 300`, so any
+  summary longer than 300 output tokens ended with `stop_reason=length`
+  and the channel posted a mid-sentence cut plus the "reply is incomplete"
+  notice (seen repeatedly on the writhub fleet loop passes of 2026-12-25).
+  The cap is removed: the routed model's own output limit applies, and the
+  existing 30s timeout still bounds a slow model (fail-open to raw content
+  on abort, as before). The prompt, input truncation, model routing, and
+  loopback guard are unchanged.
+
 ## [0.6.13] -- 2026-11-25
 
 ### Added
