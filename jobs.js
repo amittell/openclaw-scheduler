@@ -420,6 +420,14 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
   if ('payload_tools' in normalized) {
     normalized.payload_tools = normalizePayloadTools(normalized.payload_tools);
   }
+  // Off has one stored form (NULL), so a job that never set fresh_session and
+  // a job that turned it off again have the same execution contract.
+  if ('fresh_session' in normalized) {
+    if (![true, false, 1, 0, null, undefined].includes(normalized.fresh_session)) {
+      throw new Error('fresh_session must be true, false, or null');
+    }
+    normalized.fresh_session = normalized.fresh_session ? 1 : null;
+  }
   for (const key of [
     'delivery_channel',
     'delivery_to',
@@ -567,6 +575,17 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
         { code: 'HANDOFF_V4_PAYLOAD_TOOLS_UNSUPPORTED' },
       );
     }
+    // The v4 artifact binds preferred_session_key but has no field for
+    // fresh_session, so a v4 job cannot change its session behind the artifact.
+    // Clearing it (null) is allowed; the dispatcher also ignores it for v4 jobs.
+    const settingFreshSession = 'fresh_session' in normalized
+      || Number(currentJob?.handoff_version || 0) !== 4;
+    if (settingFreshSession && merged.fresh_session) {
+      throw Object.assign(
+        new Error('fresh_session is not supported for handoff v4 jobs: the field is outside the v4 artifact binding contract'),
+        { code: 'HANDOFF_V4_FRESH_SESSION_UNSUPPORTED' },
+      );
+    }
   } else if (
     normalized.handoff_artifact_digest != null
     || normalized.handoff_artifact_payload != null
@@ -670,6 +689,22 @@ export function validateJobSpec(opts, currentJob = null, mode = 'create') {
   // with a stored declaration to session_target 'shell'.
   if (merged.payload_tools != null && (merged.session_target || 'isolated') === 'shell') {
     throw new Error("payload_tools is only supported for agent jobs (session_target 'main' or 'isolated')");
+  }
+
+  // Checked against the merged row, so an update cannot reach a contradictory
+  // combination one field at a time. Only when a field involved is touched: an
+  // older release after a rollback can store the combination, and the
+  // dispatcher's own bookkeeping updates of that row must still succeed.
+  const freshSessionFieldsTouched = mode === 'create' || [
+    'fresh_session', 'preferred_session_key', 'session_target', 'job_type',
+  ].some(key => key in normalized);
+  if (freshSessionFieldsTouched && merged.fresh_session) {
+    if ((merged.session_target || 'isolated') !== 'isolated' || (merged.job_type || 'standard') === 'watchdog') {
+      throw new Error("fresh_session is only supported for isolated agent jobs (session_target 'isolated', not watchdog)");
+    }
+    if (merged.preferred_session_key != null) {
+      throw new Error('fresh_session cannot be combined with preferred_session_key: one asks for a new session per run, the other pins a session');
+    }
   }
 
   // INSERT-only: enforce delivery_to for all non-exempt jobs.
@@ -1487,7 +1522,8 @@ export function createJob(opts) {
       contract_sandbox, contract_allowed_paths, contract_network,
       contract_max_cost_usd, contract_audit,
       child_credential_policy,
-      handoff_version, handoff_artifact_digest, effective_task_hash
+      handoff_version, handoff_artifact_digest, effective_task_hash,
+      fresh_session
 ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
@@ -1522,7 +1558,7 @@ export function createJob(opts) {
       ?, ?,
       ?,
       ?, ?, ?,
-      ?
+      ?, ?
     )
   `);
 
@@ -1635,7 +1671,8 @@ export function createJob(opts) {
     normalized.child_credential_policy || null,
     Number(normalized.handoff_version) === 4 ? 4 : null,
     normalized.handoff_artifact_digest || null,
-    normalized.effective_task_hash || null
+    normalized.effective_task_hash || null,
+    normalized.fresh_session ?? null
   );
 
   return getJob(id);
@@ -1717,7 +1754,7 @@ export function updateJob(id, patch) {
     'context_retrieval', 'context_retrieval_limit',
     'output_store_limit_bytes', 'output_excerpt_limit_bytes', 'output_summary_limit_bytes', 'output_offload_threshold_bytes', 'output_format',
     'verify_shell', 'verify_timeout_s', 'verify_on_failure',
-    'preferred_session_key',
+    'preferred_session_key', 'fresh_session',
     'job_type', 'watchdog_target_label', 'watchdog_check_cmd',
     'watchdog_timeout_min', 'watchdog_alert_channel', 'watchdog_alert_target',
     'watchdog_self_destruct', 'watchdog_started_at',

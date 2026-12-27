@@ -235,7 +235,7 @@ function runConsolidation(db) {
       'approval_risk_level', 'approval_approver_scope', 'output_format',
       'verify_shell', 'verify_timeout_s', 'verify_on_failure',
       'handoff_version', 'handoff_artifact_digest', 'effective_task_hash',
-      'delivery_summary', 'delivery_from', 'payload_tools',
+      'delivery_summary', 'delivery_from', 'payload_tools', 'fresh_session',
     ])
     && hasColumns(runColumns, [
       'dispatch_queue_id', 'shell_exit_code', 'shell_signal', 'shell_timed_out',
@@ -903,6 +903,10 @@ function runConsolidation(db) {
     // rollback to an older release still opens the database (its writes
     // simply leave the column NULL and its reads ignore it).
     `ALTER TABLE jobs ADD COLUMN payload_tools TEXT DEFAULT NULL`,
+    // Per-job opt-in to a new agent session per run. Same pattern: nullable
+    // column, no schema version bump. An older release ignores it and sends
+    // the job to its stable per-job session again.
+    `ALTER TABLE jobs ADD COLUMN fresh_session INTEGER DEFAULT NULL`,
   ];
 
   for (const sql of alters) {

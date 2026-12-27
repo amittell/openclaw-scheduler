@@ -546,7 +546,9 @@ accepted dispatch failed.
 
 Sessions are created implicitly. Scheduled isolated jobs use the stable key
 `agent:<agentId>:scheduler:<jobId>` so later runs reuse the same warm per-job
-session. The dispatch CLI uses `agent:<agentId>:subagent:<uuid>`
+session. With the job field `fresh_session`, each run uses
+`agent:<agentId>:scheduler:<jobId>:run:<runId>` instead, where `<runId>` is the
+first run of a retry chain. The dispatch CLI uses `agent:<agentId>:subagent:<uuid>`
 (`dispatch/index.mjs` `makeSessionKey()`) for each newly enqueued sub-agent.
 A label prepared from an OpenClaw agent shell gets its key from the agent's
 `sessions_spawn` call instead (OpenClaw mints `agent:<agentId>:subagent:<uuid>`),
@@ -571,7 +573,8 @@ The scheduler dispatches work via two paths:
 
 1. **Isolated agent turns** (`dispatcher.js` -> `dispatcher-strategies.js`):
    Uses `runAgentTurnWithActivityTimeout()` which calls
-   `POST /v1/chat/completions` with a stable per-job session key. The response
+   `POST /v1/chat/completions` with the job's session key: stable per job, or
+   one per run with `fresh_session`. The response
    session key is stored in the run record via `updateRunSession()`.
 
 2. **Sub-agent dispatch** (`dispatch/index.mjs`): Uses

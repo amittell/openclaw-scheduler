@@ -215,3 +215,32 @@ export function resolveAgentIdempotencyKey(run, getRunById, maxDepth = Infinity)
   }
   return key;
 }
+
+/**
+ * The first run of a retry chain: the run itself, or the oldest run its
+ * retry_of links lead to (retry, drain retry, and crash replay all set
+ * retry_of). A pruned ancestor still counts through the id that names it.
+ */
+export function resolveRetryRootRunId(run, getRunById) {
+  let rootId = run.id;
+  let previousId = run.retry_of;
+  const seen = new Set([run.id]);
+  while (previousId && !seen.has(previousId)) {
+    seen.add(previousId);
+    rootId = previousId;
+    previousId = getRunById(previousId)?.retry_of;
+  }
+  return rootId;
+}
+
+/**
+ * Session key (without the agent prefix) for a job's agent turn. The default
+ * is one stable session per job. fresh_session gives each run its own, shared
+ * by that run's retries. Handoff v4 jobs never use fresh_session.
+ */
+export function resolveJobSessionKey(job, run, getRunById) {
+  if (job.preferred_session_key != null) return job.preferred_session_key;
+  const stableKey = `scheduler:${job.id}`;
+  if (!job.fresh_session || Number(job.handoff_version) === 4) return stableKey;
+  return `${stableKey}:run:${resolveRetryRootRunId(run, getRunById)}`;
+}

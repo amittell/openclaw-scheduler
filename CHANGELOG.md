@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Per-job `fresh_session`: a new agent session for every run.** An isolated
+  job keeps one OpenClaw session across all runs, so a job that runs more often
+  than the Gateway's idle reset never starts over and its session grows until
+  it overflows. With `fresh_session: true` each run uses
+  `agent:<agent>:scheduler:<job_id>:run:<run_id>`; retries and crash replays of
+  a run keep that run's session. Earlier sessions are never deleted or reset by
+  the scheduler, so background work can still report to them. Off by default,
+  and refused for main, shell, watchdog and handoff v4 jobs and together with
+  `preferred_session_key`. See UPGRADING.md for the rollback note.
+
 - **Per-job `payload_tools` tool grants, updatable in place.** Jobs may
   declare the tool names their agent turn requires; `jobs update` modifies
   the grant without deleting and re-adding the job. The grant is
