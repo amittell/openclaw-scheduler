@@ -323,7 +323,16 @@ function readSqliteTranscript(databasePath, sessionId, limit) {
       updatedAtMs = newestTimestamp(updatedAtMs, row.created_at);
       try {
         const event = JSON.parse(row.event_json);
-        if (event && typeof event === 'object' && !Array.isArray(event)) events.push(event);
+        if (event && typeof event === 'object' && !Array.isArray(event)) {
+          // An event without a time of its own is dated by its row, so a
+          // reply can be judged by when it was written rather than by the
+          // session window's freshness. Only a numeric created_at is used: a
+          // zone-less SQLite datetime string would be read as local time.
+          if (event.timestamp == null && typeof row.created_at === 'number' && Number.isFinite(row.created_at)) {
+            event.timestamp = row.created_at;
+          }
+          events.push(event);
+        }
       } catch {
         // A malformed event does not make the remaining transcript unreadable.
       }

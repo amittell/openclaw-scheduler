@@ -27,6 +27,8 @@
  *   3  -- OpenClaw refused a Gateway turn from an agent shell (ATTRIBUTED_SPAWN_REQUIRED)
  *   4  -- refused: the label already holds a live in-flight run (IN_FLIGHT_REFUSED;
  *          re-run with --force-retry to take over explicitly)
+ *   5  -- send: the message was definitely not delivered (no session for the
+ *          label, or a typed Gateway refusal); exit 1 means the outcome is unknown
  *
  * Usage: openclaw-scheduler <subcommand> [options]
  */
@@ -65,6 +67,20 @@ import {
 } from './hooks.mjs';
 import { resolveMessageInput } from './message-input.mjs';
 import { resolveDefaultDispatchModel } from './default-model.mjs';
+import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
+import {
+  activeRetryInFlight,
+  isOverloadError,
+  matchesRetryExpectation,
+  noteTerminalOutcome,
+  parseRetryExpectation,
+  predatesRetryAttempt,
+  recordsTerminalOutcome,
+  RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
+  retryAttemptBoundMs,
+  retryExpectation,
+  SEND_NOT_DELIVERED_EXIT_CODE,
+} from './overload.mjs';
 import {
   assertRouteMatchesSource,
   normalizeRoute,
@@ -159,17 +175,8 @@ const DEFAULT_DISPATCH_MODEL = resolveDefaultDispatchModel({
   homeDir: HOME_DIR,
 });
 
-/** Load gateway auth token from config or env */
-function getGatewayToken() {
-  if (process.env.OPENCLAW_GATEWAY_TOKEN) return process.env.OPENCLAW_GATEWAY_TOKEN;
-  try {
-    const configPath = join(HOME_DIR, '.openclaw', 'openclaw.json');
-    const cfg = JSON.parse(readFileSync(configPath, 'utf-8'));
-    return cfg?.gateway?.auth?.token || null;
-  } catch { return null; }
-}
-
-const GATEWAY_TOKEN = getGatewayToken();
+/** Load gateway auth token from env or the OpenClaw config (honors OPENCLAW_STATE_DIR/OPENCLAW_CONFIG_PATH). */
+const GATEWAY_TOKEN = resolveOpenClawGatewayToken({ env: process.env, homeDir: HOME_DIR });
 
 // -- Helpers --------------------------------------------------
 
@@ -431,6 +438,7 @@ function quarantineLabelSessionMetadata(name, error) {
     current[name].error = reason;
     current[name].summary = reason;
     current[name].metadataRejectedAt = new Date().toISOString();
+    noteTerminalOutcome(current[name]);
   });
   process.stderr.write(`[${BRAND}] ${reason}\n`);
   return labels[name];
@@ -458,28 +466,67 @@ function loadValidatedLabels() {
   return loadLabels();
 }
 
+// Label statuses whose write records an outcome (see noteTerminalOutcome).
+const TERMINAL_OUTCOME_STATUSES = new Set(['error', 'interrupted', 'done']);
+
+/**
+ * Merge `data` into label `name` inside a mutateLabels transaction. A write
+ * that sets a terminal status records a new outcome (bumps outcomeRevision),
+ * unless the row already records that very outcome (the same status and
+ * field values): recording it again would invalidate a live 529 retry claim
+ * without any new failure, so such a write is skipped. Metadata-only updates
+ * never touch the revision. Returns false when nothing was written.
+ */
+function applyLabelUpdate(current, name, data) {
+  const setsStatus = Boolean(data) && Object.prototype.hasOwnProperty.call(data, 'status');
+  if (setsStatus && TERMINAL_OUTCOME_STATUSES.has(data.status)) {
+    const fields = { ...data };
+    delete fields.status;
+    if (recordsTerminalOutcome(current[name], data.status, fields)) return false;
+  }
+  const updated = { ...current[name], ...data, updatedAt: new Date().toISOString() };
+  if (setsStatus) noteTerminalOutcome(updated);
+  assertValidLabelSessionMetadata(name, updated);
+  current[name] = updated;
+  return true;
+}
+
 function setLabel(name, data) {
-  const labels = mutateLabels((current) => {
-    const updated = { ...current[name], ...data, updatedAt: new Date().toISOString() };
-    assertValidLabelSessionMetadata(name, updated);
-    current[name] = updated;
-  });
-  return labels[name];
+  return mutateLabels((current) => applyLabelUpdate(current, name, data))[name];
 }
 
 function setLabelDone(name, data) {
-  const labels = mutateLabels((current) => {
-    const updated = {
-      ...current[name],
-      ...data,
-      status: 'done',
-      error: null,
-      updatedAt: new Date().toISOString(),
-    };
-    assertValidLabelSessionMetadata(name, updated);
-    current[name] = updated;
+  return setLabel(name, { ...data, status: 'done', error: null });
+}
+
+// The outcome status, sync and stuck record for a session the store shows completed.
+const RECOVERED_DONE_OUTCOME = Object.freeze({
+  status: 'done',
+  error: null,
+  summary: 'Recovered completed session from OpenClaw SQLite state',
+});
+
+/**
+ * Record a terminal outcome that a status, sync or stuck poll derived from
+ * what it observed, only while the label row is still the row it inspected.
+ * `seen` is retryExpectation(row) taken when the poll read the row: its run
+ * and retry attempt, status, error and outcome revision. A delayed poll can
+ * otherwise land after another poll recorded the same failure and a watcher
+ * claimed its 529 retry; writing then would bump the outcome revision and
+ * invalidate the live claim, so another continuation could be sent while the
+ * first is pending. A row that changed since it was read is left alone (the
+ * next poll observes it afresh), and so is a row that already records this
+ * outcome. Returns true only when the outcome was written: callers disarm the
+ * watchdog and report the resolution only then.
+ */
+function recordObservedOutcome(name, seen, data) {
+  let written = false;
+  mutateLabels((current) => {
+    if (!matchesRetryExpectation(current[name], seen)) return false;
+    written = applyLabelUpdate(current, name, data);
+    return written;
   });
-  return labels[name];
+  return written;
 }
 
 function effectiveCompletionSummary(entry, lastReply = null) {
@@ -640,6 +687,43 @@ function emitInFlightRefusal(payload) {
   process.exit(EXIT_IN_FLIGHT_REFUSED);
 }
 
+// -- Retry expectation (--expect-retry) -------------------------------------
+// A 529 retry's fresh-session fallback checks the label is still the error it
+// claimed and then runs `enqueue --force-retry`. An enqueue or adopt that
+// replaces the label in between would be overwritten by the forced spawn, so
+// the fallback passes the claimed state and the fresh reservation (the same
+// ledger transaction that runs the in-flight guard) refuses when the row no
+// longer matches it: nothing is written and no session is started.
+
+class RetryExpectationMismatch extends Error {
+  constructor(payload) {
+    super(`enqueue refused: label ${JSON.stringify(payload.label)} changed since the retry was claimed`);
+    this.name = 'RetryExpectationMismatch';
+    this.payload = payload;
+  }
+}
+
+/** Throw RetryExpectationMismatch unless `entry` still matches `expectRetry` (when given). */
+function assertRetryExpectation(label, entry, expectRetry) {
+  if (!expectRetry || matchesRetryExpectation(entry, expectRetry)) return;
+  const status = entry && typeof entry === 'object' && entry.status != null ? String(entry.status) : null;
+  throw new RetryExpectationMismatch({
+    ok: false,
+    refused: 'retry-changed',
+    label,
+    existing: { status },
+    message: `Refused: label "${label}" is no longer the retry state given with --expect-retry ` +
+      `(status=${JSON.stringify(status)}); another run or outcome replaced it, so no fresh session was started.`,
+  });
+}
+
+/** Machine-parseable refusal on stdout + reason on stderr, exit 6. */
+function emitRetryExpectationMismatch(payload) {
+  out(payload);
+  process.stderr.write(`[${BRAND}] ${payload.message}\n`);
+  process.exit(RETRY_EXPECTATION_MISMATCH_EXIT_CODE);
+}
+
 /**
  * Gateway route: reserve a fresh spawn on the label BEFORE the gateway call.
  * The ~15s window between a ledger check and the gateway spawn is where a
@@ -650,11 +734,12 @@ function emitInFlightRefusal(payload) {
  * row it replaced so a certain refusal can restore it, and records the run's
  * timeouts so the guard knows how long an unheartbeated claim can be live.
  */
-function claimFreshSpawn(label, { sessionKey, agent, forceRetry, timeoutSeconds, gatewayTimeoutSeconds }) {
+function claimFreshSpawn(label, { sessionKey, agent, forceRetry, expectRetry = null, timeoutSeconds, gatewayTimeoutSeconds }) {
   const claimedAt = new Date().toISOString();
   let prior = null;
   mutateLabels((labels) => {
     const existing = labels[label];
+    assertRetryExpectation(label, existing, expectRetry);
     const refusal = inflightGuardCheck(label, existing);
     if (refusal && !forceRetry) throw new InFlightRefusal(refusal);
     prior = existing && typeof existing === 'object' && !Array.isArray(existing)
@@ -815,19 +900,33 @@ function failAttributedSpawnRequired({ method, routeFlag, error }) {
 
 // -- Gateway Error Log Check ----------------------------------
 
+// A run's own lane error can be logged while the spawn RPC (15s + 5s CLI
+// grace) is still in flight, before spawnedAt is recorded.
+const LANE_ERROR_SPAWN_SLACK_MS = 30_000;
+
 /**
  * Check the gateway error log for the most recent diagnostic lane task error
  * matching a specific session key.
  *
  * Scans the last N bytes of gateway.err.log for diagnostic lane task errors
- * that reference the session key and returns the newest error line.
+ * that reference the session key and returns the newest error line. With
+ * spawnedAtMs, timestamped lines older than this run (less a small slack) are
+ * ignored, so a reused sessionKey is not failed by the previous run's error.
+ * With retryAttemptAtMs, lines older than the current 529 retry attempt are
+ * ignored too, so the error that triggered the retry is not counted again.
  *
  * @param {string} sessionKey - The session key to check
+ * @param {number} [spawnedAtMs=0] - When this run started (0 = unknown, no bound)
+ * @param {number} [retryAttemptAtMs=0] - When the current retry was sent (0 = none)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function getGatewayLaneTaskError(sessionKey) {
+function getGatewayLaneTaskError(sessionKey, spawnedAtMs = 0, retryAttemptAtMs = 0) {
   try {
-    const logPath = join(HOME_DIR, '.openclaw', 'logs', 'gateway.err.log');
+    const logPath = resolveOpenClawGatewayErrLogPath({ env: process.env, homeDir: HOME_DIR });
+    const bounds = [];
+    if (Number.isFinite(spawnedAtMs) && spawnedAtMs > 0) bounds.push(spawnedAtMs - LANE_ERROR_SPAWN_SLACK_MS);
+    if (Number.isFinite(retryAttemptAtMs) && retryAttemptAtMs > 0) bounds.push(retryAttemptAtMs);
+    const notBeforeMs = bounds.length ? Math.max(...bounds) : null;
     if (!existsSync(logPath)) return { found: false, error: null, timestamp: null };
 
     // Read last 512KB of the log (sufficient for recent errors)
@@ -851,6 +950,7 @@ function getGatewayLaneTaskError(sessionKey) {
       if (!errorMatch) continue;
 
       const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)/);
+      if (notBeforeMs !== null && tsMatch && Date.parse(tsMatch[1]) < notBeforeMs) continue;
       return {
         found: true,
         error: errorMatch[1],
@@ -869,19 +969,14 @@ function getGatewayLaneTaskError(sessionKey) {
  * matching a specific session key.
  *
  * @param {string} sessionKey - The session key to check
+ * @param {number} [spawnedAtMs=0] - When this run started (see getGatewayLaneTaskError)
+ * @param {number} [retryAttemptAtMs=0] - When the current retry was sent (see getGatewayLaneTaskError)
  * @returns {{ found: boolean, error: string|null, timestamp: string|null }}
  */
-function check529InGatewayLog(sessionKey) {
-  const OVERLOAD_PATTERNS = [
-    /529/i,
-    /failover\s*error/i,
-    /overload/i,
-    /temporarily\s+overloaded/i,
-  ];
-
-  const laneError = getGatewayLaneTaskError(sessionKey);
+function check529InGatewayLog(sessionKey, spawnedAtMs = 0, retryAttemptAtMs = 0) {
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs, retryAttemptAtMs);
   if (!laneError.found || !laneError.error) return { found: false, error: null, timestamp: null };
-  if (!OVERLOAD_PATTERNS.some(p => p.test(laneError.error))) return { found: false, error: null, timestamp: null };
+  if (!isOverloadError(laneError.error)) return { found: false, error: null, timestamp: null };
 
   return {
     found: true,
@@ -969,7 +1064,7 @@ function inspectSessionActivitySignal(sessionKey, sessionsStore) {
   };
 }
 
-function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, startupGraceMs) {
+function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, startupGraceMs, retryAttemptAtMs = 0) {
   if (!sessionKey || !sessionsStore?.[sessionKey]) {
     return { shouldResolve: false, reason: null, errorMsg: null };
   }
@@ -979,7 +1074,7 @@ function inspectSessionBootstrapFailure(sessionKey, sessionsStore, spawnedAtMs, 
     return { shouldResolve: false, reason: null, errorMsg: null };
   }
 
-  const laneError = getGatewayLaneTaskError(sessionKey);
+  const laneError = getGatewayLaneTaskError(sessionKey, spawnedAtMs, retryAttemptAtMs);
   if (laneError.found && laneError.error) {
     return {
       shouldResolve: true,
@@ -1272,9 +1367,10 @@ function getJsonlPendingToolReason(entries) {
   return null;
 }
 
-function getJsonlTerminalReplyReason(entries) {
+function getJsonlTerminalReplyReason(entries, retryAttemptAtMs = 0) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
-  const terminalReply = extractTerminalAssistantReplyFromEntries(entries);
+  // A reply from before the current 529 retry ended the retried attempt.
+  const terminalReply = extractTerminalAssistantReplyFromEntries(entries, { notBeforeMs: retryAttemptAtMs });
   if (!terminalReply) return null;
 
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -1342,13 +1438,19 @@ function checkSessionTurnAborted(labelEntry, sessionsStore) {
   if (!sessionId) return { shouldResolve: false };
 
   const entries = readJsonlTailEntries(sessionId, agent, 80);
-  const reason = getJsonlTurnAbortReason(entries);
+  // An abort from before the current 529 retry ended the retried attempt; the
+  // continuation sent into this session has not aborted.
+  const transcriptUpdatedAtMs = getSessionJsonlMtimeMs(agent, sessionId);
+  const reason = getJsonlTurnAbortReason(entries, {
+    notBeforeMs: retryAttemptBoundMs(labelEntry),
+    transcriptUpdatedAtMs,
+  });
   if (!reason) return { shouldResolve: false };
 
   return {
     shouldResolve: true,
     reason,
-    lastActivity: getSessionJsonlMtimeMs(agent, sessionId),
+    lastActivity: transcriptUpdatedAtMs,
     sessionStatus:
       typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '',
   };
@@ -1372,12 +1474,15 @@ function checkSessionTurnAborted(labelEntry, sessionsStore) {
  *                                                Pass false to get a distinct "spawn likely failed"
  *                                                reason instead of "session not found in sessions store".
  * @param {number}      [spawnedAtMs=0]  - Timestamp (ms) when the session was spawned (0 = unknown)
+ * @param {number}      [retryAttemptAtMs=0] - When the current 529 retry was sent (0 = none):
+ *                                                counts as activity; a terminal store status, a
+ *                                                transcript abort or a lane error older than it is ignored
  * @returns {{ shouldResolve: boolean, reason: string, lastActivity: number|null, is529?: boolean, errorMsg?: string }}
  */
-function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0) {
+function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFound = true, spawnedAtMs = 0, retryAttemptAtMs = 0) {
   // 0. Check gateway error log for 529/overload errors FIRST.
   //    If we find a 529, we should resolve as error, not done.
-  const logCheck = check529InGatewayLog(sessionKey);
+  const logCheck = check529InGatewayLog(sessionKey, spawnedAtMs, retryAttemptAtMs);
 
   if (sessionsStore === null) {
     // Store unavailable -- safe default is to NOT auto-resolve
@@ -1396,7 +1501,9 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
   //    can intentionally hide an externally spawned child.
   const YOUNG_SESSION_MS = 5 * 60 * 1000;
   if (!sessionsStore[sessionKey]) {
-    const ageMs = spawnedAtMs ? Date.now() - spawnedAtMs : Infinity;
+    // A 529 retry restarts the wait for the continuation to show up.
+    const startedAtMs = Math.max(spawnedAtMs || 0, retryAttemptAtMs || 0);
+    const ageMs = startedAtMs ? Date.now() - startedAtMs : Infinity;
     if (ageMs < YOUNG_SESSION_MS) {
       return {
         shouldResolve: false,
@@ -1451,10 +1558,14 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
   const updatedAtMs = toTimestampMs(entry.updatedAt);
   const lastActivityAtMs = toTimestampMs(entry.lastActivityAt);
   const jsonlMtimeMs = getSessionJsonlMtimeMs(agent, entry.sessionId);
-  const activityTimes = [updatedAtMs, lastActivityAtMs, jsonlMtimeMs].filter(t => typeof t === 'number');
+  // The current 529 retry send is activity whatever the store row says, and a
+  // terminal status recorded before it belongs to the retried attempt.
+  const staleTerminal = isStaleTerminalSessionEntry(entry, retryAttemptAtMs);
+  const activityTimes = [updatedAtMs, lastActivityAtMs, jsonlMtimeMs, retryAttemptAtMs > 0 ? retryAttemptAtMs : null]
+    .filter(t => typeof t === 'number');
   const lastActivity = activityTimes.length ? Math.max(...activityTimes) : null;
   const silenceMs = lastActivity === null ? Infinity : Date.now() - lastActivity;
-  const sessionStatus = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
+  const sessionStatus = (staleTerminal || typeof entry.status !== 'string') ? '' : entry.status.trim().toLowerCase();
 
   if (isTerminalAbnormalSessionStatus(sessionStatus)) {
     const terminalReason = entry.abortedLastRun === true
@@ -1489,7 +1600,7 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
       }
     }
     if (entries) {
-      if (getJsonlTerminalReplyReason(entries)) {
+      if (getJsonlTerminalReplyReason(entries, retryAttemptAtMs)) {
         return {
           shouldResolve: true,
           completed: true,
@@ -1517,7 +1628,10 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
 
   if (entry.sessionId) {
     const entries = readJsonlTailEntries(entry.sessionId, agent, 20);
-    const turnAbortReason = getJsonlTurnAbortReason(entries);
+    const turnAbortReason = getJsonlTurnAbortReason(entries, {
+      notBeforeMs: retryAttemptAtMs,
+      transcriptUpdatedAtMs: jsonlMtimeMs,
+    });
     if (turnAbortReason) {
       return {
         shouldResolve: true,
@@ -1535,7 +1649,7 @@ function checkSessionDone(sessionKey, sessionsStore, thresholdMs, sessionEverFou
       };
     }
 
-    const terminalReplyReason = getJsonlTerminalReplyReason(entries);
+    const terminalReplyReason = getJsonlTerminalReplyReason(entries, retryAttemptAtMs);
     if (terminalReplyReason) {
       return {
         shouldResolve: false,
@@ -1574,8 +1688,19 @@ function isRecoverableSpawnFailure(entry) {
   );
 }
 
-function recoverFalseSpawnFailure(label, entry, sessionsStore) {
+/**
+ * The status a false spawn failure would be recovered to from the canonical
+ * session store ('done' or 'running'), or null when it must stay as recorded.
+ * A 529 retry that holds a live in-flight claim on the error is left to its
+ * sender: recovering the row would change the claimed outcome, so the sender
+ * could no longer reconcile its continuation. A store row dated before the
+ * current retry attempt (see retryAttemptBoundMs) describes the retried
+ * attempt, not the continuation: a terminal row by when it ended, any other
+ * by its last update. A row with no usable time is not treated as stale.
+ */
+function falseSpawnRecoveryStatus(entry, sessionsStore, nowMs = Date.now()) {
   if (!isRecoverableSpawnFailure(entry) || !entry.sessionKey) return null;
+  if (activeRetryInFlight(entry, nowMs)) return null;
   const canonicalEntry = sessionsStore?.[entry.sessionKey];
   if (!canonicalEntry) return null;
   const canonicalStatus = typeof canonicalEntry.status === 'string'
@@ -1583,14 +1708,37 @@ function recoverFalseSpawnFailure(label, entry, sessionsStore) {
     : '';
   if (isTerminalAbnormalSessionStatus(canonicalStatus)) return null;
 
-  const recoveredStatus = canonicalStatus === 'done' ? 'done' : 'running';
-  setLabel(label, {
-    status: recoveredStatus,
-    error: null,
-    summary: recoveredStatus === 'done'
-      ? 'Recovered completed session from OpenClaw SQLite state'
-      : null,
-    ...(canonicalEntry.sessionId ? { sessionId: canonicalEntry.sessionId } : {}),
+  const retryBoundMs = retryAttemptBoundMs(entry);
+  if (canonicalStatus === 'done') {
+    return isStaleTerminalSessionEntry(canonicalEntry, retryBoundMs) ? null : 'done';
+  }
+  return predatesRetryAttempt(canonicalEntry.updatedAt, retryBoundMs) ? null : 'running';
+}
+
+function recoverFalseSpawnFailure(label, entry, sessionsStore) {
+  if (!falseSpawnRecoveryStatus(entry, sessionsStore)) return null;
+  let recoveredStatus = null;
+  mutateLabels((current) => {
+    // Decide again on the row as it is under the lock: a retry may have
+    // claimed it (or another writer changed it) since it was read.
+    const live = current[label];
+    const target = falseSpawnRecoveryStatus(live, sessionsStore);
+    if (!target) return false;
+    const canonicalEntry = sessionsStore[live.sessionKey];
+    const updated = {
+      ...live,
+      status: target,
+      error: null,
+      summary: target === 'done'
+        ? 'Recovered completed session from OpenClaw SQLite state'
+        : null,
+      ...(canonicalEntry.sessionId ? { sessionId: canonicalEntry.sessionId } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    noteTerminalOutcome(updated);
+    assertValidLabelSessionMetadata(label, updated);
+    current[label] = updated;
+    recoveredStatus = target;
   });
   return recoveredStatus;
 }
@@ -1609,10 +1757,38 @@ function isTerminalAbnormalSessionStatus(status) {
   return TERMINAL_ABNORMAL_SESSION_STATUSES.has(status);
 }
 
-function hasTerminalSessionStoreStatus(sessionEntry) {
+/**
+ * When a session-store row's terminal state was recorded, in ms: the projected
+ * `endedAt` (the SQLite window's ended_at), falling back to `updatedAt` when
+ * the row has none. For SQLite sessions `updatedAt` is the newest of the node,
+ * window and transcript times, so observing an old ended window refreshes it;
+ * it only stands in for the end time when nothing better is recorded.
+ */
+function terminalSessionEntryTimestampMs(sessionEntry) {
+  const endedAtMs = toTimestampMs(sessionEntry?.endedAt);
+  return endedAtMs !== null && endedAtMs > 0 ? endedAtMs : toTimestampMs(sessionEntry?.updatedAt);
+}
+
+/**
+ * A terminal session-store row that ended before the current 529 retry
+ * attempt (see retryAttemptBoundMs) is the retried attempt's end state, not
+ * the continuation's. A row with no usable end or update time is not treated
+ * as stale.
+ */
+function isStaleTerminalSessionEntry(sessionEntry, retryAttemptAtMs = 0) {
+  if (!Number.isFinite(retryAttemptAtMs) || retryAttemptAtMs <= 0) return false;
   const sessionStatus =
     typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '';
-  return TERMINAL_SESSION_STATUSES.has(sessionStatus);
+  if (!TERMINAL_SESSION_STATUSES.has(sessionStatus)) return false;
+  const terminalAtMs = terminalSessionEntryTimestampMs(sessionEntry);
+  return terminalAtMs !== null && terminalAtMs < retryAttemptAtMs;
+}
+
+function hasTerminalSessionStoreStatus(sessionEntry, retryAttemptAtMs = 0) {
+  const sessionStatus =
+    typeof sessionEntry?.status === 'string' ? sessionEntry.status.trim().toLowerCase() : '';
+  return TERMINAL_SESSION_STATUSES.has(sessionStatus)
+    && !isStaleTerminalSessionEntry(sessionEntry, retryAttemptAtMs);
 }
 
 // -- Watchdog Helpers -----------------------------------------
@@ -2149,7 +2325,7 @@ async function activateDispatchRun({
     }
   }
   if (!spawnConfirmed) {
-    const laneError = getGatewayLaneTaskError(sessionKey);
+    const laneError = getGatewayLaneTaskError(sessionKey, toTimestampMs(getLabel(label)?.spawnedAt) || 0);
     if (laneError.found && laneError.error) {
       const spawnError = `spawn-failure: ${laneError.error}`;
       process.stderr.write(`[${agentBrand}] WARNING: ${spawnError}\n`);
@@ -2240,6 +2416,7 @@ function prepareAttributedSpawn({
   monitor,
   requestedModel,
   forceRetry,
+  expectRetry = null,
 }) {
   // sessions_spawn carries model and thinking for a new child; sessions_send
   // has neither, so a continuation applies explicitly requested overrides to
@@ -2288,6 +2465,7 @@ function prepareAttributedSpawn({
     // and is left unchanged in v1.
     mutateLabels((labels) => {
       if (isFresh) {
+        assertRetryExpectation(label, labels[label], expectRetry);
         const refusal = inflightGuardCheck(label, labels[label]);
         if (refusal && !forceRetry) throw new InFlightRefusal(refusal);
       }
@@ -2348,6 +2526,7 @@ function prepareAttributedSpawn({
       }
     }
     if (err instanceof InFlightRefusal) emitInFlightRefusal(err.payload);
+    if (err instanceof RetryExpectationMismatch) emitRetryExpectationMismatch(err.payload);
     die(`could not record ${AWAITING_SPAWN} label: ${err.message}`);
   }
 
@@ -2420,6 +2599,12 @@ function prepareAttributedSpawn({
  *                        heartbeat for 3 min; a run that never pings, after its gateway
  *                        timeout plus 3 min; awaiting-spawn over 15 min) are taken over
  *                        without the flag. Reuse mode is unchanged (v1 caveat).
+ *   --expect-retry <json>  Fresh spawns only: the retry state the caller claimed
+ *                        ({"attempt":{...},"status","error","outcomeRevision"}, as
+ *                        overload.mjs retryExpectation builds it). The fresh
+ *                        reservation refuses (exit 6, JSON { refused: "retry-changed" })
+ *                        when the label no longer matches it, so a 529 retry's
+ *                        --force-retry fallback never overwrites a replacement run.
  *   --session-key <key>      Explicit session key override
  *   --model <string>         Model override (e.g. anthropic/claude-sonnet-4-6)
  *   --spawn-via <route>      auto|gateway|tool (default: auto). auto uses tool in an
@@ -2550,6 +2735,14 @@ async function cmdEnqueue(flags) {
   // forcedRetryAt. Reuse mode continues the row's own session and is not
   // guarded in v1 (documented caveat).
   const forceRetry      = !!flags['force-retry'];
+  let expectRetry       = null;
+  if (flags['expect-retry'] !== undefined) {
+    try {
+      expectRetry = parseRetryExpectation(flags['expect-retry']);
+    } catch (error) {
+      die(error.message, 2);
+    }
+  }
 
   // -- Watchdog monitoring flags -----------------------------
   const noMonitorRaw    = flags['no-monitor'];
@@ -2602,6 +2795,7 @@ async function cmdEnqueue(flags) {
   }
 
   const isFresh = !sessionKey;
+  if (expectRetry && !isFresh) die('--expect-retry applies only to a fresh spawn (--mode fresh, no --session-key)', 2);
   if (isFresh && spawnVia !== 'tool') {
     sessionKey = makeSessionKey(agent);
   }
@@ -2644,6 +2838,7 @@ async function cmdEnqueue(flags) {
       monitor,
       requestedModel: flags.model || null,
       forceRetry,
+      expectRetry,
     });
     return;
   }
@@ -2673,11 +2868,13 @@ async function cmdEnqueue(flags) {
         sessionKey,
         agent,
         forceRetry,
+        expectRetry,
         timeoutSeconds: timeoutS,
         gatewayTimeoutSeconds: gatewayTimeoutS,
       });
     } catch (err) {
       if (err instanceof InFlightRefusal) emitInFlightRefusal(err.payload);
+      if (err instanceof RetryExpectationMismatch) emitRetryExpectationMismatch(err.payload);
       throw err;
     }
   }
@@ -3143,6 +3340,36 @@ function describeAwaitingSpawn(label, entry) {
 }
 
 /**
+ * The terminal outcome a status, sync or stuck poll records for a session
+ * that checkSessionDone resolved: a 529 error, done or interrupted. `verb`
+ * opens the summary ("Auto-resolved", "Synced"). Returns the label update and
+ * how to report it.
+ */
+function observedSessionOutcome(check, verb) {
+  if (check.is529) {
+    return {
+      action: '529 error',
+      data: {
+        status:  'error',
+        error:   check.errorMsg || `529/overload: ${check.reason}`,
+        summary: `${verb} as error: ${check.reason}`,
+      },
+    };
+  }
+  if (check.completed) return { action: 'done', data: RECOVERED_DONE_OUTCOME };
+  return {
+    action: 'interrupted',
+    data: {
+      status:  'interrupted',
+      summary: buildAutoResolvedIncompleteSummary({
+        sessionStatus: check.sessionStatus,
+        reason: check.reason,
+      }),
+    },
+  };
+}
+
+/**
  * status -- show session status for a label.
  * Syncs from gateway state for "running" sessions before returning.
  *
@@ -3161,7 +3388,7 @@ function cmdStatus(flags) {
 
   // No session is tracked until adopt, so liveness and auto-resolution do not apply.
   if (entry.status === AWAITING_SPAWN) {
-    out(describeAwaitingSpawn(label, entry));
+    out({ ...describeAwaitingSpawn(label, entry), retryExpectation: retryExpectation(entry) });
     return;
   }
 
@@ -3177,6 +3404,9 @@ function cmdStatus(flags) {
     syncAction = `recovered false spawn failure from OpenClaw SQLite state (${recoveredStatus})`;
     entry = getLabel(label);
   }
+  // The row this poll inspected: an outcome it observes is written only while
+  // the row is still this one (see recordObservedOutcome).
+  const seen = retryExpectation(entry);
 
   // For "running" sessions, check sessions store and auto-resolve if done
   if (entry.status === 'running' && entry.sessionKey) {
@@ -3190,28 +3420,31 @@ function cmdStatus(flags) {
           sessionsStore,
           spawnedAtMs,
           STARTUP_GRACE_MS,
+          retryAttemptBoundMs(entry),
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      setLabel(label, {
+      if (recordObservedOutcome(label, seen, {
         status:  'error',
         error:   bootstrapFailure.errorMsg,
         summary: `Auto-resolved as spawn failure: ${bootstrapFailure.reason}`,
-      });
-      syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
-      disarmWatchdog(label);
+      })) {
+        syncAction = `auto-resolved as spawn failure: ${bootstrapFailure.reason}`;
+        disarmWatchdog(label);
+      }
     } else {
       const turnAbortCheck = checkSessionTurnAborted(entry, sessionsStore);
       if (turnAbortCheck.shouldResolve) {
-        setLabel(label, {
+        if (recordObservedOutcome(label, seen, {
           status:  'interrupted',
           summary: buildAutoResolvedIncompleteSummary({
             sessionStatus: turnAbortCheck.sessionStatus,
             reason: turnAbortCheck.reason,
           }),
-        });
-        syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
-        disarmWatchdog(label);
+        })) {
+          syncAction = `auto-resolved as interrupted: ${turnAbortCheck.reason}`;
+          disarmWatchdog(label);
+        }
       } else {
         // -- Heartbeat-based liveness guard --------------------------------
         // The watcher process writes lastPing every 60s while the session is
@@ -3236,10 +3469,11 @@ function cmdStatus(flags) {
         const sessionEntry = sessionsStore?.[entry.sessionKey];
 
         let check;
-        if (hasTerminalSessionStoreStatus(sessionEntry)) {
+        if (hasTerminalSessionStoreStatus(sessionEntry, retryAttemptBoundMs(entry))) {
           // A gateway-recorded terminal status should win immediately, even if
-          // the watcher heartbeat is still fresh from just before the abort.
-          check = checkSessionDone(entry.sessionKey, sessionsStore, idleThresholdMs, true, spawnedAtMs);
+          // the watcher heartbeat is still fresh from just before the abort
+          // (unless it predates the current 529 retry attempt).
+          check = checkSessionDone(entry.sessionKey, sessionsStore, idleThresholdMs, true, spawnedAtMs, retryAttemptBoundMs(entry));
         } else if (ageMs < STARTUP_GRACE_MS) {
           // Within startup grace -- never auto-resolve
           check = { shouldResolve: false };
@@ -3251,40 +3485,22 @@ function cmdStatus(flags) {
           } else {
             // Ping stale OR past hard ceiling: fall through to session store check
             const thresh = ageMs >= hardCeilingMs ? livenessPolicy.hardTimeoutIdleMs : idleThresholdMs;
-            check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs);
+            check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs, retryAttemptBoundMs(entry));
           }
         } else {
           // No lastPing -- backward compat (sessions dispatched before heartbeat feature).
           // Use idleThresholdMs (job-aware) instead of the old hardcoded 10 min.
           const thresh = ageMs >= hardCeilingMs ? livenessPolicy.hardTimeoutIdleMs : idleThresholdMs;
-          check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs);
+          check = checkSessionDone(entry.sessionKey, sessionsStore, thresh, true, spawnedAtMs, retryAttemptBoundMs(entry));
         }
 
         if (check.shouldResolve) {
-          if (check.is529) {
-            setLabel(label, {
-              status:  'error',
-              error:   check.errorMsg || `529/overload: ${check.reason}`,
-              summary: `Auto-resolved as error: ${check.reason}`,
-            });
-            syncAction = `auto-resolved as 529 error: ${check.reason}`;
-          } else if (check.completed) {
-            setLabelDone(label, {
-              summary: 'Recovered completed session from OpenClaw SQLite state',
-            });
-            syncAction = `auto-resolved as done: ${check.reason}`;
-          } else {
-            setLabel(label, {
-              status:  'interrupted',
-              summary: buildAutoResolvedIncompleteSummary({
-                sessionStatus: check.sessionStatus,
-                reason: check.reason,
-              }),
-            });
-            syncAction = `auto-resolved as interrupted: ${check.reason}`;
+          const resolved = observedSessionOutcome(check, 'Auto-resolved');
+          if (recordObservedOutcome(label, seen, resolved.data)) {
+            syncAction = `auto-resolved as ${resolved.action}: ${check.reason}`;
+            // Disarm watchdog when session is auto-resolved
+            disarmWatchdog(label);
           }
-          // Disarm watchdog when session is auto-resolved
-          disarmWatchdog(label);
         }
       }
     }
@@ -3297,11 +3513,12 @@ function cmdStatus(flags) {
       if (sessionEntry.sessionId && entry.sessionId !== sessionEntry.sessionId) {
         setLabel(label, { sessionId: sessionEntry.sessionId });
       }
+      // A 529 retry sent into this session is activity: until the continuation
+      // writes the store row, age it from the retry rather than the old row.
+      const activityAtMs = Math.max(toTimestampMs(sessionEntry.updatedAt) ?? 0, retryAttemptBoundMs(entry));
       liveness = {
         updatedAt: sessionEntry.updatedAt,
-        ageMs:     sessionEntry.updatedAt
-          ? Date.now() - (typeof sessionEntry.updatedAt === 'number' ? sessionEntry.updatedAt : new Date(sessionEntry.updatedAt).getTime())
-          : null,
+        ageMs:     activityAtMs > 0 ? Date.now() - activityAtMs : null,
         sessionId: sessionEntry.sessionId,
         status:    sessionEntry.status || null,
         abortedLastRun:
@@ -3340,6 +3557,11 @@ function cmdStatus(flags) {
     delivery:   buildDispatchDeliverySurface(current),
     error:      current.error || null,
     liveness,
+    // The row this response describes (run, retry attempt, status, error,
+    // outcome revision): a watcher fences the outcome it records for a reply
+    // selected from this response against it, instead of re-reading the
+    // ledger after the fact (a replacement run may hold the label by then).
+    retryExpectation: retryExpectation(current),
     ...(syncAction ? { syncAction } : {}),
   });
 }
@@ -3411,6 +3633,8 @@ async function cmdStuck(flags) {
       }
     }
     if (entry.status !== 'running') continue;
+    // The row this poll inspected (see recordObservedOutcome).
+    const seen = retryExpectation(entry);
 
     // -- Per-job timeout: don't flag until the job's own timeout has elapsed --
     const jobTimeoutMs      = entry.timeoutSeconds ? entry.timeoutSeconds * 1000 : 0;
@@ -3433,39 +3657,22 @@ async function cmdStuck(flags) {
 
     // -- Check sessions store state before alerting -----------
     const stuckSessionsStore = getSessionsStoreForEntry(entry);
-    const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt);
+    const check = checkSessionDone(entry.sessionKey, stuckSessionsStore, effectiveThreshMs, true, spawnedAt, retryAttemptBoundMs(entry));
 
     if (check.shouldResolve) {
-      // Gateway says this session is done -- auto-mark and skip alert
-      if (check.is529) {
-        setLabel(name, {
-          status:  'error',
-          error:   check.errorMsg || `529/overload: ${check.reason}`,
-          summary: `Auto-resolved as error: ${check.reason}`,
-        });
-        autoResolved.push({ label: name, reason: `529 error: ${check.reason}` });
-      } else if (check.completed) {
-        setLabelDone(name, {
-          summary: 'Recovered completed session from OpenClaw SQLite state',
-        });
-        autoResolved.push({ label: name, reason: check.reason });
-      } else {
-        setLabel(name, {
-          status:  'interrupted',
-          summary: buildAutoResolvedIncompleteSummary({
-            sessionStatus: check.sessionStatus,
-            reason: check.reason,
-          }),
-        });
-        autoResolved.push({ label: name, reason: check.reason });
+      // Gateway says this session is done -- auto-mark and skip alert. A row
+      // that changed since it was read is neither resolved nor reported stuck.
+      const resolved = observedSessionOutcome(check, 'Auto-resolved');
+      if (recordObservedOutcome(name, seen, resolved.data)) {
+        autoResolved.push({ label: name, reason: check.is529 ? `529 error: ${check.reason}` : check.reason });
+        // Disarm watchdog when session is auto-resolved
+        disarmWatchdog(name);
       }
-      // Disarm watchdog when session is auto-resolved
-      disarmWatchdog(name);
       continue;
     }
 
     // Session is still active (or gateway unavailable) -- evaluate as potentially stuck
-    const lastActivity = check.lastActivity || spawnedAt;
+    const lastActivity = check.lastActivity || Math.max(spawnedAt, retryAttemptBoundMs(entry));
     const silenceMs    = Date.now() - lastActivity;
 
     if (silenceMs >= effectiveThreshMs) {
@@ -3539,23 +3746,42 @@ function cmdSync(flags) {
     return syncStoreByAgent[ag];
   }
 
+  // A dry run reports what a real sync would write. A real sync writes, and
+  // reports, an outcome only while the row is still the one it inspected
+  // (see recordObservedOutcome).
+  function resolveSynced(name, seen, change, data) {
+    if (dryRun) {
+      changes.push(change);
+      return;
+    }
+    if (recordObservedOutcome(name, seen, data)) {
+      changes.push(change);
+      disarmWatchdog(name);
+    }
+  }
+
   for (const [name, originalEntry] of Object.entries(labels)) {
     let entry = originalEntry;
     const syncStore = getSyncStore(entry);
-    if (isRecoverableSpawnFailure(entry) && syncStore?.[entry.sessionKey]) {
-      const canonicalStatus = syncStore[entry.sessionKey]?.status;
-      const targetStatus = canonicalStatus === 'done' ? 'done' : 'running';
-      changes.push({
-        label: name,
-        from: entry.status,
-        to: targetStatus,
-        reason: 'canonical OpenClaw SQLite session exists',
-      });
+    // The same decision recovery makes, so --dry-run reports only what a
+    // real sync would change (a live 529 retry claim and rows from before the
+    // retry attempt are left alone).
+    const targetStatus = falseSpawnRecoveryStatus(entry, syncStore);
+    if (targetStatus) {
+      const recovered = dryRun ? targetStatus : recoverFalseSpawnFailure(name, entry, syncStore);
+      if (recovered) {
+        changes.push({
+          label: name,
+          from: entry.status,
+          to: recovered,
+          reason: 'canonical OpenClaw SQLite session exists',
+        });
+      }
       if (dryRun) continue;
-      recoverFalseSpawnFailure(name, entry, syncStore);
       entry = getLabel(name) || entry;
     }
     if (entry.status !== 'running') continue;
+    const seen = retryExpectation(entry);
 
     const spawnedAtMs = entry.spawnedAt ? new Date(entry.spawnedAt).getTime() : 0;
     const elapsedMs   = Date.now() - spawnedAtMs;
@@ -3567,34 +3793,27 @@ function cmdSync(flags) {
           syncStore,
           spawnedAtMs,
           STARTUP_GRACE_MS_SYNC,
+          retryAttemptBoundMs(entry),
         )
       : { shouldResolve: false, reason: null, errorMsg: null };
     if (bootstrapFailure.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status: 'error',
-          error: bootstrapFailure.errorMsg,
-          summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
-        });
-        disarmWatchdog(name);
-      }
+      resolveSynced(name, seen, { label: name, from: 'running', to: 'error', reason: bootstrapFailure.reason }, {
+        status: 'error',
+        error: bootstrapFailure.errorMsg,
+        summary: `Synced as spawn failure: ${bootstrapFailure.reason}`,
+      });
       continue;
     }
 
     const turnAbortCheck = checkSessionTurnAborted(entry, syncStore);
     if (turnAbortCheck.shouldResolve) {
-      changes.push({ label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason });
-      if (!dryRun) {
-        setLabel(name, {
-          status:  'interrupted',
-          summary: buildAutoResolvedIncompleteSummary({
-            sessionStatus: turnAbortCheck.sessionStatus,
-            reason: turnAbortCheck.reason,
-          }),
-        });
-        disarmWatchdog(name);
-      }
+      resolveSynced(name, seen, { label: name, from: 'running', to: 'interrupted', reason: turnAbortCheck.reason }, {
+        status:  'interrupted',
+        summary: buildAutoResolvedIncompleteSummary({
+          sessionStatus: turnAbortCheck.sessionStatus,
+          reason: turnAbortCheck.reason,
+        }),
+      });
       continue;
     }
 
@@ -3610,33 +3829,11 @@ function cmdSync(flags) {
     const hardCeilingMsSync = syncPolicy.hardCeilingMs;
     const sessionEntry = syncStore?.[entry.sessionKey];
 
-    if (hasTerminalSessionStoreStatus(sessionEntry)) {
-      const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs);
+    if (hasTerminalSessionStoreStatus(sessionEntry, retryAttemptBoundMs(entry))) {
+      const check = checkSessionDone(entry.sessionKey, syncStore, idleThresholdMsSync, true, spawnedAtMs, retryAttemptBoundMs(entry));
       if (!check.shouldResolve) continue;
-      const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
-        disarmWatchdog(name);
-      }
+      const resolved = observedSessionOutcome(check, 'Synced');
+      resolveSynced(name, seen, { label: name, from: 'running', to: resolved.data.status, reason: check.reason }, resolved.data);
       continue;
     }
 
@@ -3649,34 +3846,11 @@ function cmdSync(flags) {
     }
 
     const syncThresh = elapsedMs >= hardCeilingMsSync ? syncPolicy.hardTimeoutIdleMs : idleThresholdMsSync;
-    const check = checkSessionDone(entry.sessionKey, syncStore, syncThresh, true, spawnedAtMs);
+    const check = checkSessionDone(entry.sessionKey, syncStore, syncThresh, true, spawnedAtMs, retryAttemptBoundMs(entry));
 
     if (check.shouldResolve) {
-      const newStatus = check.is529 ? 'error' : check.completed ? 'done' : 'interrupted';
-      changes.push({ label: name, from: 'running', to: newStatus, reason: check.reason });
-      if (!dryRun) {
-        if (check.is529) {
-          setLabel(name, {
-            status:  'error',
-            error:   check.errorMsg || `529/overload: ${check.reason}`,
-            summary: `Synced as error: ${check.reason}`,
-          });
-        } else if (check.completed) {
-          setLabelDone(name, {
-            summary: 'Recovered completed session from OpenClaw SQLite state',
-          });
-        } else {
-          setLabel(name, {
-            status:  'interrupted',
-            summary: buildAutoResolvedIncompleteSummary({
-              sessionStatus: check.sessionStatus,
-              reason: check.reason,
-            }),
-          });
-        }
-        // Disarm watchdog when session is synced as interrupted
-        disarmWatchdog(name);
-      }
+      const resolved = observedSessionOutcome(check, 'Synced');
+      resolveSynced(name, seen, { label: name, from: 'running', to: resolved.data.status, reason: check.reason }, resolved.data);
     }
   }
 
@@ -3723,9 +3897,16 @@ function cmdResult(flags) {
     }
   }
 
+  // After a 529 retry, a reply from before the retry (by the reply's own time,
+  // whatever the transcript's or store's freshness says) is the retried
+  // attempt's, not this attempt's result, and so is one nothing dates: keep it
+  // as a diagnostic only. The same bound applies to the gateway history below.
+  const resultRetryBoundMs = retryAttemptBoundMs(entry);
+  const currentAttemptOnly = { notBeforeMs: resultRetryBoundMs };
+
   if (recoverySessionId) {
     const jsonlEntries = readJsonlTailEntries(recoverySessionId, resultAgent, 200);
-    const terminalReply = extractTerminalAssistantReplyFromEntries(jsonlEntries);
+    const terminalReply = extractTerminalAssistantReplyFromEntries(jsonlEntries, currentAttemptOnly);
     const jsonlDiagnostic = extractLastMeaningfulAssistantReplyFromEntries(jsonlEntries);
     artifactEvidence = getJsonlArtifactEvidence(jsonlEntries);
 
@@ -3737,15 +3918,19 @@ function cmdResult(flags) {
       diagnosticReply = jsonlDiagnostic;
       if (!recoverySource) recoverySource = 'jsonl-diagnostic';
     }
+    const currentDiagnostic = jsonlDiagnostic
+      ? extractLastMeaningfulAssistantReplyFromEntries(jsonlEntries, currentAttemptOnly)
+      : null;
     if (
       !lastReply
-      && jsonlDiagnostic
+      && currentDiagnostic
       && typeof resultSessionEntry?.status === 'string'
       && resultSessionEntry.status.trim().toLowerCase() === 'done'
+      && !isStaleTerminalSessionEntry(resultSessionEntry, resultRetryBoundMs)
     ) {
       // A canonical SQLite lifecycle status of done is terminal evidence even
       // when provider-specific transcript rows omit legacy stop_reason fields.
-      lastReply = jsonlDiagnostic;
+      lastReply = currentDiagnostic;
       recoverySource = 'sqlite-done';
     }
   }
@@ -3762,7 +3947,7 @@ function cmdResult(flags) {
       }
 
       if (!lastReply && result?.messages?.length) {
-        const historyTerminal = extractTerminalAssistantReplyFromEntries(result.messages);
+        const historyTerminal = extractTerminalAssistantReplyFromEntries(result.messages, currentAttemptOnly);
         if (historyTerminal) {
           lastReply = historyTerminal;
           recoverySource = 'history-terminal';
@@ -4213,7 +4398,7 @@ async function cmdSend(flags, subcommand = 'send') {
   let sessionKey = directKey;
   if (!sessionKey) {
     const entry = getLabel(label);
-    if (!entry?.sessionKey) die(`No session found for label "${label}"`);
+    if (!entry?.sessionKey) die(`No session found for label "${label}"`, SEND_NOT_DELIVERED_EXIT_CODE);
     sessionKey = entry.sessionKey;
   }
   try {
@@ -4262,6 +4447,12 @@ async function cmdSend(flags, subcommand = 'send') {
   } catch (err) {
     if (isAttributionRefusal(err)) {
       failAttributedSpawnRequired({ method: 'agent', routeFlag: '--send-via', error: err });
+    }
+    // A typed pre-mutation refusal proves no turn started; callers (the 529
+    // retry) may then fall back to a fresh session. Anything else, including a
+    // timeout, may have delivered the message and keeps the generic exit 1.
+    if (isDefiniteGatewayRejection(err)) {
+      die(`Failed to send message (gateway rejected it, not delivered): ${err.message}`, SEND_NOT_DELIVERED_EXIT_CODE);
     }
     die(`Failed to send message: ${err.message}`);
   }
@@ -4392,6 +4583,8 @@ Subcommands:
             without it a fresh enqueue is refused with exit 4 and JSON { refused: "in-flight" };
             stale rows -- no heartbeat for 3 min; a run that never pings, after its gateway
             timeout plus 3 min; awaiting-spawn over 15 min -- are taken over without the flag)
+           [--expect-retry <json>]  (fresh spawns: refuse with exit 6 and JSON { refused: "retry-changed" }
+            unless the label is still this claimed retry state; used by the 529 retry fallback)
            (stdin is auto-read when piped and no explicit message source is set)
            (from an OpenClaw agent exec shell, auto prints a sessions_spawn call for the
             agent to make and records the label as awaiting-spawn; see adopt)

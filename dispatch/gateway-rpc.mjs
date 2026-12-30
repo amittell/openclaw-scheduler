@@ -150,8 +150,22 @@ export function assertGatewayRpcSuccess(method, response) {
 }
 
 /**
+ * A typed gateway envelope: `ok: true`, or `ok: false` with an error. Only
+ * this shape is authoritative when the CLI process itself failed.
+ */
+function isTypedGatewayEnvelope(response) {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) return false;
+  if (response.ok === true) return true;
+  return response.ok === false && response.error != null;
+}
+
+/**
  * Invoke `openclaw gateway call` and reject RPC error envelopes even when the
  * CLI process exits zero (the current OpenClaw CLI contract).
+ *
+ * When the CLI exits non-zero or times out, only a typed envelope on stdout is
+ * taken as the outcome. Untyped JSON (for example a plugin's structured log
+ * line) and anything on stderr never turn a failed call into a success.
  */
 export function callGatewayRpc(method, params = {}, opts = {}) {
   const timeout = opts.timeout || 15000;
@@ -178,18 +192,56 @@ export function callGatewayRpc(method, params = {}, opts = {}) {
 
     const stdout = error?.stdout ? String(error.stdout) : '';
     const stderr = error?.stderr ? String(error.stderr) : '';
-    for (const candidate of [stdout, stderr]) {
-      if (!candidate.trim()) continue;
-      try {
-        return assertGatewayRpcSuccess(method, parseGatewayCliJson(candidate));
-      } catch (parsedError) {
-        if (parsedError instanceof GatewayRpcError) throw parsedError;
-      }
+    if (stdout.trim()) {
+      let response = null;
+      try { response = parseGatewayCliJson(stdout); } catch { /* not an envelope */ }
+      if (isTypedGatewayEnvelope(response)) return assertGatewayRpcSuccess(method, response);
     }
 
     throw new Error(
       `gateway call ${method} failed: ${stderr.trim() || stdout.trim() || error?.message || 'unknown error'}`,
       { cause: error },
     );
+  }
+}
+
+function writeDispatchLog(message) {
+  process.stderr.write(`[dispatch] ${message}\n`);
+}
+
+/**
+ * Send a steer message into a running session. Returns true only when the
+ * gateway accepted it; a refusal, timeout or transport error returns false and
+ * is logged, so callers never act on a steer that did not happen.
+ */
+export function steerSessionViaGateway(sessionKey, message, opts = {}) {
+  const { log = writeDispatchLog, ...rpcOpts } = opts;
+  try {
+    callGatewayRpc('agent', {
+      message,
+      sessionKey,
+      deliver: false,
+      lane: 'nested',
+    }, { timeout: 15000, ...rpcOpts });
+    return true;
+  } catch (error) {
+    log(`steer failed for ${sessionKey}: ${error.message}`);
+    return false;
+  }
+}
+
+/**
+ * Kill a session via the gateway subagents API. Returns true only when the
+ * gateway accepted the kill; otherwise logs the reason and returns false (the
+ * session may still be running).
+ */
+export function killSessionViaGateway(sessionKey, opts = {}) {
+  const { log = writeDispatchLog, ...rpcOpts } = opts;
+  try {
+    callGatewayRpc('subagents.kill', { target: sessionKey }, { timeout: 10000, ...rpcOpts });
+    return true;
+  } catch (error) {
+    log(`kill failed for ${sessionKey}: ${error.message}`);
+    return false;
   }
 }

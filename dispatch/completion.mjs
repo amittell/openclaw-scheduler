@@ -1,3 +1,5 @@
+import { postdatesRetryAttempt } from './overload.mjs';
+
 const MAX_DELIVERY_SENTENCES = 5;
 const MAX_DELIVERY_CHARS = 700;
 const MAX_LIST_ITEMS = 3;
@@ -1352,7 +1354,11 @@ function extractEntryText(entry) {
   return normalizeCompletionText(extractTextSegments(entry.content).join('').trim());
 }
 
-export function extractLastMeaningfulAssistantReplyFromEntries(entries) {
+// With `notBeforeMs` (the current 529 retry attempt, see retryAttemptBoundMs
+// in overload.mjs) the reply found must itself be dated at or after it: one
+// from before (or that nothing dates) belongs to the attempt being retried,
+// so these return null for it. Leave it out for a diagnostic.
+export function extractLastMeaningfulAssistantReplyFromEntries(entries, { notBeforeMs = 0 } = {}) {
   if (!Array.isArray(entries)) return null;
 
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -1361,13 +1367,15 @@ export function extractLastMeaningfulAssistantReplyFromEntries(entries) {
     if (entryHasToolUse(entry)) continue;
 
     const text = extractEntryText(entry);
-    if (isMeaningfulCompletionText(text)) return text;
+    if (isMeaningfulCompletionText(text)) {
+      return postdatesRetryAttempt(entry, notBeforeMs) ? text : null;
+    }
   }
 
   return null;
 }
 
-export function extractTerminalAssistantReplyFromEntries(entries) {
+export function extractTerminalAssistantReplyFromEntries(entries, { notBeforeMs = 0 } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
 
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -1382,7 +1390,7 @@ export function extractTerminalAssistantReplyFromEntries(entries) {
       if (!isMeaningfulCompletionText(text)) return null;
 
       const stopReason = entry.stop_reason ?? entry.stopReason ?? null;
-      return stopReason === 'end_turn' ? text : null;
+      return stopReason === 'end_turn' && postdatesRetryAttempt(entry, notBeforeMs) ? text : null;
     }
 
     if (entry.role === 'user') {

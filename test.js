@@ -6420,13 +6420,19 @@ const [,,sub,...rest] = process.argv;
 const counterFile = ${JSON.stringify(grCounterFile)};
 
 if (sub === 'status') {
-  // Always return session-not-found -- watcher should retry up to MAX then fail
+  // Always return session-not-found -- watcher should retry up to MAX then fail.
+  // Like the real status, report the session the label row holds now (each
+  // respawn below gives it a new one).
+  let currentKey = 'agent:main:subagent:gr-uuid';
+  try {
+    currentKey = JSON.parse(readFileSync(${JSON.stringify(mockLabelsGwRetry)}, 'utf8'))['test-gr']?.sessionKey || currentKey;
+  } catch {}
   process.stdout.write(JSON.stringify({
     ok: true,
     label: 'test-gr',
     status: 'done',
     summary: 'Auto-resolved: session not found in sessions store',
-    sessionKey: 'agent:main:subagent:gr-uuid',
+    sessionKey: currentKey,
     liveness: { error: 'session not found in sessions store' },
   }) + '\\n');
 } else if (sub === 'result') {
@@ -6509,13 +6515,13 @@ console.log('\n-- Watcher timeout markLabelError --');
     'utf8'
   );
   // Timeout paths should call markLabelError, not markDoneSync, before exit(1)
-  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`)'),
+  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- token telemetry unavailable`, replySelection)'),
     'timeout: markLabelError used for token-telemetry-unavailable path');
-  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`)'),
+  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- token telemetry lost`, replySelection)'),
     'timeout: markLabelError used for token-telemetry-lost path');
-  assert(watcherSrc.includes("markLabelError(label, 'timed out -- killed after steer attempts (no result captured)')"),
+  assert(watcherSrc.includes("markLabelError(label, 'timed out -- killed after steer attempts (no result captured)', replySelection)"),
     'timeout: markLabelError used for steer-kill path');
-  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`)'),
+  assert(watcherSrc.includes('markLabelError(label, `timed out after ${timeoutS}s -- killed after steer attempts`, replySelection)'),
     'timeout: markLabelError used for final killed-after-steer path');
   assert(watcherSrc.includes('isGatewayRestartKill'), 'gw-kill: isGatewayRestartKill function present');
   assert(watcherSrc.includes('MAX_GW_RESTART_RETRIES'), 'gw-kill: MAX_GW_RESTART_RETRIES constant present');
