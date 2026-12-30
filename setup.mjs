@@ -19,7 +19,13 @@ import os from 'os';
 import { execFileSync } from 'child_process';
 
 import { fileURLToPath } from 'url';
-import { ensureSchedulerDbParent, resolveSchedulerDbPath, resolveServiceWorkingDirectory } from './paths.js';
+import {
+  ensurePrivateDir,
+  ensureSchedulerDbParent,
+  resolveSchedulerDbPath,
+  resolveSchedulerLogPath,
+  resolveServiceWorkingDirectory,
+} from './paths.js';
 import { parseGatewayBaseUrl } from './identifiers.js';
 import { createJob } from './jobs.js';
 import { initDb } from './db.js';
@@ -400,9 +406,14 @@ print();
 
 const nodePath  = process.execPath;
 const indexPath = path.join(schedulerInstallRoot, 'dispatcher.js');
-const logPath   = platform === 'win32'
-  ? path.join(os.tmpdir(), 'openclaw-scheduler.log')
-  : '/tmp/openclaw-scheduler.log';
+// Logs live under the scheduler home in an owner-only directory, never at a
+// fixed, shared /tmp path another local account could read or pre-create.
+const logPath   = resolveSchedulerLogPath(process.env);
+try {
+  ensurePrivateDir(path.dirname(logPath));
+} catch (err) {
+  warn(`Could not create log directory ${path.dirname(logPath)}: ${err.message}`);
+}
 
 let macServiceSummary = null;
 

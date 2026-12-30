@@ -274,7 +274,7 @@ After setup:
 ```bash
 npm exec openclaw-scheduler -- status # verify scheduler is running
 node scripts/stuck-run-detector.mjs   # should print: No stale runs older than 15 minute(s).
-tail -5 /tmp/openclaw-scheduler.log   # live logs
+tail -5 ~/.openclaw/scheduler/logs/scheduler.log   # live logs
 ```
 
 Dispatcher setup is covered in:
@@ -1824,7 +1824,7 @@ launchctl print gui/$UID/ai.openclaw.scheduler
 ps aux | grep dispatcher | grep -v grep
 
 # Logs
-tail -f /tmp/openclaw-scheduler.log
+tail -f ~/.openclaw/scheduler/logs/scheduler.log
 
 # Quick health
 openclaw-scheduler status
@@ -1847,7 +1847,7 @@ sudo launchctl print system/ai.openclaw.scheduler
 ps aux | grep dispatcher | grep -v grep
 
 # Logs
-tail -f /tmp/openclaw-scheduler.log
+tail -f ~/.openclaw/scheduler/logs/scheduler.log
 
 # Quick health
 openclaw-scheduler status
@@ -2597,7 +2597,7 @@ operator to child, and what the model does and does not guarantee -- see
 
 ```bash
 ps aux | grep dispatcher              # Is it running?
-tail -20 /tmp/openclaw-scheduler.log   # Any errors?
+tail -20 ~/.openclaw/scheduler/logs/scheduler.log   # Any errors?
 curl http://127.0.0.1:18789/health     # Gateway reachable?
 openclaw-scheduler jobs list                  # Is nextRun in the past?
 openclaw-scheduler runs running               # Overlap blocking?

@@ -86,6 +86,8 @@ rm -rf ~/.openclaw/scheduler/
 
 ```bash
 # macOS / Linux / Windows WSL2
+rm -rf ~/.openclaw/scheduler/logs
+# Services set up by older versions logged here instead:
 rm -f /tmp/openclaw-scheduler.log
 ```
 

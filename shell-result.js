@@ -2,7 +2,12 @@ import { writeFileSync } from 'fs';
 import { createHash } from 'node:crypto';
 import { join } from 'path';
 import { getResolvedDbPath } from './db.js';
-import { ensureArtifactsDir, resolveArtifactsDir } from './paths.js';
+import {
+  ensureArtifactsDir,
+  ensurePrivateDir,
+  PRIVATE_FILE_MODE,
+  resolveArtifactsDir,
+} from './paths.js';
 
 export const DEFAULT_STORE_LIMIT = 64 * 1024;
 export const DEFAULT_EXCERPT_LIMIT = 64 * 1024;
@@ -65,9 +70,10 @@ function writeOutputArtifact(kind, runId, text, artifactsDir) {
   try {
     const safeKind = assertArtifactPathSegment(kind, 'artifact kind');
     const safeRunId = assertArtifactPathSegment(runId, 'run id');
+    ensurePrivateDir(artifactsDir);
     const baseDir = ensureArtifactsDir(join(artifactsDir, 'runs', safeRunId));
     const filePath = join(baseDir, `${safeKind}.txt`);
-    writeFileSync(filePath, text, 'utf8');
+    writeFileSync(filePath, text, { encoding: 'utf8', mode: PRIVATE_FILE_MODE });
     return filePath;
   } catch (err) {
     process.stderr.write(`[shell-result] writeOutputArtifact failed for ${kind} (run ${runId}): ${err.message}\n`);

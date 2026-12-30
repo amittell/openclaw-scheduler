@@ -168,6 +168,9 @@ The scheduler runs as a **systemd user service** — it runs under your user acc
 # Create user service directory
 mkdir -p ~/.config/systemd/user/
 
+# Create the private log directory (systemd does not create it for append:)
+mkdir -p -m 700 ~/.openclaw/scheduler/logs
+
 # Create the service file
 cat > ~/.config/systemd/user/openclaw-scheduler.service <<'EOF'
 [Unit]
@@ -188,8 +191,8 @@ Environment=SCHEDULER_STALE_THRESHOLD_S=90
 # Environment=SCHEDULER_DEBUG=1
 Restart=always
 RestartSec=5
-StandardOutput=append:/tmp/openclaw-scheduler.log
-StandardError=append:/tmp/openclaw-scheduler.log
+StandardOutput=append:%h/.openclaw/scheduler/logs/scheduler.log
+StandardError=append:%h/.openclaw/scheduler/logs/scheduler.log
 
 [Install]
 WantedBy=default.target
@@ -268,7 +271,7 @@ const job = createJob({
 getDb().prepare(\"UPDATE jobs SET next_run_at = datetime('now', '-1 second') WHERE id = ?\").run(job.id);
 console.log('Created smoke test:', job.id);
 "
-sleep 20 && tail -10 /tmp/openclaw-scheduler.log
+sleep 20 && tail -10 ~/.openclaw/scheduler/logs/scheduler.log
 ```
 
 Look for: `Dispatching: Smoke Test` → `Completed: Smoke Test`
@@ -343,7 +346,7 @@ Wait for the next scheduled job and confirm:
 ```bash
 # Watch live
 journalctl --user -u openclaw-scheduler -f
-tail -f /tmp/openclaw-scheduler.log
+tail -f ~/.openclaw/scheduler/logs/scheduler.log
 
 # After it fires:
 node cli.js runs list <job-id>
@@ -364,7 +367,7 @@ systemctl --user status openclaw-scheduler
 
 # Logs
 journalctl --user -u openclaw-scheduler -f
-tail -f /tmp/openclaw-scheduler.log
+tail -f ~/.openclaw/scheduler/logs/scheduler.log
 
 # Disable autostart (won't start on next login)
 systemctl --user disable openclaw-scheduler

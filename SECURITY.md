@@ -59,6 +59,13 @@ session keys, and session-store paths are validated again at each storage or
 Gateway boundary. Installer service commands use argument arrays, and generated
 service configuration rejects syntax-breaking control characters.
 
+Scheduler data is kept owner-only on POSIX hosts: the database and its
+`-wal`/`-shm` files are set to `0600` each time a process opens them, offloaded
+run output (`artifacts/runs/<id>/*.txt`) is written `0600`, and the artifacts,
+log and newly created database directories are `0700`. Service logs go to
+`<SCHEDULER_HOME>/logs/scheduler.log`, not a shared `/tmp` path. A process that
+does not own a file leaves its mode unchanged.
+
 Cancellation fencing prevents a stale dispatcher from committing scheduler
 state after cancellation, but it cannot reverse an external side effect that
 already completed. Destructive commands still need their own idempotency and
