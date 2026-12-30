@@ -55,6 +55,7 @@ import {
   recordCompletionDeliveryDebt,
 } from './hooks.mjs';
 import { getDispatchLivenessPolicy } from './liveness.mjs';
+import { probeModelAvailability } from './default-model.mjs';
 import { resolveContainedFilePath, resolveLabelsPath } from './paths.mjs';
 import { assertRouteMatchesSource, effectiveDeliveryTarget, parseOriginRoute, parseSourceContext } from './source-context.mjs';
 import { callGatewayRpc, killSessionViaGateway, steerSessionViaGateway } from './gateway-rpc.mjs';
@@ -1688,16 +1689,18 @@ function doneSinceSelection(label, entry, selected) {
  * (written now, already recorded, or the done outcome `selected` describes),
  * MARK_BLOCKED when another retry path holds a live claim on it, MARK_CHANGED
  * when `selected` is given and the row is no longer that one (a done recorded
- * after the selection included: see doneSinceSelection), and MARK_FAILED when
- * the write did not reach disk. Only MARK_RECORDED may be reported as terminal.
+ * after the selection included: see doneSinceSelection) or `shouldMark` refuses
+ * the row, and MARK_FAILED when the write did not reach disk. Only
+ * MARK_RECORDED may be reported as terminal. `shouldMark` can only narrow the
+ * rules above, never lift them.
  */
-function markLabelError(label, errorSummary, selected = null) {
+function markLabelError(label, errorSummary, selected = null, shouldMark = () => true) {
   const error = errorSummary || 'failed without result';
   let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
       if (entry.status === 'done') {
-        if (doneSinceSelection(label, entry, selected)) outcome = MARK_CHANGED;
+        if (doneSinceSelection(label, entry, selected) || !shouldMark(entry)) outcome = MARK_CHANGED;
         return false;
       }
       if (claimedByAnotherRetry(label, entry)) {
@@ -1706,7 +1709,7 @@ function markLabelError(label, errorSummary, selected = null) {
       }
       // With `selected` (the snapshot of the status read this failure was
       // observed with): only on that row, as markLabelDone.
-      if (!isSelectedRow(entry, selected)) {
+      if (!isSelectedRow(entry, selected) || !shouldMark(entry)) {
         outcome = MARK_CHANGED;
         return false;
       }
@@ -2052,7 +2055,7 @@ function respawnInterrupted(label) {
   }
 }
 
-function emitInterruptedOutcome(label, summary, result = null) {
+async function emitInterruptedOutcome(label, summary, result = null) {
   process.stderr.write(`[watcher] [${label}] session auto-resolved as interrupted -- work may be incomplete\n`);
   const entry = getLabelEntry(label);
   // The row the redispatch below is decided on is the snapshot taken with the
@@ -2120,6 +2123,38 @@ function emitInterruptedOutcome(label, summary, result = null) {
       `${summary ? `\nContext: ${summary}` : ''}` +
       `${formatDiagnosticSnippet(result?.diagnosticReply || result?.lastReply || null)}\n`
     );
+  }
+
+  // -- Model liveness re-probe --------------------------------------------
+  // Before spending a redispatch slot on the same model, ask its catalog
+  // whether it is still served. A definitive absence goes terminal with the
+  // model_not_found error and leaves interruptRetryCount alone: that budget is
+  // for transient interruptions. Anything else ('unknown') redispatches.
+  const modelProbe = entry?.model
+    ? await probeModelAvailability(entry.model)
+    : { status: 'unknown' };
+  // The probe yields. Neither its answer nor a redispatch may land on a label
+  // that another process completed, re-used, claimed or advanced meanwhile.
+  const isProbedRow = (current) => current.status === entry.status
+    && current.model === entry.model
+    && current.interruptRetryCount === entry.interruptRetryCount
+    && current.watcherRetryAfter === entry.watcherRetryAfter;
+  if (modelProbe.status === 'not_served') {
+    const absentMark = markLabelError(label, modelProbe.reason, inspected, isProbedRow);
+    if (absentMark !== MARK_RECORDED) return deferTerminalOutcome(label, absentMark);
+    process.stderr.write(
+      `[watcher] [${label}] ${modelProbe.reason} -- not re-dispatching onto the dead model; marked terminal\n`
+    );
+    process.stdout.write(
+      `⚠️ dispatch [${label}] interrupted -- ${modelProbe.reason}\n` +
+      `Summary: ${modelProbe.reason}\n`
+    );
+    process.exit(exitZeroOnTerminal ? 0 : 1);
+  }
+  if (entry?.model) {
+    const current = getLabelEntry(label);
+    if (!isSelectedRow(current, inspected) || !isProbedRow(current)) return deferTerminalOutcome(label, MARK_CHANGED);
+    if (claimedByAnotherRetry(label, current)) return deferTerminalOutcome(label, MARK_BLOCKED);
   }
 
   // -- Interrupted auto-redispatch ----------------------------------------
@@ -2417,7 +2452,7 @@ function handleOnce529(label, errorMsg) {
   process.exit(0);
 }
 
-function runOnceAndExit() {
+async function runOnceAndExit() {
   try {
     touchWatcherPing(label);
   } catch {
@@ -2474,7 +2509,7 @@ function runOnceAndExit() {
     }
 
     if (status.status === 'interrupted') {
-      emitInterruptedOutcome(label, status.summary, terminalResult);
+      await emitInterruptedOutcome(label, status.summary, terminalResult);
     }
 
     const summary = status.error || status.summary || `terminal failure (${status.status || 'unknown'})`;
@@ -2513,7 +2548,7 @@ function runOnceAndExit() {
 
     const turnAbortReason = getSessionTurnAbortReason(status);
     if (turnAbortReason) {
-      emitInterruptedOutcome(label, turnAbortReason, {
+      await emitInterruptedOutcome(label, turnAbortReason, {
         ...result,
         sessionKey: status.sessionKey,
         artifactEvidence: result?.artifactEvidence || getSessionArtifactEvidence(status),
@@ -2530,7 +2565,7 @@ function runOnceAndExit() {
         // Route to the interrupted (redispatchable) outcome instead of error.
         // emitInterruptedOutcome always exits (redispatch scheduled, budget
         // exhausted, or verify-cmd passed), so nothing below runs on this path.
-        emitInterruptedOutcome(label, stallReason, {
+        await emitInterruptedOutcome(label, stallReason, {
           ...result,
           sessionKey: status.sessionKey,
           artifactEvidence,
@@ -2554,7 +2589,7 @@ function runOnceAndExit() {
 }
 
 if (once) {
-  runOnceAndExit();
+  await runOnceAndExit();
 }
 
 // -- Start heartbeat -----------------------------------------------------
@@ -2931,7 +2966,7 @@ while (Date.now() < deadline) {
     // NOTE: Always resolve as 'interrupted', never 'done'. Only agent-side cmdDone may set status=done.
     if (status.status === 'interrupted') {
       const interruptedResult = dispatch('result', ['--label', label]);
-      if (emitInterruptedOutcome(label, status.summary, interruptedResult) === false) {
+      if (await emitInterruptedOutcome(label, status.summary, interruptedResult) === false) {
         // Returns only when the outcome was not recorded: poll again.
         await sleep(pollS * 1000);
         continue;
@@ -2997,7 +3032,7 @@ while (Date.now() < deadline) {
 
     const turnAbortReason = getSessionTurnAbortReason(status);
     if (turnAbortReason) {
-      emitInterruptedOutcome(label, turnAbortReason, {
+      await emitInterruptedOutcome(label, turnAbortReason, {
         ...result,
         sessionKey: status.sessionKey,
         artifactEvidence: result?.artifactEvidence || getSessionArtifactEvidence(status),
@@ -3015,7 +3050,7 @@ while (Date.now() < deadline) {
         // Artifact-backed stall: route to the interrupted (redispatchable)
         // outcome instead of error. emitInterruptedOutcome exits, unless the
         // outcome was not recorded: then poll again.
-        emitInterruptedOutcome(label, stallReason, {
+        await emitInterruptedOutcome(label, stallReason, {
           ...result,
           sessionKey: status.sessionKey,
           artifactEvidence,
@@ -3069,7 +3104,7 @@ if (finalStatus?.status === 'done') {
 // If status is interrupted (auto-resolved as incomplete), exit non-zero
 if (finalStatus?.status === 'interrupted') {
   process.stderr.write(`[watcher] [${label}] final status=interrupted -- session idle without completion\n`);
-  emitInterruptedOutcome(label, finalStatus?.summary, finalResult);
+  await emitInterruptedOutcome(label, finalStatus?.summary, finalResult);
 }
 
 // -- Token-based activity check before steering ----------------------------
