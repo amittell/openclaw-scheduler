@@ -39,7 +39,6 @@ import { fileURLToPath } from 'url';
 import { createHash, randomUUID } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
-import Database from 'better-sqlite3';
 import { withLabelsLock } from './label-lock.mjs';
 import {
   buildCompletionSignalInstructions,
@@ -66,6 +65,7 @@ import {
   labelCompletionIdentity,
 } from './hooks.mjs';
 import { resolveMessageInput } from './message-input.mjs';
+import { probeActiveDeliveryWatcher } from './watcher-jobs.mjs';
 import { resolveDefaultDispatchModel } from './default-model.mjs';
 import { resolveOpenClawGatewayErrLogPath, resolveOpenClawGatewayToken } from './openclaw-env.mjs';
 import {
@@ -3576,30 +3576,18 @@ function cmdStatus(flags) {
  */
 /**
  * Check if a dispatch-deliver watcher job is actively running for a label.
- * Uses scheduler DB to check for a running/recent-pending run.
- * Fails open (returns false) on any DB error.
+ * Uses the scheduler DB (resolved like the scheduler resolves it) and exact
+ * watcher-job matching shared with the completion safety net.
+ * Returns true/false, or null when the DB exists but cannot be read.
  */
-function hasActiveWatcher(label) {
-  let db = null;
-  try {
-    const dbPath = process.env.SCHEDULER_DB || join(HOME_DIR, '.openclaw', 'scheduler', 'scheduler.db');
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const row = db.prepare(`
-      SELECT COUNT(*) AS c
-      FROM jobs j
-      JOIN runs r ON r.job_id = j.id
-      WHERE j.name LIKE ?
-        AND (
-          r.status = 'running'
-          OR (r.status = 'pending' AND r.started_at > datetime('now','-5 minutes'))
-        )
-    `).get(`%-deliver:${label}%`);
-    return (row?.c || 0) > 0;
-  } catch {
-    return false;
-  } finally {
-    try { db?.close(); } catch {}
+function hasActiveWatcher(label, entry) {
+  const probe = probeActiveDeliveryWatcher(label, entry, { env: process.env });
+  if (probe.active === null) {
+    process.stderr.write(
+      `[${BRAND}] watcher state unknown for "${label}" (scheduler DB ${probe.dbPath} unreadable: ${probe.error?.message}); leaving it alone\n`,
+    );
   }
+  return probe.active;
 }
 
 async function cmdStuck(flags) {
@@ -3650,8 +3638,14 @@ async function cmdStuck(flags) {
     if (ageMs < STARTUP_GRACE_MS) continue;
 
     // -- Skip if an active watcher is already monitoring this session ------
-    if (hasActiveWatcher(name)) {
-      watcherSkipped.push({ label: name, reason: 'active dispatch-deliver watcher' });
+    // Unknown (unreadable scheduler DB) is not "no watcher": do not alert on or
+    // auto-resolve a session a live watcher may own.
+    const watcherActive = hasActiveWatcher(name, entry);
+    if (watcherActive !== false) {
+      watcherSkipped.push({
+        label: name,
+        reason: watcherActive ? 'active dispatch-deliver watcher' : 'watcher state unknown (scheduler DB unreadable)',
+      });
       continue;
     }
 

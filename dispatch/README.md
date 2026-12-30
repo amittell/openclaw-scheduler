@@ -18,6 +18,7 @@ No scheduler DB dependency. No dispatcher tick delay. Sessions start instantly.
 | `index.mjs` | CLI entry point, 13 subcommands |
 | `hooks.mjs` | Lifecycle event emitter (Loki + optional HTTP webhook) |
 | `watcher.mjs` | Delivery monitoring process |
+| `watcher-jobs.mjs` | Exact live-watcher lookup in the scheduler DB (shared by `stuck` and the completion safety net) |
 | `label-lock.mjs` | Process-safe mutex for ledger read-modify-write operations |
 | `529-recovery.mjs` | Transient error recovery |
 | `completion-safety-net.mjs` | Completion-delivery safety net for done labels with a lost watcher |
