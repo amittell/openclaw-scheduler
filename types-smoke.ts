@@ -374,6 +374,11 @@ const normalized: ShellResult = shellResults.normalizeShellResult(
 );
 void normalized.stdoutTruncated; void normalized.stderrTruncated;
 void normalized.contextSummary;
+void normalized.imageAttachments; void normalized.skippedAttachments;
+const attachmentRoots = shellResults.resolveAttachmentRoots({ artifactsDir: '/tmp/artifacts' });
+const attachmentCheck = shellResults.checkAttachmentPath('/tmp/chart.png', attachmentRoots);
+if (!attachmentCheck.ok) void attachmentCheck.reason;
+void shellResults.ATTACHMENT_ROOTS_ENV;
 const extracted: PartialShellResult | null = shellResults.extractShellResultFromRun(run);
 if (extracted) {
   void extracted.exitCode; void extracted.signal; void extracted.timedOut;
