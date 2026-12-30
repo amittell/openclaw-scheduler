@@ -1452,7 +1452,9 @@ const MARK_CHANGED = 'changed';
 // and the done write, with the recovery-counter resets it carries, happens only
 // while the row is still that one and no other retry path holds a live claim.
 // The same holds for every error or interrupted mark the watcher reports from
-// what it read: none lands on a row that moved on since.
+// what it read: none lands on a row that moved on since, and none is reported
+// over a done recorded since (the agent's own done while `result` or the
+// verify command ran), which the next poll delivers instead.
 //
 // The snapshot comes with the status response itself (`retryExpectation`, of
 // the very row the response describes): a ledger read made after `status`
@@ -1657,6 +1659,20 @@ function claimedByAnotherRetry(label, entry) {
 }
 
 /**
+ * True (and logged) when `entry` records a done outcome that `selected` (the
+ * row a failure or interruption was observed on) does not describe: the agent's
+ * own done (cmdDone), or another attempt's, landed while the watcher read the
+ * result or ran the verify command. That completion is newer than what the
+ * watcher observed, so no failure is reported over it; the next poll selects
+ * it and delivers it. Without a selection the done row is taken as is.
+ */
+function doneSinceSelection(label, entry, selected) {
+  if (isSelectedDoneOutcome(entry, selected)) return false;
+  process.stderr.write(`[watcher] [${label}] recorded done since it was read; not reporting a failure over it\n`);
+  return true;
+}
+
+/**
  * Update labels.json to mark the watched label as 'error' (best-effort, atomic write).
  * Used instead of markLabelDone for sessions that did NOT complete
  * successfully: gateway-restart-kill, timeout with no result, spawn failure.
@@ -1669,17 +1685,21 @@ function claimedByAnotherRetry(label, entry) {
  * claimedByAnotherRetry), even one that already reads as this error.
  *
  * Returns MARK_RECORDED when the ledger holds a terminal outcome for the label
- * (written now, already recorded, or done), MARK_BLOCKED when another retry
- * path holds a live claim on it, MARK_CHANGED when `selected` is given and the
- * row is no longer that one, and MARK_FAILED when the write did not reach
- * disk. Only MARK_RECORDED may be reported as terminal.
+ * (written now, already recorded, or the done outcome `selected` describes),
+ * MARK_BLOCKED when another retry path holds a live claim on it, MARK_CHANGED
+ * when `selected` is given and the row is no longer that one (a done recorded
+ * after the selection included: see doneSinceSelection), and MARK_FAILED when
+ * the write did not reach disk. Only MARK_RECORDED may be reported as terminal.
  */
 function markLabelError(label, errorSummary, selected = null) {
   const error = errorSummary || 'failed without result';
   let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
-      if (entry.status === 'done') return false;
+      if (entry.status === 'done') {
+        if (doneSinceSelection(label, entry, selected)) outcome = MARK_CHANGED;
+        return false;
+      }
       if (claimedByAnotherRetry(label, entry)) {
         outcome = MARK_BLOCKED;
         return false;
@@ -1709,7 +1729,10 @@ function markLabelInterrupted(label, summary, selected = null) {
   let outcome = MARK_RECORDED;
   try {
     updateExistingLabel(label, (entry) => {
-      if (entry.status === 'done') return false;
+      if (entry.status === 'done') {
+        if (doneSinceSelection(label, entry, selected)) outcome = MARK_CHANGED;
+        return false;
+      }
       if (claimedByAnotherRetry(label, entry)) {
         outcome = MARK_BLOCKED;
         return false;
@@ -1940,7 +1963,9 @@ function deliverResult(label, lastReply, fallbackSummary, completionPayload = nu
 
   const failureSummary = 'completed without a clean user-facing completion';
   process.stderr.write(`[watcher] [${label}] completion delivery suppressed (no meaningful reply or summary)\n`);
-  const failureMark = markLabelError(label, failureSummary, selected);
+  // Fenced on the done row this watcher just recorded (or found): a newer done
+  // that cmdDone records meanwhile carries a completion the next poll delivers.
+  const failureMark = markLabelError(label, failureSummary, doneRow ? retryExpectation(doneRow) : selected);
   if (failureMark !== MARK_RECORDED) return deferTerminalOutcome(label, failureMark);
   const failedEntry = getLabelEntry(label);
   const failedIdentity = labelCompletionIdentity(label, failedEntry);

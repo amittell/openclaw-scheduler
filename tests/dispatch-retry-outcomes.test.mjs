@@ -2928,3 +2928,148 @@ test('watcher 529 retry (polling): a run that replaced the label after status an
   assert.equal(label.retryCount, 0, 'no retry budget is charged on it');
   assert.equal(label.retryAttemptAt, undefined);
 });
+
+// -- a done the agent records while the watcher reads the result or verifies --
+
+const AGENT_DONE_REPLY = 'Final report: the agent finished the migration and pushed the branch.';
+
+/** The status response for the done row as the ledger holds it now. */
+function currentDoneStatus(fix, summary) {
+  return {
+    ok: true,
+    found: true,
+    label: 'busy',
+    status: 'done',
+    summary,
+    sessionKey: SESSION_KEY,
+    retryExpectation: retryExpectation(readBusy(fix.labelsPath)),
+  };
+}
+
+/**
+ * A verify command that, on its first run only, records a newer done for the
+ * same attempt (as cmdDone would while it runs) and then fails; later runs pass.
+ */
+function verifyLandingDone(fix, patch) {
+  const scriptPath = join(fix.root, 'verify-lands-done.mjs');
+  const markerPath = join(fix.root, 'verify-ran-once');
+  writeFileSync(scriptPath, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+if (existsSync(${JSON.stringify(markerPath)})) process.exit(0);
+writeFileSync(${JSON.stringify(markerPath)}, '1');
+const ledger = JSON.parse(readFileSync(${JSON.stringify(fix.labelsPath)}, 'utf8'));
+Object.assign(ledger.busy, ${JSON.stringify(patch)});
+writeFileSync(${JSON.stringify(fix.labelsPath)}, JSON.stringify(ledger));
+process.stderr.write('checks not finished yet\\n');
+process.exit(1);
+`);
+  return `"${process.execPath}" "${scriptPath}"`;
+}
+
+test('once mode: a done recorded while the result is read is not reported as the failure observed before it', { timeout: 60_000 }, (t) => {
+  const fix = observedFailureFixture(t);
+  // The status read reports a failed run; the agent's own done lands while
+  // the watcher reads the result.
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...FAILED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+    patchLabelOnResult: {
+      labelsPath: fix.labelsPath,
+      label: 'busy',
+      patch: { status: 'done', error: null, summary: AGENT_DONE_REPLY, outcomeRevision: 2 },
+    },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(verbsCalled(stub).includes('result'), JSON.stringify(stub.calls()));
+  assert.equal(result.stdout, '', 'the stale failure is not reported over the newer done');
+  assert.match(result.stderr, /recorded done since it was read; not reporting a failure over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  let label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, AGENT_DONE_REPLY);
+  assert.equal(label.outcomeRevision, 2, 'nothing is written over the done');
+
+  // The next tick selects the done and delivers its completion.
+  const nextStub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: currentDoneStatus(fix, AGENT_DONE_REPLY),
+    resultPayload: { ok: true, label: 'busy', lastReply: AGENT_DONE_REPLY },
+  });
+  const next = runWatcherOnce(fix, nextStub.stubPath);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stdout, /the agent finished the migration and pushed the branch/);
+  assert.doesNotMatch(next.stdout, /failed/);
+  assert.doesNotMatch(next.stderr, /WATCHER_PENDING/);
+  label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.outcomeRevision, 2);
+  assert.ok(label.completionDeliveredAt, 'the completion is delivered');
+});
+
+test('once mode: a newer done recorded while the verify command runs is not reported as a verification failure', { timeout: 60_000 }, (t) => {
+  const fix = doneSelectedFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.verifyCmd = verifyLandingDone(fix, { summary: AGENT_DONE_REPLY, outcomeRevision: 2 });
+  });
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...DONE_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy', lastReply: SELECTED_REPLY },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /verify-cmd failed/);
+  assert.equal(result.stdout, '', 'no verification failure is reported over the newer done');
+  assert.match(result.stderr, /recorded done since it was read; not reporting a failure over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  let label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, AGENT_DONE_REPLY);
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(label.completionDeliveredAt, undefined);
+
+  // The next tick verifies the newer done (now passing) and delivers it.
+  const nextStub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: currentDoneStatus(fix, AGENT_DONE_REPLY),
+    resultPayload: { ok: true, label: 'busy', lastReply: AGENT_DONE_REPLY },
+  });
+  const next = runWatcherOnce(fix, nextStub.stubPath);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stderr, /verify-cmd passed/);
+  assert.match(next.stdout, /the agent finished the migration and pushed the branch/);
+  assert.doesNotMatch(next.stdout, /VERIFICATION FAILED/);
+  label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.outcomeRevision, 2);
+  assert.equal(label.retryCount, 0, 'the delivered done resets the recovery counters');
+  assert.ok(label.completionDeliveredAt);
+});
+
+test('once mode: a done recorded while an exhausted interruption is verified is not reported as idle', { timeout: 60_000 }, (t) => {
+  const fix = interruptedSelectedFixture(t);
+  patchBusy(fix.labelsPath, (busy) => {
+    busy.interruptRetryCount = 2; // the default redispatch budget is spent
+    busy.verifyCmd = verifyLandingDone(fix, {
+      status: 'done', error: null, summary: AGENT_DONE_REPLY, outcomeRevision: 2,
+    });
+  });
+  const stub = writeIndexStub(fix.root, {
+    sendExit: 0,
+    statusPayload: { ...INTERRUPTED_STATUS, retryExpectation: retryExpectation(readBusy(fix.labelsPath)) },
+    resultPayload: { ok: true, label: 'busy' },
+  });
+  const result = runWatcherOnce(fix, stub.stubPath);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /verify-cmd failed/);
+  assert.equal(result.stdout, '', 'the interruption is not reported over the done');
+  assert.match(result.stderr, /recorded done since it was read; not reporting a failure over it/);
+  assert.match(result.stderr, /WATCHER_PENDING.*label changed since the reply was selected/, result.stderr);
+  assert.equal(verbsCalled(stub).includes('enqueue'), false, 'no continuation is enqueued');
+  const label = readBusy(fix.labelsPath);
+  assert.equal(label.status, 'done');
+  assert.equal(label.summary, AGENT_DONE_REPLY);
+  assert.equal(label.outcomeRevision, 2);
+});
