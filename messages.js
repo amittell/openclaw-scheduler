@@ -16,6 +16,12 @@ const PROMPT_CLAIM_PATH = '$._scheduler_prompt_claim';
 const PROMPT_WRAPPER_PATH = '$._scheduler_prompt_claim.metadata_wrapped';
 const PROMPT_ORIGINAL_JSON_PATH = '$._scheduler_prompt_original_metadata';
 const PROMPT_ORIGINAL_RAW_PATH = '$._scheduler_prompt_original_metadata_raw';
+// Lease taken by an external consumer on a legacy routed row while it sends
+// it. The row stays 'pending' so a consumer that crashes mid-send leaves it
+// retryable once the lease expires.
+const DELIVERY_CLAIM_PATH = '$._scheduler_delivery_claim';
+const DELIVERY_WRAPPER_PATH = '$._scheduler_delivery_claim.metadata_wrapped';
+const EXTERNAL_ROUTE_SQL = '(channel IS NOT NULL OR delivery_to IS NOT NULL)';
 
 function immediate(db, fn) {
   const transaction = db.transaction(fn);
@@ -47,10 +53,10 @@ function claimableMetadataSql() {
   END`;
 }
 
-function removePromptClaimSql() {
+function removeClaimSql(claimPath, wrapperPath) {
   return `CASE
     WHEN json_valid(metadata)
-      AND json_extract(metadata, '${PROMPT_WRAPPER_PATH}') = 1
+      AND json_extract(metadata, '${wrapperPath}') = 1
     THEN CASE
       WHEN json_type(metadata, '${PROMPT_ORIGINAL_JSON_PATH}') IS NOT NULL
       THEN metadata -> '${PROMPT_ORIGINAL_JSON_PATH}'
@@ -58,9 +64,17 @@ function removePromptClaimSql() {
     END
     ELSE NULLIF(json_remove(
       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-      '${PROMPT_CLAIM_PATH}'
+      '${claimPath}'
     ), '{}')
   END`;
+}
+
+function removePromptClaimSql() {
+  return removeClaimSql(PROMPT_CLAIM_PATH, PROMPT_WRAPPER_PATH);
+}
+
+function removeDeliveryClaimSql() {
+  return removeClaimSql(DELIVERY_CLAIM_PATH, DELIVERY_WRAPPER_PATH);
 }
 
 /**
@@ -443,6 +457,160 @@ export function recoverStaleInboxClaims(opts = {}) {
       if (row) messages.push(parseMetadata(row));
     }
     return { recovered: messages.length, messages };
+  });
+}
+
+function deliveryClaimTokenSql() {
+  return `CASE
+    WHEN NOT json_valid(metadata) THEN NULL
+    WHEN json_type(metadata) = 'object'
+      THEN json_extract(metadata, '${DELIVERY_CLAIM_PATH}.token')
+    ELSE NULL
+  END`;
+}
+
+function activeDeliveryClaimSql() {
+  return `CASE
+    WHEN metadata IS NULL OR NOT json_valid(metadata) THEN 0
+    WHEN json_type(metadata) != 'object' THEN 0
+    WHEN json_extract(metadata, '${DELIVERY_CLAIM_PATH}.expires_at') > datetime('now') THEN 1
+    ELSE 0
+  END`;
+}
+
+function deliveryClaimWrappedSql() {
+  // A stale claim left by a crashed consumer already wrapped non-object
+  // metadata; keep its flag so releasing the new claim restores the original.
+  return `CASE
+    WHEN metadata IS NULL OR trim(metadata) = '' THEN 0
+    WHEN NOT json_valid(metadata) THEN 1
+    WHEN json_type(metadata) != 'object' THEN 1
+    WHEN json_type(metadata, '${DELIVERY_CLAIM_PATH}') = 'object'
+      THEN COALESCE(json_extract(metadata, '${DELIVERY_WRAPPER_PATH}'), 0)
+    ELSE 0
+  END`;
+}
+
+/**
+ * Atomically lease one pending, externally routed (legacy) message for
+ * delivery. Returns the row with its claim token, or null when the row is not
+ * pending, is internal, or another consumer holds an unexpired lease on it.
+ */
+export function claimLegacyDelivery(messageId, opts = {}) {
+  const db = opts.db || getDb();
+  const id = requiredId(messageId, 'messageId');
+  const owner = opts.owner == null ? 'inbox-consumer' : requiredId(opts.owner, 'owner');
+  const leaseSeconds = opts.leaseSeconds == null ? 300 : Number(opts.leaseSeconds);
+  if (!Number.isSafeInteger(leaseSeconds) || leaseSeconds <= 0) {
+    throw new Error('leaseSeconds must be a positive integer');
+  }
+  const token = randomUUID();
+  const row = immediate(db, () => db.prepare(`
+    UPDATE messages
+    SET metadata = json_set(
+      ${claimableMetadataSql()},
+      '${DELIVERY_CLAIM_PATH}',
+      json_object(
+        'token', ?,
+        'owner', ?,
+        'claimed_at', datetime('now'),
+        'expires_at', datetime('now', '+' || ? || ' seconds'),
+        'metadata_wrapped', ${deliveryClaimWrappedSql()}
+      )
+    )
+    WHERE id = ?
+      AND status = 'pending'
+      AND ${EXTERNAL_ROUTE_SQL}
+      AND (${activeDeliveryClaimSql()}) = 0
+    RETURNING *
+  `).get(token, owner, leaseSeconds, id));
+  if (!row) return null;
+  return { message: parseMetadata(row), claimToken: token };
+}
+
+/**
+ * Extend a legacy delivery lease while its send is still running. Returns
+ * false when the lease no longer belongs to this token.
+ */
+export function renewLegacyDelivery(messageId, claimToken, opts = {}) {
+  const db = opts.db || getDb();
+  const id = requiredId(messageId, 'messageId');
+  const token = requiredId(claimToken, 'claimToken');
+  const leaseSeconds = opts.leaseSeconds == null ? 300 : Number(opts.leaseSeconds);
+  if (!Number.isSafeInteger(leaseSeconds) || leaseSeconds <= 0) {
+    throw new Error('leaseSeconds must be a positive integer');
+  }
+  const row = db.prepare(`
+    UPDATE messages
+    SET metadata = json_set(
+      metadata,
+      '${DELIVERY_CLAIM_PATH}.expires_at',
+      datetime('now', '+' || ? || ' seconds')
+    )
+    WHERE id = ?
+      AND status = 'pending'
+      AND (${deliveryClaimTokenSql()}) = ?
+    RETURNING id
+  `).get(leaseSeconds, id, token);
+  return Boolean(row);
+}
+
+/**
+ * Finish a leased legacy delivery: mark the row read (consumed), release the
+ * lease and record receipts. Returns null when the lease no longer belongs to
+ * this token.
+ */
+export function completeLegacyDelivery(messageId, claimToken, opts = {}) {
+  const db = opts.db || getDb();
+  const id = requiredId(messageId, 'messageId');
+  const token = requiredId(claimToken, 'claimToken');
+  const actor = opts.actor || 'inbox-consumer';
+  const attempted = opts.attempted !== false;
+  return immediate(db, () => {
+    const row = db.prepare(`
+      UPDATE messages
+      SET status = 'read',
+          read_at = COALESCE(read_at, datetime('now')),
+          ack_at = COALESCE(ack_at, datetime('now')),
+          delivery_attempts = COALESCE(delivery_attempts, 0) + ?,
+          last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
+          metadata = ${removeDeliveryClaimSql()}
+      WHERE id = ?
+        AND status = 'pending'
+        AND (${deliveryClaimTokenSql()}) = ?
+      RETURNING *
+    `).get(attempted ? 1 : 0, attempted ? 1 : 0, id, token);
+    if (!row) return null;
+    if (attempted) addReceipt(id, 'attempt', row.delivery_attempts, actor, null, db);
+    addReceipt(id, 'ack', null, actor, opts.detail ?? null, db);
+    return parseMetadata(row);
+  });
+}
+
+/**
+ * Release a leased legacy delivery after a failed send so a later consumer run
+ * can retry it. Returns null when the lease no longer belongs to this token.
+ */
+export function releaseLegacyDelivery(messageId, claimToken, opts = {}) {
+  const db = opts.db || getDb();
+  const id = requiredId(messageId, 'messageId');
+  const token = requiredId(claimToken, 'claimToken');
+  const actor = opts.actor || 'inbox-consumer';
+  const error = String(opts.error || 'Delivery failed').slice(0, 4000);
+  return immediate(db, () => {
+    const row = db.prepare(`
+      UPDATE messages
+      SET delivery_attempts = COALESCE(delivery_attempts, 0) + 1,
+          last_error = ?,
+          metadata = ${removeDeliveryClaimSql()}
+      WHERE id = ?
+        AND status = 'pending'
+        AND (${deliveryClaimTokenSql()}) = ?
+      RETURNING *
+    `).get(error, id, token);
+    if (!row) return null;
+    addReceipt(id, 'error', row.delivery_attempts, actor, error, db);
+    return parseMetadata(row);
   });
 }
 

@@ -1,4 +1,5 @@
 import { assertCredentialEnvironmentKeyAllowed } from './governance.js';
+import { assertSecureGatewayTransport } from './identifiers.js';
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5_000;
 const DEFAULT_CACHE_TTL_MS = 60_000;
@@ -57,6 +58,11 @@ function normalizeGatewayUrl(rawUrl) {
       'GATEWAY_CAPABILITY_DISCOVERY_INVALID_URL',
       `Gateway capability discovery does not support URL protocol ${parsed.protocol}`,
     );
+  }
+  try {
+    assertSecureGatewayTransport(parsed, 'Gateway capability discovery URL');
+  } catch (cause) {
+    throw compatibilityError('GATEWAY_CAPABILITY_DISCOVERY_INSECURE_URL', cause.message, {}, { cause });
   }
   parsed.hash = '';
   parsed.search = '';

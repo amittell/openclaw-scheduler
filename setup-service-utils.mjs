@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { isLoopbackHostname } from './identifiers.js';
 
 const NPM_CONFIG_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const SYSTEMD_ENVIRONMENT_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -139,6 +140,7 @@ export function renderSystemdUserService({
   openclawCliPath = '',
   schedulerDbPath,
   logPath,
+  allowInsecureGateway = false,
 }) {
   const requiredValues = {
     workingDirectory,
@@ -157,6 +159,9 @@ export function renderSystemdUserService({
 
   const environmentLines = [
     `Environment=${encodeSystemdEnvironmentAssignment('OPENCLAW_GATEWAY_URL', gatewayUrl)}`,
+    ...(allowInsecureGateway
+      ? [`Environment=${encodeSystemdEnvironmentAssignment('OPENCLAW_GATEWAY_ALLOW_INSECURE', '1')}`]
+      : []),
     ...(gatewayToken
       ? [`Environment=${encodeSystemdEnvironmentAssignment('OPENCLAW_GATEWAY_TOKEN', gatewayToken)}`]
       : []),
@@ -261,6 +266,34 @@ export function buildPm2StartArgs({ indexPath, processName, workingDirectory, lo
 }
 
 /** Format an explicitly intended POSIX shell command with every argv item isolated. */
+/**
+ * True when setup accepted a plain-http, non-loopback Gateway URL only because
+ * the operator set OPENCLAW_GATEWAY_ALLOW_INSECURE=1. The generated service
+ * must carry the same opt-in, or the dispatcher refuses the URL at startup.
+ */
+export function gatewayNeedsInsecureOptIn(gatewayUrl, env = process.env) {
+  if (env.OPENCLAW_GATEWAY_ALLOW_INSECURE !== '1') return false;
+  try {
+    const url = new URL(gatewayUrl);
+    return url.protocol === 'http:' && !isLoopbackHostname(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Arguments for the setup-created "Inbox Consumer" job. The dispatcher drains
+ * the durable outbox itself, so the job only handles legacy routed message
+ * rows (--legacy-only). The database path is pinned because the job's minimal
+ * shell environment does not carry SCHEDULER_DB.
+ */
+export function buildInboxConsumerJobArgs({ scriptPath, deliverTo, dbPath = null }) {
+  const args = [scriptPath, '--to', deliverTo];
+  if (dbPath && dbPath !== ':memory:') args.push('--db', dbPath);
+  args.push('--legacy-only');
+  return args;
+}
+
 export function formatPosixCommand(command, args = []) {
   assertNonEmptyString(command, 'command');
   if (!Array.isArray(args)) throw new TypeError('command args must be an array');
@@ -272,7 +305,11 @@ export function formatPosixCommand(command, args = []) {
 export function renderLaunchdServicePlist({
   service, serviceWorkingDirectory, nodePath, indexPath, homeDirectory,
   envPath, gatewayUrl, schedulerDbPath, logPath, tokenXml, cliXml, userXml,
+  allowInsecureGateway = false,
 }) {
+  const insecureXml = allowInsecureGateway
+    ? '    <key>OPENCLAW_GATEWAY_ALLOW_INSECURE</key>\n    <string>1</string>\n'
+    : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -297,7 +334,7 @@ ${userXml}  <key>WorkingDirectory</key>
     <string>${encodeLaunchdPlistValue(envPath, 'service PATH')}</string>
     <key>OPENCLAW_GATEWAY_URL</key>
     <string>${encodeLaunchdPlistValue(gatewayUrl, 'gateway URL')}</string>
-    <key>SCHEDULER_DB</key>
+${insecureXml}    <key>SCHEDULER_DB</key>
     <string>${encodeLaunchdPlistValue(schedulerDbPath, 'scheduler database path')}</string>
 ${tokenXml}${cliXml}  </dict>
   <key>RunAtLoad</key>
