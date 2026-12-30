@@ -390,7 +390,7 @@ An isolated job can create new jobs on the fly by sending a spawn message to the
 }
 ```
 
-The dispatcher picks this up on its next tick (within 15s) and creates and immediately runs the spawned job.
+The dispatcher picks this up on its next tick (within 15s) and creates and immediately runs the spawned job, as a one-shot job unless the body sets `schedule_cron`. A request that cannot become a job is marked `failed`, with the reason in the message's `last_error`.
 
 ---
 

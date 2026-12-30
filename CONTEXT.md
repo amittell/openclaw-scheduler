@@ -20,9 +20,9 @@ local governance and delivery contract.
   `@amittell/agentcli` manifests.
 - It is not a replacement for ordinary native OpenClaw cron jobs.
 
-## Version 0.4.0 Design Bias
+## Design Bias
 
-- schema version 28 in local SQLite with WAL and foreign keys enabled
+- schema version 31 in local SQLite with WAL and foreign keys enabled
 - fail-closed schema initialization and migration
 - one dispatcher lease with monotonically fenced ownership
 - bounded concurrent workers rather than a globally serial tick

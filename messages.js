@@ -245,12 +245,15 @@ export function claimInboxForRun(agentId, runId, opts = {}) {
     const remaining = Math.max(0, limit - alreadyClaimed);
 
     if (remaining > 0) {
+      // Spawn requests are consumed only by the dispatcher's spawn handler;
+      // a prompt claim would ack one as delivered without creating its job.
       const candidates = db.prepare(`
         SELECT id
         FROM messages
         WHERE (to_agent = ? OR to_agent = 'broadcast')
           AND ${INTERNAL_ROUTE_SQL}
           AND status = 'pending'
+          AND kind IS NOT 'spawn'
         ORDER BY
           CASE kind
             WHEN 'constraint' THEN 0
@@ -284,6 +287,7 @@ export function claimInboxForRun(agentId, runId, opts = {}) {
             last_error = NULL
         WHERE id = ?
           AND status = 'pending'
+          AND kind IS NOT 'spawn'
           AND ${INTERNAL_ROUTE_SQL}
           AND (to_agent = ? OR to_agent = 'broadcast')
       `);

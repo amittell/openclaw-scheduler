@@ -312,6 +312,31 @@ test('catalog absence ends interrupted work without advancing the retry', async 
     assert.match(stale.stderr, /WATCHER_PENDING/);
     assert.deepEqual(readLabels(fix)['int-x'], replacement);
     assert.equal(existsSync(enqueueLog), false);
+
+    // Neither answer may touch a run that recorded done, that another watcher
+    // advanced, or that another 529 retry path claimed, during the wait.
+    const { sessionKey, spawnedAt, status } = entry;
+    const claimed = {
+      ...entry,
+      retryInFlight: {
+        sessionKey, runId: null, spawnedAt, preparedAt: null, retryAttemptAt: null,
+        status, error: null, outcomeRevision: 0,
+        claimedAt: new Date().toISOString(), owner: '529-recovery',
+      },
+    };
+    const done = { ...entry, status: 'done', summary: 'agent done' };
+    for (const row of [done, { ...entry, interruptRetryCount: 2 }, claimed]) {
+      for (const served of [[], [{ id: 'model-a' }]]) {
+        catalog = served;
+        replacement = row;
+        const late = await watchOnce();
+        assert.equal(late.status, 0, late.stderr);
+        assert.equal(late.stdout, '');
+        assert.match(late.stderr, /WATCHER_PENDING/);
+        assert.deepEqual(readLabels(fix)['int-x'], row);
+        assert.equal(existsSync(enqueueLog), false);
+      }
+    }
   } finally {
     try {
       if (server.listening) {

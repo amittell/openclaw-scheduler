@@ -47,7 +47,11 @@ export function assertCredentialEnvironmentKeyAllowed(key) {
   }
 }
 
-function shouldStripInheritedEnvironmentKey(key) {
+/**
+ * Whether an inherited environment key is a dispatcher secret that a shell job
+ * must never receive, even under shell_env_policy=inherit.
+ */
+export function shouldStripInheritedEnvironmentKey(key) {
   const normalized = key.toUpperCase();
   return INHERITED_SECRET_KEYS.has(normalized)
     || ['OPENCLAW_', 'SCHEDULER_', 'DISPATCH_', 'COORD_'].some(prefix => normalized.startsWith(prefix));

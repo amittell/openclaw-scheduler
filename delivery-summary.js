@@ -1,5 +1,5 @@
 // delivery-summary.js -- LLM summarization of long delivery bodies.
-// v32: ON by default for non-handoff-v4 jobs (an unset delivery_summary means
+// Since 0.6.11 (no schema bump): ON by default for non-handoff-v4 jobs (an unset delivery_summary means
 // summarize); an explicit delivery_summary: 'none' is the opt-out.
 //
 // When a job summarizes, the announce delivery path asks the Gateway's
@@ -246,7 +246,7 @@ export function cleanSummary(content) {
 /**
  * Decide whether a delivery body should be summarized.
  *
- * v32: the default is 'llm' — a job record without a delivery_summary value
+ * Since 0.6.11 (no schema bump) the default is 'llm' — a job record without a delivery_summary value
  * (undefined) summarizes long bodies; only an explicit 'none' opts out. This
  * mirrors the write-time default in jobs.js, where createJob stores 'llm' for
  * non-v4 jobs that never set the field (v4 jobs always store 'none').

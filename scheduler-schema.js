@@ -19,6 +19,7 @@ export const SCHEDULER_SCHEMAS = {
       payload_model_fallback: { type: 'string', nullable: true, description: 'Optional fallback model override for a same-run retry; an explicit or inherited effective auth profile requires a concrete provider/model' },
       payload_thinking: { type: 'string', nullable: true },
       payload_timeout_seconds: { type: 'integer', min: 1, default: 120 },
+      payload_tools: { type: 'array', nullable: true, default: null, items: 'string', maxItems: 32, itemMaxLength: 128, description: "Declarative list of tool names this job's agent turn requires. Input: non-empty array of tool names (1-32 unique entries, up to 128 characters each; letters, digits, '.', '_', ':', '-', starting with a letter or digit) or null to clear. Persisted as a canonical JSON string; rows read back the JSON string. The scheduler declares the requirement to the agent in its prompt (missing tools must be reported explicitly); the Gateway chat-completions contract has no per-request tool grant, so the field is declarative, not enforced. Agent jobs only; not supported for handoff v4 jobs." },
       execution_intent: { type: 'string', enum: ['execute', 'plan', 'fire-and-forget'], default: 'execute' },
       execution_read_only: { type: 'boolean', default: false },
       shell_env_policy: { type: 'string', enum: ['minimal', 'inherit'], default: 'minimal', description: 'Fresh jobs default to a minimal environment; migrated jobs retain inherit semantics' },
@@ -29,16 +30,17 @@ export const SCHEDULER_SCHEMAS = {
       max_trigger_fanout: { type: 'integer', min: 1, default: 25 },
       delivery_mode: { type: 'string', enum: ['announce', 'announce-always', 'none'], default: 'announce' },
       delivery_channel: { type: 'string', nullable: true },
-      // LLM summarization of long delivery bodies (v31; ON by default since
-      // v32). When 'llm', announce deliveries longer than the summary
-      // threshold are summarized through the Gateway chat-completions
+      // LLM summarization of long delivery bodies (schema v31; ON by default
+      // since 0.6.11, no schema bump). When 'llm', announce deliveries longer
+      // than the summary threshold are summarized through the Gateway chat-completions
       // endpoint before posting; failures fall back to the raw content
       // (fail-open, never drops a delivery). Write-time default: a non-handoff-
       // v4 job that never sets the field stores 'llm' (unset means summarize);
       // an explicit 'none' is the opt-out. Handoff v4 jobs always store 'none'
       // (summarization is outside the v4 artifact binding contract). The SQL
-      // column default remains 'none' so pre-v32 rows keep their stored value.
-      delivery_summary: { type: 'string', enum: ['none', 'llm'], default: 'llm', description: 'Summarize long announce delivery bodies via the gateway model (fail-open to raw). Write-time default is "llm" for non-handoff-v4 jobs that never set the field; an explicit "none" opts out. Handoff v4 jobs always store "none". The SQL column default remains "none" for pre-v32 rows.' },
+      // column default remains 'none' so rows written before 0.6.11 keep their
+      // stored value.
+      delivery_summary: { type: 'string', enum: ['none', 'llm'], default: 'llm', description: 'Summarize long announce delivery bodies via the gateway model (fail-open to raw). Write-time default is "llm" for non-handoff-v4 jobs that never set the field; an explicit "none" opts out. Handoff v4 jobs always store "none". The SQL column default remains "none" for rows written before 0.6.11.' },
       delivery_from: { type: 'string', nullable: true, default: null, minLength: 1, maxLength: 200, description: 'Deliver only the text from the last line that starts with this marker (after optional leading whitespace) to the end; a marker later in a line does not count. Applied to announce deliveries before delivery_summary. When no line matches, the full text is delivered and a warning is logged. One line, no control characters; null clears it. The run record keeps the full text. Not supported for handoff v4 jobs.' },
       // REQUIRED on insert for non-exempt jobs. Exempt: job_type='watchdog', name starts with 'watchdog:',
       // session_target='main', or delivery_mode='none'. Set to the origin chat_id so results reach the right chat.

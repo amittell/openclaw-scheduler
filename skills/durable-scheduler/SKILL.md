@@ -34,7 +34,7 @@ openclaw-scheduler doctor
 openclaw-scheduler status --json
 ```
 
-`setup` creates or upgrades the runtime database and installs the selected service mode. `doctor` validates schema version 28 and reports dispatcher lease, dispatch queue, delivery outbox, approval, immutable evidence, and cancellation state.
+`setup` creates or upgrades the runtime database and installs the selected service mode. `doctor` validates schema version 31 and reports dispatcher lease, dispatch queue, delivery outbox, approval, immutable evidence, and cancellation state.
 
 ## Define a job
 

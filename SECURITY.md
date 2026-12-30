@@ -42,7 +42,13 @@ misspelled or newer policy shape cannot silently become unrestricted.
 
 Fresh shell jobs receive a minimal environment. `shell_env_policy: "inherit"`
 exposes the dispatcher environment and should be limited to reviewed legacy
-jobs. Materialized task credentials are cleared during cleanup paths.
+jobs. Even under `inherit`, the scheduler removes its own secrets before the
+command starts: `OPENCLAW_*`, `SCHEDULER_*`, `DISPATCH_*` and `COORD_*`
+variables (including `OPENCLAW_GATEWAY_TOKEN`), `GH_TOKEN`, `GITHUB_TOKEN`,
+`NPM_TOKEN`, `NODE_AUTH_TOKEN`, `VAULT_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN` and `GOOGLE_APPLICATION_CREDENTIALS`. Other variables in
+the service environment still pass through, so `inherit` is not a credential
+isolation boundary. Materialized task credentials are cleared during cleanup paths.
 Provider cleanup is retried before terminal bookkeeping. Exhausted cleanup is
 recorded as an operator-visible run error and disables the job without
 re-executing its user command.

@@ -63,11 +63,19 @@ export function completeRunFenced({
   };
 }
 
-/** Execute all synchronous DB completion bookkeeping atomically. */
+/**
+ * Execute all synchronous DB completion bookkeeping atomically.
+ *
+ * The transaction is IMMEDIATE: it takes the write lock before its first
+ * read (the terminal transition reads the run first). A deferred transaction
+ * that reads and then writes can fail with SQLITE_BUSY_SNAPSHOT when another
+ * process commits in between, and that failure skips the busy handler. Inside
+ * an outer transaction better-sqlite3 uses a savepoint instead.
+ */
 export function commitCompletionBookkeeping(db, callback) {
   if (!db || typeof db.transaction !== 'function') throw new Error('A database handle is required');
   if (typeof callback !== 'function') throw new Error('A completion callback is required');
-  return db.transaction(callback)();
+  return db.transaction(callback).immediate();
 }
 
 export function shouldRunPostCompletionEffects(completion) {

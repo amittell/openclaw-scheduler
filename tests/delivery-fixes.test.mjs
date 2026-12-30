@@ -177,7 +177,13 @@ test('main fire-and-forget delivery instructions use the scheduler post office, 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /scheduler post office/i);
   assert.match(prompts[0], /messages send/);
-  assert.match(prompts[0], /--kind result/);
+  const heredoc = prompts[0].match(/--kind result --body-file - <<'(SCHEDULER_BODY_[0-9a-f]{16})'\n<final result>\n(SCHEDULER_BODY_[0-9a-f]{16})\n/);
+  assert.ok(heredoc, prompts[0]);
+  assert.equal(heredoc[2], heredoc[1], 'the heredoc closes with its own random delimiter');
+  assert.match(prompts[0], new RegExp(`--kind status --body-file - <<'${heredoc[1]}'\\n`));
+  // Review L6: the result must not go into a double-quoted shell argument,
+  // where $(...) or backticks in it would be expanded by the agent's shell.
+  assert.doesNotMatch(prompts[0], /--body "/);
   assert.match(prompts[0], /--channel 'telegram'/);
   assert.match(prompts[0], /--delivery-to 'chat-123'/);
   assert.doesNotMatch(prompts[0], /send your results using the message tool/i);
@@ -1303,6 +1309,60 @@ test('completion signal instructions require local dispatch shell', () => {
 
   assert.match(instructions, /dispatch session shell on this host/);
   assert.match(instructions, /Do not run it inside ssh, docker, tmux, or any remote shell/);
+});
+
+test('messages send --body-file - stores a stdin body verbatim without shell expansion', async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'openclaw-scheduler-test-'));
+  const dbPath = join(tempDir, 'scheduler.sqlite');
+
+  t.after(() => {
+    closeDb();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  setDbPath(dbPath);
+  await initDb();
+  closeDb();
+
+  const body = 'Result: $(whoami) `id` "quoted" \'single\' $HOME\n--not-a-flag\nline three';
+  const run = spawnSync(process.execPath, [
+    cliPath,
+    'messages', 'send',
+    '--from', 'scheduler-fire-and-forget:job-43',
+    '--kind', 'result',
+    '--body-file', '-',
+  ], {
+    env: { ...process.env, SCHEDULER_DB: dbPath },
+    input: `${body}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr || run.stdout);
+
+  const both = spawnSync(process.execPath, [
+    cliPath,
+    'messages', 'send',
+    '--from', 'scheduler-fire-and-forget:job-43',
+    '--body', 'inline',
+    '--body-file', '-',
+  ], {
+    env: { ...process.env, SCHEDULER_DB: dbPath },
+    input: 'stdin body\n',
+    encoding: 'utf8',
+  });
+  assert.notEqual(both.status, 0, 'body and body-file together are rejected');
+
+  setDbPath(dbPath);
+  const rows = getDb().prepare(`
+    SELECT from_agent, kind, body
+    FROM messages
+    ORDER BY created_at DESC
+  `).all();
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], {
+    from_agent: 'scheduler-fire-and-forget:job-43',
+    kind: 'result',
+    body,
+  });
 });
 
 test('messages send accepts channel and delivery-to overrides for durable delivery', async (t) => {
