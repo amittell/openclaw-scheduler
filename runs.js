@@ -252,7 +252,8 @@ export function getRunningRuns() {
 }
 
 /**
- * Prune old runs (keep last N per job).
+ * Prune old runs (keep last N per job). The run a queued retry repeats stays
+ * until that retry is done: the retry reads its session and retry count.
  */
 export function pruneRuns(keepPerJob = 100) {
   const db = getDb();
@@ -266,7 +267,13 @@ export function pruneRuns(keepPerJob = 100) {
         AND NOT EXISTS (
           SELECT 1 FROM job_dispatch_queue dispatch
           WHERE dispatch.source_run_id = runs.id
-            AND dispatch.handoff_artifact_digest IS NOT NULL
+            AND (
+              dispatch.handoff_artifact_digest IS NOT NULL
+              OR (
+                dispatch.retry_of_run_id = runs.id
+                AND dispatch.status IN ('pending', 'claimed', 'awaiting_approval')
+              )
+            )
         )
         AND id NOT IN (
         SELECT id FROM runs

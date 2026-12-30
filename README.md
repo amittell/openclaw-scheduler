@@ -971,8 +971,9 @@ Details:
 - Each run uses `agent:<agent_id>:scheduler:<job_id>:run:<run_id>`. The key is
   stored in the run's `session_key`, which cancellation and crash recovery use.
 - A retry, or the replay of a crashed at-least-once run, continues in the
-  session of the run it repeats. The next scheduled, manual or chain-triggered
-  run gets a new session.
+  session of the run it repeats, even if `fresh_session` or
+  `preferred_session_key` changed while it waited. The next scheduled, manual or
+  chain-triggered run gets a new session.
 - The scheduler never deletes or resets an earlier run's session, because a
   background command or sub-agent may still report to it. That late report
   arrives in the earlier session, so the next run does not see it.

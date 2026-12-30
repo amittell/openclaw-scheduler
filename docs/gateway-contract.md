@@ -548,7 +548,7 @@ Sessions are created implicitly. Scheduled isolated jobs use the stable key
 `agent:<agentId>:scheduler:<jobId>` so later runs reuse the same warm per-job
 session. With the job field `fresh_session`, each run uses
 `agent:<agentId>:scheduler:<jobId>:run:<runId>` instead, where `<runId>` is the
-first run of a retry chain. The dispatch CLI uses `agent:<agentId>:subagent:<uuid>`
+first run of a retry chain; a retry reuses the key its source run recorded. The dispatch CLI uses `agent:<agentId>:subagent:<uuid>`
 (`dispatch/index.mjs` `makeSessionKey()`) for each newly enqueued sub-agent.
 A label prepared from an OpenClaw agent shell gets its key from the agent's
 `sessions_spawn` call instead (OpenClaw mints `agent:<agentId>:subagent:<uuid>`),

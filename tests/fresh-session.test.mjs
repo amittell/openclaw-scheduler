@@ -13,7 +13,7 @@ import { enqueueDispatch } from '../dispatch-queue.js';
 import { resolveJobSessionKey } from '../dispatcher-utils.js';
 import { createJob, getJob, updateJob, validateJobSpec } from '../jobs.js';
 import migrateConsolidate from '../migrate-consolidate.js';
-import { createRun, getRun } from '../runs.js';
+import { createRun, finishRun, getRun, pruneRuns, updateRunSession } from '../runs.js';
 
 // A job that runs more often than OpenClaw's idle reset never gets a new chat
 // session, so its stable per-job session grows until it overflows.
@@ -50,6 +50,25 @@ const spec = {
 };
 
 const agentJob = (overrides = {}) => createJob({ ...spec, ...overrides });
+
+const runKey = (jobId, runId, agentId = 'main') => `agent:${agentId}:scheduler:${jobId}:run:${runId}`;
+
+/** Failed runs that each retry the one before, all in the first run's session. */
+function retryChain(jobId, length, sessionKey = null) {
+  const runs = [];
+  for (let index = 0; index < length; index += 1) {
+    const run = createRun(jobId, { retry_of: runs.at(-1)?.id, retry_count: index });
+    getDb().prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(`2020-01-01 00:00:0${index}`, run.id);
+    updateRunSession(run.id, sessionKey ?? runKey(jobId, runs[0]?.id ?? run.id), null);
+    finishRun(run.id, 'error');
+    runs.push(run);
+  }
+  return { first: runs[0], last: runs.at(-1) };
+}
+
+const enqueueRetry = (jobId, runId) => enqueueDispatch(jobId, {
+  kind: 'retry', scheduled_for: '2099-01-01 00:00:00', source_run_id: runId, retry_of_run_id: runId,
+});
 
 // -- Through the real dispatcher ----------------------------------------------
 
@@ -148,8 +167,27 @@ test('dispatcher: each run gets a new session, and its retry and crash replay ke
     assert.equal((await runNow(stable.id, 1)).session_key, stableKey);
     assert.equal((await runNow(stable.id, 2)).session_key, stableKey);
 
+    // Late in a retry chain: its oldest runs are pruned and the option is
+    // turned off while the next retry waits.
+    const { first, last } = retryChain(fresh.id, 4);
+    const waiting = enqueueRetry(fresh.id, last.id);
+    pruneRuns(1);
+    updateJob(fresh.id, { fresh_session: false });
+    db.prepare("UPDATE job_dispatch_queue SET scheduled_for = datetime('now', '-1 second') WHERE id = ?").run(waiting.id);
+    const late = await waitFor(() => db.prepare(
+      'SELECT * FROM runs WHERE dispatch_queue_id = ? AND finished_at IS NOT NULL',
+    ).get(waiting.id), 'the late retry', () => log);
+    assert.equal(late.session_key, runKey(fresh.id, first.id), 'the late retry continues its conversation');
+    // The next occurrence follows the current setting.
+    const nextDispatch = enqueueDispatch(fresh.id, { kind: 'manual' });
+    const next = await waitFor(() => db.prepare(
+      'SELECT * FROM runs WHERE dispatch_queue_id = ? AND finished_at IS NOT NULL',
+    ).get(nextDispatch.id), 'the run after the late retry', () => log);
+    assert.equal(next.session_key, `agent:main:scheduler:${fresh.id}`);
+
     assert.deepEqual(turns,
-      [crashedKey, crashedKey, second.session_key, third.session_key, stableKey, stableKey],
+      [crashedKey, crashedKey, second.session_key, third.session_key, stableKey, stableKey,
+        late.session_key, next.session_key],
       'the Gateway was sent the recorded session for every turn');
   } finally {
     if (child.exitCode == null && child.signalCode == null) child.kill('SIGTERM');
@@ -170,6 +208,59 @@ test('a retry keeps its session when older runs of the chain were pruned', () =>
   // A corrupt cycle must end, not hang the dispatcher.
   const cycle = { a: { id: 'a', retry_of: 'b' }, b: { id: 'b', retry_of: 'a' } };
   assert.equal(resolveJobSessionKey(job, cycle.a, id => cycle[id]), 'scheduler:job-1:run:b');
+});
+
+// The key a retry of `runId` would use, with the agent prefix the dispatcher adds.
+function retryKey(jobId, runId) {
+  const job = getJob(jobId);
+  const key = resolveJobSessionKey(job, createRun(jobId, { retry_of: runId }), getRun);
+  return key.startsWith('agent:') ? key : `agent:${job.agent_id ?? 'main'}:${key}`;
+}
+
+test('pruning keeps the run a queued retry repeats until that retry is done', async () => {
+  const db = await openDb(':memory:');
+  const job = agentJob({ fresh_session: true });
+  const { first, last } = retryChain(job.id, 4);
+  const dispatch = enqueueRetry(job.id, last.id);
+  for (const status of ['pending', 'claimed', 'awaiting_approval']) {
+    db.prepare('UPDATE job_dispatch_queue SET status = ? WHERE id = ?').run(status, dispatch.id);
+    pruneRuns(0);
+    assert.deepEqual(db.prepare('SELECT id FROM runs').all(), [{ id: last.id }], status);
+    assert.equal(db.prepare('SELECT retry_of_run_id AS id FROM job_dispatch_queue').get().id, last.id);
+  }
+  assert.equal(resolveJobSessionKey(job, { id: 'retry', retry_of: last.id }, getRun), runKey(job.id, first.id));
+  db.prepare("UPDATE job_dispatch_queue SET status = 'done' WHERE id = ?").run(dispatch.id);
+  pruneRuns(0);
+  assert.equal(getRun(last.id), undefined);
+});
+
+test('settings changed while a retry waits apply from the next run', async () => {
+  await openDb(':memory:');
+  const job = agentJob({ fresh_session: true });
+  const { first, last } = retryChain(job.id, 2);
+  updateJob(job.id, { fresh_session: false });
+  assert.equal(retryKey(job.id, last.id), runKey(job.id, first.id), 'turned off');
+  updateJob(job.id, { preferred_session_key: 'my-key' });
+  assert.equal(retryKey(job.id, last.id), runKey(job.id, first.id), 'pinned to another session');
+  assert.equal(retryKey(job.id, null), 'agent:main:my-key', 'a new occurrence uses the pin');
+
+  const turnedOn = agentJob({ name: 'Turned on' });
+  const stableKey = `agent:main:scheduler:${turnedOn.id}`;
+  const stableRun = retryChain(turnedOn.id, 1, stableKey).last;
+  updateJob(turnedOn.id, { fresh_session: true });
+  assert.equal(retryKey(turnedOn.id, stableRun.id), stableKey, 'turned on');
+
+  // Another agent cannot use the recorded session.
+  updateJob(turnedOn.id, { agent_id: 'ops' });
+  assert.equal(retryKey(turnedOn.id, stableRun.id), runKey(turnedOn.id, stableRun.id, 'ops'));
+});
+
+test('a retry of a job that never used fresh_session follows the current settings', async () => {
+  await openDb(':memory:');
+  const job = agentJob();
+  const { last } = retryChain(job.id, 1, `agent:main:scheduler:${job.id}`);
+  updateJob(job.id, { preferred_session_key: 'my-key' });
+  assert.equal(retryKey(job.id, last.id), 'agent:main:my-key');
 });
 
 // -- Contradictory settings ---------------------------------------------------
