@@ -140,6 +140,13 @@ export interface JobSpec {
 
   // Session continuity
   preferred_session_key?: string | null;
+  /**
+   * Start each run in a new agent session instead of the job's stable one.
+   * Retries and crash replays of a run keep that run's session. Isolated
+   * agent jobs only; not with preferred_session_key; not for handoff v4.
+   * Rows read back 1 (on) or null (off).
+   */
+  fresh_session?: number | boolean | null;
 
   // Auth profile override
   auth_profile?: string | null;

@@ -70,6 +70,7 @@ export const SCHEDULER_SCHEMAS = {
       verify_timeout_s: { type: 'integer', min: 1, nullable: true, description: 'Verification timeout in seconds' },
       verify_on_failure: { type: 'string', enum: ['warn', 'error'], nullable: true, description: 'Whether verification failure warns or fails the run' },
       preferred_session_key: { type: 'string', nullable: true },
+      fresh_session: { type: 'boolean', nullable: true, default: null, description: "Start each run in a new agent session (agent:<agent_id>:scheduler:<job_id>:run:<run_id>) instead of the job's stable session. Retries and crash replays of a run keep that run's session. Isolated agent jobs only; cannot be combined with preferred_session_key; not supported for handoff v4 jobs. false and null both mean off and are stored as null." },
       auth_profile: { type: 'string', nullable: true, description: 'Auth profile override: null=default, "inherit"=main session profile, or an explicit profile ID. Isolated agent selections with a profile require a concrete provider/model; routing-only models are incompatible.' },
       auth_profile_fallback: { type: 'string', nullable: true, description: 'Optional fallback auth profile for a same-run retry; uses the fallback model or primary model when absent. The effective pair is validated before persistence.' },
       delivery_opt_out_reason: { type: 'string', nullable: true, maxLength: 256 },

@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
   -- Session continuity (v9)
   preferred_session_key TEXT DEFAULT NULL,           -- pass to gateway for session reuse
+  fresh_session   INTEGER DEFAULT NULL,               -- 1 = new agent session per run, kept across that run's retries (NULL = stable per-job session); schema version stays 31
 
   -- Auth profile override (v16)
   auth_profile    TEXT DEFAULT NULL,                  -- null=default, 'inherit'=main session profile, or 'provider:label'

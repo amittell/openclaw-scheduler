@@ -217,6 +217,15 @@ back, approve the job's next occurrence or start it again with
 created on the older release after a rollback, while the column exists, is
 cancelled the same way on the next upgrade.
 
+### Per-run sessions (`fresh_session`)
+
+The first start adds the nullable column `jobs.fresh_session`. Existing jobs
+read `NULL` and keep their stable per-job session. The schema version stays
+31, so a rollback to an older release still opens the database; that release
+ignores the column, so jobs that set it go back to their old per-job session,
+history included. Approvals pending at rollback time are affected exactly as
+described for `payload_tools` above.
+
 ---
 
 ## Step 1: Pull or Install the Update

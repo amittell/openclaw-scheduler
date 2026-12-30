@@ -179,11 +179,15 @@ test('an agent turn keeps its run heartbeat current until the turn ends', async 
   const beats = [];
   const result = await executeAgent(agentJob, { run: { id: 'heartbeat-run' }, v02Outcomes: {} },
     agentDeps(async () => {
-      await new Promise(resolveTurn => setTimeout(resolveTurn, 150));
+      // Hold the turn open until the interval has fired, however slow the host is.
+      const deadline = Date.now() + 8_000;
+      while (beats.length < 4 && Date.now() < deadline) {
+        await new Promise(resolveTurn => setTimeout(resolveTurn, 10));
+      }
       return { content: 'long answer', usage: { total_tokens: 1 } };
     }, beats));
   assert.equal(result.status, 'ok');
-  // One beat at start, then one every 20 ms while the 150 ms turn ran.
+  // One beat at start, then one every 20 ms while the turn ran.
   assert.ok(beats.length >= 4, `expected at least 4 heartbeats, got ${beats.length}`);
   assert.ok(beats.every(beat => beat.runId === 'heartbeat-run'));
   const settled = beats.length;

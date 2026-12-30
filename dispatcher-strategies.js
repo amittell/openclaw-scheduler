@@ -30,7 +30,7 @@ import {
   prepareArtifactBoundEvidence,
   persistPreparedArtifactBoundEvidence,
 } from './evidence-runtime.js';
-import { detectTransientError, detectTransientReply } from './dispatcher-utils.js';
+import { detectTransientError, detectTransientReply, resolveJobSessionKey } from './dispatcher-utils.js';
 import { persistTerminalEvidence, quarantineRunRecovery } from './runs.js';
 import { GatewayPreparationError } from './dispatch/gateway-rpc.mjs';
 import { normalizeAgentSelection } from './gateway.js';
@@ -3558,7 +3558,7 @@ async function runAgentTurnForSelection(
 
 export async function executeAgent(job, ctx, deps) {
   const {
-    waitForGateway, updateRunSession, setAgentStatus,
+    waitForGateway, updateRunSession, setAgentStatus, getRun,
     buildJobPrompt,
     ackClaimedInboxForRun = (_runId, ids) => ({ acked: ids.length, messages: [] }),
     runAgentTurnWithActivityTimeout,
@@ -3580,7 +3580,7 @@ export async function executeAgent(job, ctx, deps) {
 
   const agentId = assertValidAgentId(job.agent_id ?? 'main', 'job agent_id');
   const requestedSessionKey = assertValidSessionKey(
-    job.preferred_session_key ?? `scheduler:${job.id}`,
+    resolveJobSessionKey(job, ctx.run, getRun),
     'job preferred_session_key',
   );
   const sessionKey = requestedSessionKey.startsWith('agent:')
@@ -3603,10 +3603,12 @@ export async function executeAgent(job, ctx, deps) {
     return result;
   }
 
-  // Use a stable session key per job (not per run) so subsequent runs reuse
-  // the warm session. This avoids full agent bootstrap on every dispatch --
-  // memory search, plugin init, and context loading only happen on the first
-  // run. Later runs get a pre-warmed session with context already loaded.
+  // By default the session key is stable per job (not per run) so subsequent
+  // runs reuse the warm session. This avoids full agent bootstrap on every
+  // dispatch -- memory search, plugin init, and context loading only happen on
+  // the first run. Later runs get a pre-warmed session with context already
+  // loaded. fresh_session jobs pay that bootstrap to start without history.
+  // Everything downstream reads the key recorded here, never re-derives it.
   updateRunSession(ctx.run.id, sessionKey, null);
 
   // Mark agent as busy

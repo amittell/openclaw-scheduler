@@ -187,7 +187,9 @@ export async function summarizeDeliveryContent(opts = {}) {
           { role: 'user', content: buildSummaryPrompt(input, { jobName: opts.jobName, status: opts.status }) },
         ],
         stream: false,
-        max_tokens: 300,
+        // No artificial max_tokens: the routed model's own output limit
+        // applies. A fixed 300-token cap truncated real summaries
+        // mid-sentence (stop_reason=length + incomplete-reply notice).
       }),
       signal: controller.signal,
     });

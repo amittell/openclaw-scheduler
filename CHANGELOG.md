@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Per-job `fresh_session`: a new agent session for every run.** An isolated
+  job keeps one OpenClaw session across all runs, so a job that runs more often
+  than the Gateway's idle reset never starts over and its session grows until
+  it overflows. With `fresh_session: true` each run uses
+  `agent:<agent>:scheduler:<job_id>:run:<run_id>`; retries and crash replays of
+  a run keep that run's session. Earlier sessions are never deleted or reset by
+  the scheduler, so background work can still report to them. Off by default,
+  and refused for main, shell, watchdog and handoff v4 jobs and together with
+  `preferred_session_key`. See UPGRADING.md for the rollback note.
+
 - **Per-job `payload_tools` tool grants, updatable in place.** Jobs may
   declare the tool names their agent turn requires; `jobs update` modifies
   the grant without deleting and re-adding the job. The grant is
@@ -35,6 +45,18 @@ All notable changes to this project will be documented in this file.
   and the suppression is revoked if post-run verification or credential
   cleanup later fails the job, so the failure notification still goes out. A
   cancel during verification keeps its own skip.
+
+### Fixed
+
+- **Delivery summarizer no longer truncates at a fixed 300-token output
+  cap.** The summary chat completion sent `max_tokens: 300`, so any
+  summary longer than 300 output tokens ended with `stop_reason=length`
+  and the channel posted a mid-sentence cut plus the "reply is incomplete"
+  notice.
+  The cap is removed: the routed model's own output limit applies, and the
+  existing 30s timeout still bounds a slow model (fail-open to raw content
+  on abort, as before). The prompt, input truncation, model routing, and
+  loopback guard are unchanged.
 
 ## [0.6.13] -- 2026-11-25
 

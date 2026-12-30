@@ -215,3 +215,45 @@ export function resolveAgentIdempotencyKey(run, getRunById, maxDepth = Infinity)
   }
   return key;
 }
+
+/**
+ * Where a retry chain ran: the session recorded by the nearest earlier run
+ * that has one, and otherwise the id of the first run the retry_of links name
+ * (retry, drain retry, and crash replay all set retry_of).
+ */
+function resolveRetryOrigin(run, getRunById) {
+  let rootId = run.id;
+  let previousId = run.retry_of;
+  const seen = new Set([run.id]);
+  while (previousId && !seen.has(previousId)) {
+    seen.add(previousId);
+    rootId = previousId;
+    const previous = getRunById(previousId);
+    if (previous?.session_key) return { rootId, sessionKey: previous.session_key };
+    previousId = previous?.retry_of;
+  }
+  return { rootId, sessionKey: null };
+}
+
+/**
+ * Session key for a job's agent turn: a recorded key with its agent prefix, or
+ * a new one without it. The default is one stable session per job.
+ * fresh_session gives each run its own. A retry continues in the session its
+ * source run recorded, so neither pruned history nor a setting changed while
+ * the retry waited can move it. Jobs that never used fresh_session always
+ * follow their current settings, and handoff v4 jobs never use it.
+ */
+export function resolveJobSessionKey(job, run, getRunById) {
+  const stableKey = `scheduler:${job.id}`;
+  if (Number(job.handoff_version) === 4) return job.preferred_session_key ?? stableKey;
+
+  const { rootId, sessionKey } = resolveRetryOrigin(run, getRunById);
+  const agentPrefix = `agent:${job.agent_id ?? 'main'}:`;
+  if (sessionKey?.startsWith(agentPrefix)
+    && (job.fresh_session || sessionKey.startsWith(`${agentPrefix}${stableKey}:run:`))) {
+    return sessionKey;
+  }
+
+  if (job.preferred_session_key != null) return job.preferred_session_key;
+  return job.fresh_session ? `${stableKey}:run:${rootId}` : stableKey;
+}

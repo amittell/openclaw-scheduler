@@ -680,12 +680,14 @@ targets do not create an agent session.
 | User DM | Telegram message | Persistent per-peer | Your conversations |
 | Group chat | Group message | Persistent per-group | Team discussions |
 | Isolated job | Dispatcher via API | Persistent per job, reused across runs | Cron jobs, chain steps |
+| Isolated job with `fresh_session` | Dispatcher via API | One per run, kept across that run's retries | Frequent jobs that re-read their state |
 | Main session | Dispatcher API, or `openclaw system event` for fire-and-forget | Existing main session | Jobs needing main context |
 | Shell | Dispatcher (direct) | Per-job (no session) | Cron scripts, backups, maintenance |
 | Sub-agent | `sessions_spawn` | Task-scoped | Delegated work |
 
 Isolated scheduler jobs cannot see user-chat history, but later runs of the same
 job reuse its warm per-job session and may retain that job's earlier context.
+To start every run without that context, see [`fresh_session`](#a-new-session-for-every-run-fresh_session).
 Main-session jobs intentionally use the existing main conversation.
 
 ---
@@ -704,6 +706,7 @@ Scheduler tick (every 10s)
   │
   ├─ POST /v1/chat/completions
   │   session: agent:<agent_id>:scheduler:<job_id>  (stable per job, isolated from main)
+  │            ...:<job_id>:run:<run_id>  with fresh_session (new per run)
   │   model: openclaw:main
   │   message: [job prompt + any pending inbox messages]
   │
@@ -946,6 +949,47 @@ Details:
   with `HANDOFF_V4_PAYLOAD_TOOLS_UNSUPPORTED` because the field is outside
   the v4 artifact binding contract. Changing it on an approval-gated job
   rebinds the pending approval, same as any execution-contract change.
+
+---
+
+## A New Session for Every Run (`fresh_session`)
+
+An isolated job normally keeps one OpenClaw session for all of its runs. That
+saves the agent bootstrap, but the conversation keeps growing. If a Gateway
+resets idle sessions after 120 minutes, a job that runs every 30 minutes never
+reaches that limit, so its session can grow until it overflows the model's
+context. For a job that re-reads its state on every run and does not need the
+earlier conversation, set `fresh_session`:
+
+```bash
+openclaw-scheduler jobs update <id> '{"fresh_session":true}'
+openclaw-scheduler jobs update <id> '{"fresh_session":false}'   # back to one session
+```
+
+Details:
+
+- Each run uses `agent:<agent_id>:scheduler:<job_id>:run:<run_id>`. The key is
+  stored in the run's `session_key`, which cancellation and crash recovery use.
+- A retry, or the replay of a crashed at-least-once run, continues in the
+  session of the run it repeats, even if `fresh_session` or
+  `preferred_session_key` changed while it waited. The next scheduled, manual or
+  chain-triggered run gets a new session.
+- The scheduler never deletes or resets an earlier run's session, because a
+  background command or sub-agent may still report to it. That late report
+  arrives in the earlier session, so the next run does not see it.
+- Old sessions are left to OpenClaw's `session.maintenance`. OpenClaw's cron
+  cleanup (`cron.sessionRetention`) covers only its own `cron:` sessions, not
+  these.
+- Every run pays the agent bootstrap again. Leave room for it in
+  `run_timeout_ms` and `payload_timeout_seconds`. A model or auth profile set
+  by hand on the job's old session does not carry over; set `payload_model` or
+  `auth_profile` on the job instead.
+- Off by default; `false` and `null` both mean off. Isolated agent jobs only:
+  `main`, `shell` and watchdog jobs refuse it, and so does a job with
+  `preferred_session_key`. Handoff v4 jobs refuse it with
+  `HANDOFF_V4_FRESH_SESSION_UNSUPPORTED` because the field is outside the v4
+  artifact binding contract. Changing it on an approval-gated job invalidates
+  a pending approval, same as any execution-contract change.
 
 ---
 
@@ -1577,7 +1621,7 @@ approval_required, approval_timeout_s, approval_auto,
 approval_risk_level, approval_approver_scope, output_format,
 verify_shell, verify_timeout_s, verify_on_failure,
 context_retrieval, context_retrieval_limit,
-preferred_session_key, job_type, watchdog_target_label,
+preferred_session_key, fresh_session, job_type, watchdog_target_label,
 watchdog_check_cmd, watchdog_timeout_min, watchdog_alert_channel,
 watchdog_alert_target, watchdog_self_destruct, watchdog_started_at,
 next_run_at, last_run_at, last_status, consecutive_errors,

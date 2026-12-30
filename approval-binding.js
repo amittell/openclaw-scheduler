@@ -36,6 +36,9 @@ function stableJob(job) {
     // A migrated NULL tool-grant declaration likewise has the same execution
     // contract as the legacy row; setting or changing it rebinds the approval.
     if (key === 'payload_tools' && (job[key] === null || job[key] === undefined)) continue;
+    // Unset fresh_session keeps the stable per-job session of the legacy row;
+    // turning it on changes where the turn runs, so it rebinds the approval.
+    if (key === 'fresh_session' && !job[key]) continue;
     persisted[key] = job[key];
   }
   return canonicalize(persisted);
