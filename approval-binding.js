@@ -33,6 +33,9 @@ function stableJob(job) {
     if (DYNAMIC_JOB_FIELDS.has(key)) continue;
     // A migrated NULL marker has the same delivery contract as the legacy row.
     if (key === 'delivery_from' && job[key] === null) continue;
+    // A migrated NULL tool-grant declaration likewise has the same execution
+    // contract as the legacy row; setting or changing it rebinds the approval.
+    if (key === 'payload_tools' && (job[key] === null || job[key] === undefined)) continue;
     persisted[key] = job[key];
   }
   return canonicalize(persisted);

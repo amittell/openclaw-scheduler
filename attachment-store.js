@@ -106,6 +106,28 @@ function normalizeAttachment(input, ordinal) {
   };
 }
 
+function skippedAttachmentName(rawInput, ordinal) {
+  const fallback = `attachment ${ordinal + 1}`;
+  const source = typeof rawInput === 'string'
+    ? rawInput
+    : rawInput?.name || rawInput?.path || rawInput?.sourcePath || rawInput?.source_path;
+  return typeof source === 'string' && source ? safeName(source, fallback) : fallback;
+}
+
+/** A short reason without the source path, for a note in the delivered text. */
+function skippedAttachmentReason(error) {
+  // Filesystem errors carry the full path in their message; map them instead.
+  if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return 'file not found';
+  if (error?.code === 'EACCES' || error?.code === 'EPERM') return 'permission denied';
+  if (error?.code === 'ELOOP') return 'symbolic links are not allowed';
+  if (error?.code === 'EISDIR') return 'not a regular file';
+  if (error?.code) return 'could not be read';
+  // Messages thrown here end with ": <absolute path>"; keep only the reason.
+  const message = String(error?.message || 'could not be read');
+  const pathStart = message.indexOf(': /');
+  return (pathStart >= 0 ? message.slice(0, pathStart) : message).slice(0, 200);
+}
+
 function readValidatedSource(sourcePath, maxBytes) {
   if (typeof sourcePath !== 'string' || !isAbsolute(sourcePath)) {
     throw new Error('attachment path must be absolute');
@@ -186,7 +208,10 @@ export function stageDeliveryAttachments(outboxId, attachmentInputs = [], opts =
     DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
     'maxTotalBytes'
   );
-  if (attachmentInputs.length > maxCount) {
+  // With onSkipped, an attachment that cannot be staged is reported and left
+  // out instead of failing the whole delivery.
+  const onSkipped = typeof opts.onSkipped === 'function' ? opts.onSkipped : null;
+  if (attachmentInputs.length > maxCount && !onSkipped) {
     throw new Error(`attachment count exceeds ${maxCount} file limit`);
   }
   const root = artifactsRoot(opts);
@@ -198,12 +223,26 @@ export function stageDeliveryAttachments(outboxId, attachmentInputs = [], opts =
   let totalBytes = 0;
 
   for (const [ordinal, rawInput] of attachmentInputs.entries()) {
-    const input = normalizeAttachment(rawInput, ordinal);
-    const { normalized, content } = readValidatedSource(input.path, maxBytes);
-    totalBytes += content.length;
-    if (totalBytes > maxTotalBytes) {
-      throw new Error(`attachments exceed ${maxTotalBytes} byte combined limit`);
+    let input;
+    let normalized;
+    let content;
+    try {
+      if (ordinal >= maxCount) throw new Error(`attachment count exceeds ${maxCount} file limit`);
+      input = normalizeAttachment(rawInput, ordinal);
+      ({ normalized, content } = readValidatedSource(input.path, maxBytes));
+      if (totalBytes + content.length > maxTotalBytes) {
+        throw new Error(`attachments exceed ${maxTotalBytes} byte combined limit`);
+      }
+    } catch (error) {
+      if (!onSkipped) throw error;
+      onSkipped({
+        ordinal,
+        name: skippedAttachmentName(rawInput, ordinal),
+        reason: skippedAttachmentReason(error),
+      });
+      continue;
     }
+    totalBytes += content.length;
     const hash = createHash('sha256').update(content).digest('hex');
     const name = safeName(input.name, basename(normalized));
     const fileName = `${String(ordinal).padStart(3, '0')}-${hash.slice(0, 12)}-${name}`;

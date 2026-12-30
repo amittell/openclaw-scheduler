@@ -229,7 +229,9 @@ for (const mode of ['concurrent-claimers', 'completed-before-claim', 'completed-
     const callsPath = join(root, 'fixture-calls.jsonl');
     const stubPath = join(root, 'owned-cli.mjs');
     const initial = {
-      retry: { status: 'error', error: 'synthetic 529 overload',
+      // The continuation is sent to the session the claim captured.
+      retry: { sessionKey: 'agent:main:subagent:11111111-2222-4333-8444-555555555555',
+        status: 'error', error: 'synthetic 529 overload',
         updatedAt: new Date(Date.now() - 6 * 60_000).toISOString(), retryCount: 0 },
       unrelated: { marker: 0 },
     };

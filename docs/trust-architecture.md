@@ -32,9 +32,13 @@ versions retain the separate checksum evidence path.
 Fresh shell jobs use `shell_env_policy: "minimal"`, which passes only a small
 operating-system allowlist plus explicitly materialized task credentials.
 Migrated jobs use `inherit` to preserve legacy behavior and emit a warning. An
-`inherit` shell receives the scheduler service's complete process environment,
-which can include Gateway bearer tokens or provider/master keys. It is not a
-credential-isolation boundary. Materialized credential objects are cleared
+`inherit` shell receives the scheduler service's process environment minus the
+scheduler's own secrets: `OPENCLAW_*` (including the Gateway bearer token),
+`SCHEDULER_*`, `DISPATCH_*` and `COORD_*` variables and a fixed list of common
+tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`,
+`VAULT_TOKEN`, AWS session keys, `GOOGLE_APPLICATION_CREDENTIALS`). Any other
+variable, such as a provider or master key under another name, still passes
+through, so it is not a credential-isolation boundary. Materialized credential objects are cleared
 during cleanup, including error and cancellation paths, but cleanup does not
 remove variables inherited from the scheduler service environment.
 
@@ -263,8 +267,9 @@ would exceed the parent's, dispatch is aborted.
 
 For shell tasks, credentials are injected as environment variables via
 `provider.materialize()`. A shell using `shell_env_policy: "inherit"` also
-receives the scheduler's full service environment, including any bearer or
-master credentials stored there; use `minimal` for task-scoped isolation. For
+receives the scheduler's service environment (minus the stripped scheduler and
+token variables listed above), which can still include master credentials
+stored under other names; use `minimal` for task-scoped isolation. For
 isolated agent tasks, a non-empty materialized env map triggers Gateway
 capability discovery. The scheduler sends
 `x-openclaw-env-inject` only when the Gateway advertises

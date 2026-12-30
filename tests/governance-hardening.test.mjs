@@ -209,19 +209,26 @@ test('provider session descriptions cannot reintroduce raw credentials', () => {
   assert.deepEqual(outcomes.identity_resolved.session.credentials, { token: 'raw-secret' });
 });
 
-test('completion bookkeeping executes through the database transaction boundary', () => {
-  let transactionCalls = 0;
+test('completion bookkeeping executes through an immediate database transaction', () => {
+  let deferredCalls = 0;
+  let immediateCalls = 0;
   const db = {
     transaction(callback) {
-      return () => {
-        transactionCalls += 1;
+      const deferred = () => {
+        deferredCalls += 1;
         return callback();
       };
+      deferred.immediate = () => {
+        immediateCalls += 1;
+        return callback();
+      };
+      return deferred;
     },
   };
   const value = commitCompletionBookkeeping(db, () => 42);
   assert.equal(value, 42);
-  assert.equal(transactionCalls, 1);
+  assert.equal(immediateCalls, 1, 'the write lock is taken before the first read');
+  assert.equal(deferredCalls, 0);
 });
 
 test('sub-second run timeouts use millisecond dispatch timestamps', async () => {

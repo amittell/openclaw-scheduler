@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RETRY_EXPECTATION_MISMATCH_EXIT_CODE, retryExpectation } from '../dispatch/overload.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(__dirname, '..');
@@ -558,6 +559,120 @@ test('(n) a non-forced run clears the forcedRetryAt stamp of an earlier forced r
     const result = runDispatch(fixture, enqueueArgs('guarded'));
     assert.equal(result.status, 0, result.stderr || result.stdout);
     assert.equal(readLabels(fixture).guarded.forcedRetryAt, undefined);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// -- --expect-retry: a 529 retry's --force-retry fallback ----------------------
+//
+// The retry fallback checks the label is still the 529 error it claimed, then
+// runs `enqueue --force-retry`. A run that replaces the label after that check
+// must not be overwritten: enqueue re-checks the claimed state (passed with
+// --expect-retry) in the same ledger transaction that reserves the spawn.
+
+const RETRY_ERROR = 'FailoverError (529): upstream overloaded';
+const OTHER_KEY = 'agent:main:subagent:99999999-8888-4777-8666-555555555555';
+
+function seedClaimedRetryError(fixture) {
+  return seedLiveRow(fixture, {
+    status: 'error',
+    error: RETRY_ERROR,
+    lastPing: iso(10 * 60_000),
+    retryCount: 1,
+    retryAttemptAt: iso(5_000),
+    outcomeRevision: 2,
+  });
+}
+
+function writeRow(fixture, row) {
+  writeFileSync(fixture.labelsPath, JSON.stringify({ guarded: row }, null, 2));
+}
+
+test('(o) --expect-retry: a matching claimed retry state still takes over with a fresh session', () => {
+  for (const extraEnv of [{}, AGENT_SHELL]) {
+    const fixture = buildFixture();
+    try {
+      const claimed = seedClaimedRetryError(fixture);
+      const expectation = JSON.stringify(retryExpectation(claimed, { withRetryCount: true }));
+      const result = runDispatch(fixture, enqueueArgs('guarded', ['--force-retry', '--expect-retry', expectation]), extraEnv);
+
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const row = readLabels(fixture).guarded;
+      if (extraEnv === AGENT_SHELL) {
+        assert.equal(row.status, 'awaiting-spawn', 'the tool route prepares the fresh spawn');
+      } else {
+        assert.equal(row.status, 'running');
+        assert.notEqual(row.sessionKey, LIVE_KEY, 'a new session replaces the failed one');
+        assert.equal(row.runId, 'run-gw');
+        assert.equal(readCalls(fixture).filter((call) => call.method === 'agent').length, 1);
+      }
+      assert.ok(row.forcedRetryAt, 'the takeover is recorded as a forced retry');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('(p) --expect-retry: a replacement written after the retry check is not overwritten', () => {
+  const replacements = {
+    // Another fresh enqueue started a live run on the label.
+    'a live replacement run': {
+      status: 'running', error: null, sessionKey: OTHER_KEY, runId: 'run-other',
+      spawnedAt: iso(2_000), lastPing: iso(1_000), retryAttemptAt: undefined,
+    },
+    // A tool-route enqueue is waiting for its adopt.
+    'a pending adoption': {
+      status: 'awaiting-spawn', error: null, sessionKey: null, runId: null, spawnedAt: null,
+      preparedAt: iso(1_000), retryAttemptAt: undefined,
+    },
+    // The continuation failed again with the very same text.
+    'a new same-text failure': { outcomeRevision: 3 },
+  };
+  for (const [name, patch] of Object.entries(replacements)) {
+    for (const extraEnv of [{}, AGENT_SHELL]) {
+      const fixture = buildFixture();
+      try {
+        const claimed = seedClaimedRetryError(fixture);
+        const expectation = JSON.stringify(retryExpectation(claimed, { withRetryCount: true }));
+        // The label changes after the parent's check, before the child runs.
+        const replacement = JSON.parse(JSON.stringify({ ...claimed, ...patch }));
+        writeRow(fixture, replacement);
+
+        const result = runDispatch(fixture, enqueueArgs('guarded', ['--force-retry', '--expect-retry', expectation]), extraEnv);
+        const route = extraEnv === AGENT_SHELL ? 'tool' : 'gateway';
+        assert.equal(result.status, RETRY_EXPECTATION_MISMATCH_EXIT_CODE,
+          `${name} (${route}): refusal must exit ${RETRY_EXPECTATION_MISMATCH_EXIT_CODE}; stderr=${result.stderr} stdout=${result.stdout}`);
+        const body = parseBody(result, `${name} (${route})`);
+        assert.equal(body.ok, false);
+        assert.equal(body.refused, 'retry-changed');
+        assert.equal(body.label, 'guarded');
+        assert.deepEqual(readLabels(fixture), { guarded: replacement }, `${name} (${route}): the replacement is kept as written`);
+        assert.equal(readCalls(fixture).filter((call) => call.method === 'agent').length, 0, `${name} (${route}): no session started`);
+        assert.deepEqual(spawnTaskFiles(fixture), [], `${name} (${route}): no task file left behind`);
+      } finally {
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test('(q) --expect-retry is refused outside a fresh spawn and when it is not a JSON object', () => {
+  const fixture = buildFixture();
+  try {
+    const claimed = seedClaimedRetryError(fixture);
+    const expectation = JSON.stringify(retryExpectation(claimed));
+    for (const extras of [
+      ['--mode', 'reuse', '--expect-retry', expectation],
+      ['--force-retry', '--expect-retry', '{not json'],
+      ['--force-retry', '--expect-retry', '[]'],
+    ]) {
+      const result = runDispatch(fixture, enqueueArgs('guarded', extras));
+      assert.equal(result.status, 2, `${extras.join(' ')}: stderr=${result.stderr}`);
+      assert.match(result.stderr, /--expect-retry/);
+      assert.deepEqual(readLabels(fixture), { guarded: claimed }, 'the row is not modified');
+    }
+    assert.equal(readCalls(fixture).filter((call) => call.method === 'agent').length, 0);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

@@ -539,9 +539,12 @@ test('maintenance timeout rolls back the terminal transition when job bookkeepin
   const job = createJob(jobSpec('maintenance-timeout-bookkeeping'));
   const run = createRun(job.id, { run_timeout_ms: 1 });
   const nextRunAt = getJob(job.id).next_run_at;
+  const errors = [];
 
-  await assert.rejects(checkRunHealth({
-    log: () => {},
+  // The failure is isolated to this run: it is logged, not thrown, so the
+  // health check can go on to the other runs.
+  await checkRunHealth({
+    log: (level, message) => { if (level === 'error') errors.push(message); },
     getDb,
     getRunningRuns: () => [run],
     getStaleRuns: () => [],
@@ -562,8 +565,10 @@ test('maintenance timeout rolls back the terminal transition when job bookkeepin
     shouldRetry: () => false,
     scheduleRetry: () => null,
     staleThresholdSeconds: 90,
-  }), /simulated job bookkeeping failure/);
+  });
 
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /simulated job bookkeeping failure/);
   assert.equal(getRun(run.id).status, 'running');
   assert.equal(getEvidenceRecord(run.id), null);
   assert.equal(getJob(job.id).next_run_at, nextRunAt);

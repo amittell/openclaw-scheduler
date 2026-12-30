@@ -25,10 +25,9 @@ import {
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const INDEX_PATH = join(REPO_DIR, 'dispatch', 'index.mjs');
 const SESSION_KEY = 'agent:main:subagent:11111111-2222-4333-8444-555555555555';
-const NEW_SESSION_KEY = 'agent:main:subagent:66666666-7777-4888-9999-aaaaaaaaaaaa';
 
 function makeRoot(t, name) {
-  const root = mkdtempSync(join(tmpdir(), `dispatch-guards-${name}-`));
+  const root = mkdtempSync(join(tmpdir(), `dispatch-watcher-lookup-${name}-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
@@ -44,54 +43,6 @@ function runningLabel(overrides = {}) {
     timeoutSeconds: 600,
     ...overrides,
   };
-}
-
-// -- review D2: auto-resolve must not overwrite a label that changed ---------
-
-/**
- * The session is absent from the local store and the gateway log holds a 529
- * lane error for it, so status/sync decide "error". While they wait on the
- * gateway's sessions.list, the stub changes the label the way a concurrent
- * `dispatch done` or a re-enqueue would.
- */
-function raceFixture(t, raceMode) {
-  const root = makeRoot(t, raceMode);
-  const binDir = join(root, 'bin');
-  const stateDir = join(root, 'dispatch-state');
-  const labelsPath = join(stateDir, 'labels.json');
-  mkdirSync(binDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
-  mkdirSync(join(root, '.openclaw', 'agents', 'main', 'sessions'), { recursive: true });
-  mkdirSync(join(root, '.openclaw', 'logs'), { recursive: true });
-  writeFileSync(join(root, '.openclaw', 'agents', 'main', 'sessions', 'sessions.json'), '{}');
-  writeFileSync(join(root, '.openclaw', 'logs', 'gateway.err.log'),
-    `${new Date().toISOString()} [diagnostic] lane task error sessionKey=${SESSION_KEY} ` +
-    'error="FailoverError: HTTP 529 overloaded"\n');
-  writeFileSync(join(root, 'config.json'), JSON.stringify({ name: 'guard-test' }));
-  writeFileSync(labelsPath, JSON.stringify({ job: runningLabel() }, null, 2));
-  writeFileSync(join(binDir, 'openclaw'), [
-    '#!/usr/bin/env node',
-    "const fs = require('fs');",
-    "const method = process.argv[4];",
-    `const mode = ${JSON.stringify(raceMode)};`,
-    "if (method === 'sessions.list' && mode !== 'none') {",
-    '  const path = process.env.DISPATCH_LABELS_PATH;',
-    "  const labels = JSON.parse(fs.readFileSync(path, 'utf8'));",
-    "  if (mode === 'done') {",
-    "    Object.assign(labels.job, { status: 'done', error: null, summary: 'Agent signalled done' });",
-    "  } else if (mode === 'requeued') {",
-    `    Object.assign(labels.job, { sessionKey: ${JSON.stringify(NEW_SESSION_KEY)}, runId: 'run-2',`,
-    "      status: 'running', error: null, spawnedAt: new Date().toISOString() });",
-    "  } else if (mode === 'deleted') {",
-    '    delete labels.job;',
-    '  }',
-    '  fs.writeFileSync(path, JSON.stringify(labels, null, 2));',
-    '}',
-    "process.stdout.write(JSON.stringify({ ok: true, sessions: [] }));",
-    '',
-  ].join('\n'));
-  chmodSync(join(binDir, 'openclaw'), 0o755);
-  return { root, binDir, stateDir, labelsPath };
 }
 
 function runDispatch(fix, args, env = {}) {
@@ -113,52 +64,6 @@ function runDispatch(fix, args, env = {}) {
 }
 
 const readLabels = (fix) => JSON.parse(readFileSync(fix.labelsPath, 'utf8'));
-
-test('sync resolves the inspected run when nothing changed (control)', { timeout: 60_000 }, (t) => {
-  const fix = raceFixture(t, 'none');
-  const result = runDispatch(fix, ['sync']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).changes, 1);
-  const label = readLabels(fix).job;
-  assert.equal(label.status, 'error');
-  assert.match(label.error, /529/);
-});
-
-test('status does not overwrite a done signal that landed during its checks', { timeout: 60_000 }, (t) => {
-  const fix = raceFixture(t, 'done');
-  const result = runDispatch(fix, ['status', '--label', 'job']);
-  assert.equal(result.status, 0, result.stderr);
-  const status = JSON.parse(result.stdout);
-  assert.equal(status.status, 'done', result.stdout);
-  assert.equal(status.syncAction, undefined);
-  const label = readLabels(fix).job;
-  assert.equal(label.status, 'done');
-  assert.equal(label.error, null);
-  assert.equal(label.summary, 'Agent signalled done');
-  assert.match(result.stderr, /auto-resolve skipped/);
-});
-
-test('sync does not fail a re-enqueued run for the previous session', { timeout: 60_000 }, (t) => {
-  const fix = raceFixture(t, 'requeued');
-  const result = runDispatch(fix, ['sync']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).changes, 0);
-  const label = readLabels(fix).job;
-  assert.equal(label.sessionKey, NEW_SESSION_KEY);
-  assert.equal(label.runId, 'run-2');
-  assert.equal(label.status, 'running');
-  assert.equal(label.error, null);
-});
-
-test('sync does not re-create a label deleted during its checks', { timeout: 60_000 }, (t) => {
-  const fix = raceFixture(t, 'deleted');
-  const result = runDispatch(fix, ['sync']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).changes, 0);
-  assert.equal(Object.hasOwn(readLabels(fix), 'job'), false);
-});
-
-// -- review D5: one exact watcher lookup, DB resolved like the scheduler -----
 
 test('watcher jobs match a label exactly, never by substring or wildcard', () => {
   const job = (name, id = 'job-1') => ({ id, name });
@@ -213,7 +118,7 @@ function stuckFixture(t, name) {
   const root = makeRoot(t, name);
   const stateDir = join(root, 'dispatch-state');
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(join(root, 'config.json'), JSON.stringify({ name: 'guard-test' }));
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ name: 'watcher-lookup-test' }));
   const labelsPath = join(stateDir, 'labels.json');
   writeFileSync(labelsPath, JSON.stringify({
     backup: runningLabel({ spawnedAt: new Date(Date.now() - 2 * 3600_000).toISOString(), timeoutSeconds: 60 }),

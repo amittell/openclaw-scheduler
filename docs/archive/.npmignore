@@ -1,0 +1,5 @@
+# Archived notes and drafts are kept in the repository for history only.
+# They were never part of the npm package; "docs" in package.json "files"
+# would otherwise ship them. A subdirectory .npmignore applies even under a
+# "files" entry (the root .npmignore does not).
+*

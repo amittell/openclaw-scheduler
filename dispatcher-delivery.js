@@ -113,6 +113,9 @@ export function createDeliveryHelpers({
         target,
         body: String(content ?? ''),
         attachments,
+        // A job's attachment that cannot be read is noted in the text instead
+        // of failing the delivery, which would roll back the run's completion.
+        ...(attachments.length > 0 ? { skipInvalidAttachments: true } : {}),
         idempotencyKey,
         maxAttempts: opts.maxAttempts,
         // v31: which path produced this body ('llm' | 'raw-fallback' | null).

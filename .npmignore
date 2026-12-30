@@ -13,7 +13,4 @@ backupstore/
 logs/
 dispatch/labels.json
 dispatch/config.json
-dispatch/test-*.mjs
-IMPLEMENTATION_SPEC.md
-docs/
 .DS_Store

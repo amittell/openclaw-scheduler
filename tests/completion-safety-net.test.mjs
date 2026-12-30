@@ -231,7 +231,7 @@ function doneLabel(overrides = {}) {
   };
 }
 
-function runSafetyNet(fixture, { db = null, script = SAFETY_NET_PATH } = {}) {
+function runSafetyNet(fixture, { db = null, script = SAFETY_NET_PATH, schedulerHome = null } = {}) {
   const dbPath = db || join(fixture.root, 'scheduler.db');
   const env = {
     ...process.env,
@@ -244,6 +244,10 @@ function runSafetyNet(fixture, { db = null, script = SAFETY_NET_PATH } = {}) {
     OPENCLAW_GATEWAY_TOKEN: '',
     PATH: `${fixture.root}:${process.env.PATH || ''}`,
   };
+  if (schedulerHome) {
+    delete env.SCHEDULER_DB;
+    env.SCHEDULER_HOME = schedulerHome;
+  }
   const run = spawnSync(process.execPath, [script], {
     encoding: 'utf8',
     env,
@@ -341,6 +345,21 @@ test('a live watcher run for the label is not raced', () => {
     } finally {
       check.close();
     }
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('a live watcher in the DB under SCHEDULER_HOME is not raced', () => {
+  const fixture = createFixture();
+  try {
+    seedSession(fixture.databasePath, { terminalReply: 'The work is complete and verified.' });
+    const label = 'watcher-home';
+    writeLabels(fixture, { [label]: doneLabel() });
+    createWatcherRun(initFixtureDb(fixture), label);
+    const { run } = runSafetyNet(fixture, { schedulerHome: fixture.root });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(readLabels(fixture)[label].completionRetryCount, undefined, run.stdout);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
